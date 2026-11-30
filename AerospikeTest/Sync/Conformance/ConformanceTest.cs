@@ -55,6 +55,10 @@ namespace Aerospike.Test
 			["aws-error"] = "DescribeInstances failed",
 			["timeout"] = "timed out"
 		};
+		private const string CollisionCategory = "translation-collision";
+		private static readonly Dictionary<int, string> ResultCategories =
+			new Dictionary<int, string> { [ResultCode.TRANSLATION_COLLISION] = CollisionCategory };
+		private const string SeedNodeName = "BB9000000000000";
 
 		private static readonly ConcurrentBag<ReportRow> ReportRows = new ConcurrentBag<ReportRow>();
 		private static readonly object InitLock = new object();
@@ -254,6 +258,9 @@ namespace Aerospike.Test
 				case "translate":
 					return Translate(row);
 
+				case "collision":
+					return Collision(row);
+
 				case "merge":
 					return Merge(row);
 
@@ -276,49 +283,15 @@ namespace Aerospike.Test
 			Dictionary<string, object> config = AsMap(row.Data["config"]);
 			Dictionary<string, object> input = AsMap(row.Data["input"]);
 			Dictionary<string, object> expect = AsMap(row.Data["expect"]);
-			Dictionary<string, object> translation = AsMap(Get(config, "translation"));
 			ClientPolicy policy = new ClientPolicy();
+			string unsupported = ApplyTranslation(policy, config);
 
-			if (translation == null)
+			if (unsupported != null)
 			{
-				policy.ipMap = StringMap(Get(config, "ip_map"));
-			}
-			else
-			{
-				string provider = AsString(translation["provider"]);
-
-				if (translation.ContainsKey("on_miss"))
-				{
-					policy.translationOnMiss = OnMiss(AsString(translation["on_miss"]));
-				}
-
-				switch (provider)
-				{
-					case "static-map":
-						policy.addressTranslator = new StaticMapAddressTranslator(StringMap(Get(translation, "static_map")));
-						break;
-
-					case "pass-through":
-						policy.addressTranslator = PassThroughAddressTranslator.Instance;
-						break;
-
-					case "port-map":
-						policy.addressTranslator = new PortMapAddressTranslator(StringMap(Get(translation, "port_map")));
-						break;
-
-					default:
-						return new Outcome(Unsupported, "translator " + provider + " is not implemented");
-				}
+				return new Outcome(Unsupported, "translator " + unsupported + " is not implemented");
 			}
 
-			Endpoint.SourceList sourceList = AsString(input["sourceList"]).Equals("alternate") ?
-				Endpoint.SourceList.ALTERNATE : Endpoint.SourceList.STANDARD;
-			Endpoint advertised = new Endpoint(
-				AsString(Get(input, "nodeName")),
-				AsString(Get(input, "tlsName")),
-				AsString(input["host"]),
-				AsInt(input["port"]),
-				sourceList);
+			Endpoint advertised = Advertised(input);
 			Dictionary<string, object> error = AsMap(Get(expect, "error"));
 			Host actual;
 
@@ -333,15 +306,15 @@ namespace Aerospike.Test
 					return new Outcome(Fail, "threw " + tm);
 				}
 
-			foreach (object value in AsMap(error["messageContains"]).Values)
-			{
-				string needle = Convert.ToString(value);
-
-				if (!tm.Message.Contains(needle))
+				foreach (object value in AsMap(error["messageContains"]).Values)
 				{
-					return new Outcome(Fail, "message does not contain " + needle + ": " + tm.Message);
+					string needle = Convert.ToString(value);
+
+					if (!tm.Message.Contains(needle))
+					{
+						return new Outcome(Fail, "message does not contain " + needle + ": " + tm.Message);
+					}
 				}
-			}
 
 				return new Outcome(Pass, null);
 			}
@@ -365,6 +338,366 @@ namespace Aerospike.Test
 			}
 
 			return new Outcome(Pass, null);
+		}
+
+		/// <summary>
+		/// Drive peer translation collisions through a stub peers reply: mark translated addresses
+		/// failed so they are not connected, refresh peers, and match collision WARN/INFO logs.
+		/// </summary>
+		private static Outcome Collision(Row row)
+		{
+			Dictionary<string, object> config = AsMap(row.Data["config"]);
+			Dictionary<string, object> expect = AsMap(row.Data["expect"]);
+			ClientPolicy policy = new ClientPolicy();
+			string unsupported = ApplyTranslation(policy, config);
+
+			if (unsupported != null)
+			{
+				return new Outcome(Unsupported, "translator " + unsupported + " is not implemented");
+			}
+
+			List<List<Endpoint>> input = new List<List<Endpoint>>();
+
+			foreach (object item in AsList(row.Data["input"]))
+			{
+				input.Add(PeerEndpoints(AsMap(item)));
+			}
+
+			HashSet<Endpoint.SourceList> sourceLists = new HashSet<Endpoint.SourceList>();
+
+			foreach (List<Endpoint> peer in input)
+			{
+				foreach (Endpoint endpoint in peer)
+				{
+					sourceLists.Add(endpoint.sourceList);
+				}
+			}
+
+			if (sourceLists.Count > 1)
+			{
+				return new Outcome(Fail, "one peers reply cannot mix standard and alternate peers");
+			}
+
+			policy.useServicesAlternate = input[0][0].sourceList == Endpoint.SourceList.ALTERNATE;
+			policy.failIfNotConnected = false;
+
+			List<string> peerParts = new List<string>(input.Count);
+
+			foreach (List<Endpoint> peer in input)
+			{
+				List<string> hosts = new List<string>(peer.Count);
+
+				foreach (Endpoint endpoint in peer)
+				{
+					string host = endpoint.host.Contains(':') ? "[" + endpoint.host + "]" : endpoint.host;
+					hosts.Add(host + ':' + endpoint.port);
+				}
+
+				peerParts.Add("[" + peer[0].nodeName + "," + peer[0].tlsName + ",[" +
+					string.Join(",", hosts) + "]]");
+			}
+
+			string reply = "1,3000,[" + string.Join(",", peerParts) + "]";
+			List<string> logs = new List<string>();
+			Thread thread = Thread.CurrentThread;
+
+			using (StubInfoNode server = new StubInfoNode(SeedNodeName))
+			using (AerospikeClient client = new AerospikeClient(policy, new Host("127.0.0.1", 1)))
+			{
+				string service = "127.0.0.1:" + server.Port;
+				server.Values["service-clear-std"] = service;
+				server.Values["service-clear-alt"] = service;
+				server.Values["peers-clear-std"] = reply;
+				server.Values["peers-clear-alt"] = reply;
+
+				NodeValidator nv = new NodeValidator();
+
+				try
+				{
+					nv.ValidateNode(client.Cluster, new Host("127.0.0.1", server.Port));
+				}
+				catch (Exception e)
+				{
+					throw new InvalidOperationException("peers server not validated as a node", e);
+				}
+
+				PeersNode seed = new PeersNode(client.Cluster, nv);
+				Peers peers = new Peers(input.Count);
+
+				foreach (List<Endpoint> peer in input)
+				{
+					foreach (Endpoint endpoint in peer)
+					{
+						try
+						{
+							peers.Fail(ConformanceAdapter.Translate(policy, endpoint));
+						}
+						catch (AerospikeException.TranslationMiss)
+						{
+						}
+					}
+				}
+
+				// Pass-through collisions log at INFO; mapped collisions at WARN.
+				Log.SetLevel(Log.Level.INFO);
+				Log.SetCallback((level, message) =>
+				{
+					if (Thread.CurrentThread == thread)
+					{
+						logs.Add(message);
+					}
+				});
+
+				try
+				{
+					seed.Tend(peers);
+				}
+				finally
+				{
+					Log.SetCallback(null);
+					seed.Close();
+				}
+
+				if (peers.nodes.Count > 0)
+				{
+					return new Outcome(Fail, "connected to translated peers " +
+						string.Join(", ", peers.nodes.Keys));
+				}
+			}
+
+			List<string> collisions = new List<string>();
+
+			foreach (string message in logs)
+			{
+				if (Category(message) == null)
+				{
+					return new Outcome(Fail, "unexpected log: " + message);
+				}
+
+				collisions.Add(message);
+			}
+
+			List<object> errors = AsList(Get(expect, "errors"));
+
+			foreach (object error in errors)
+			{
+				Dictionary<string, object> err = AsMap(error);
+				bool found = false;
+
+				foreach (string message in collisions)
+				{
+					if (Reports(message, err))
+					{
+						found = true;
+						break;
+					}
+				}
+
+				if (!found)
+				{
+					return new Outcome(Fail, "no " + err["category"] + " reported naming " +
+						err["messageContains"] + ", got [" + string.Join("; ", collisions) + "]");
+				}
+			}
+
+			foreach (string message in collisions)
+			{
+				bool matched = false;
+
+				foreach (object error in errors)
+				{
+					if (Reports(message, AsMap(error)))
+					{
+						matched = true;
+						break;
+					}
+				}
+
+				if (!matched)
+				{
+					return new Outcome(Fail, "unexpected collision: " + message);
+				}
+			}
+
+			SortedSet<string> nodes = new SortedSet<string>(StringComparer.Ordinal);
+
+			foreach (List<Endpoint> peer in input)
+			{
+				nodes.Add(peer[0].nodeName);
+			}
+
+			foreach (string message in collisions)
+			{
+				string subject = CollisionSubject(message, input);
+
+				if (subject != null)
+				{
+					nodes.Remove(subject);
+				}
+			}
+
+			SortedSet<string> expNodes = new SortedSet<string>(StringComparer.Ordinal);
+
+			foreach (object name in AsList(Get(expect, "nodes")))
+			{
+				expNodes.Add(AsString(name));
+			}
+
+			if (!expNodes.SetEquals(nodes))
+			{
+				return new Outcome(Fail, "expected nodes " + FormatSet(expNodes) + ", got " + FormatSet(nodes));
+			}
+
+			return new Outcome(Pass, null);
+		}
+
+		/// <summary>
+		/// Apply the row's translation config to <paramref name="policy"/>. Returns an unsupported
+		/// provider name, or null when applied.
+		/// </summary>
+		private static string ApplyTranslation(ClientPolicy policy, Dictionary<string, object> config)
+		{
+			Dictionary<string, object> translation = AsMap(Get(config, "translation"));
+
+			if (translation == null)
+			{
+				policy.ipMap = StringMap(Get(config, "ip_map"));
+				return null;
+			}
+
+			string provider = AsString(translation["provider"]);
+
+			if (translation.ContainsKey("on_miss"))
+			{
+				policy.translationOnMiss = OnMiss(AsString(translation["on_miss"]));
+			}
+
+			switch (provider)
+			{
+				case "static-map":
+					policy.addressTranslator = new StaticMapAddressTranslator(StringMap(Get(translation, "static_map")));
+					return null;
+
+				case "pass-through":
+					policy.addressTranslator = PassThroughAddressTranslator.Instance;
+					return null;
+
+				case "port-map":
+					policy.addressTranslator = new PortMapAddressTranslator(StringMap(Get(translation, "port_map")));
+					return null;
+
+				default:
+					return provider;
+			}
+		}
+
+		private static List<Endpoint> PeerEndpoints(Dictionary<string, object> input)
+		{
+			if (Get(input, "hosts") == null)
+			{
+				return new List<Endpoint> { Advertised(input) };
+			}
+
+			List<Endpoint> list = new List<Endpoint>();
+
+			foreach (object item in AsList(input["hosts"]))
+			{
+				Dictionary<string, object> host = new Dictionary<string, object>(input);
+
+				foreach (KeyValuePair<string, object> entry in AsMap(item))
+				{
+					host[entry.Key] = entry.Value;
+				}
+
+				list.Add(Advertised(host));
+			}
+
+			return list;
+		}
+
+		private static Endpoint Advertised(Dictionary<string, object> input)
+		{
+			Endpoint.SourceList sourceList = AsString(input["sourceList"]).Equals("alternate") ?
+				Endpoint.SourceList.ALTERNATE : Endpoint.SourceList.STANDARD;
+
+			return new Endpoint(
+				AsString(Get(input, "nodeName")),
+				AsString(Get(input, "tlsName")),
+				AsString(input["host"]),
+				AsInt(input["port"]),
+				sourceList);
+		}
+
+		private static string CollisionSubject(string message, List<List<Endpoint>> input)
+		{
+			string subject = null;
+			int first = int.MaxValue;
+
+			foreach (List<Endpoint> peer in input)
+			{
+				int index = message.IndexOf(peer[0].nodeName, StringComparison.Ordinal);
+
+				if (index >= 0 && index < first)
+				{
+					first = index;
+					subject = peer[0].nodeName;
+				}
+			}
+
+			return subject;
+		}
+
+		private static string Category(string message)
+		{
+			Match m = Regex.Match(message, @"^Error (-?\d+),");
+
+			if (!m.Success)
+			{
+				return null;
+			}
+
+			return ResultCategories.TryGetValue(int.Parse(m.Groups[1].Value), out string category) ?
+				category : null;
+		}
+
+		private static bool Reports(string message, Dictionary<string, object> error)
+		{
+			if (!AsString(error["category"]).Equals(Category(message)))
+			{
+				return false;
+			}
+
+			foreach (object fact in AsMap(error["messageContains"]).Values)
+			{
+				List<object> values = (fact is System.Collections.IEnumerable && fact is not string) ?
+					AsList(fact) : new List<object> { fact };
+
+				foreach (object value in values)
+				{
+					if (!message.Contains(Convert.ToString(value)))
+					{
+						return false;
+					}
+				}
+			}
+
+			return true;
+		}
+
+		/// <summary>
+		/// Seed node that exposes <see cref="Node.RefreshPeers"/> for the collision harness.
+		/// </summary>
+		private sealed class PeersNode : Node
+		{
+			internal PeersNode(Cluster cluster, NodeValidator nv)
+				: base(cluster, nv)
+			{
+			}
+
+			internal void Tend(Peers peers)
+			{
+				RefreshPeers(peers);
+			}
 		}
 
 		private static Outcome Merge(Row row)

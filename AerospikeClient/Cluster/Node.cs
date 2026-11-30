@@ -430,18 +430,20 @@ namespace Aerospike.Client
 					bool nodeValidated = false;
 
 					// Try each address; skip a colliding host:port and continue (FR-46).
+					// Shared-owner check runs before HasFailed so a host already marked failed in
+					// this tend (or by the L1 harness) is still reported as a collision.
 					foreach (Host host in peer.hosts)
 					{
-						if (peers.HasFailed(host))
-						{
-							continue;
-						}
-
 						AerospikeException.TranslationCollision collision = FindCollision(peers, peer, host);
 
 						if (collision != null)
 						{
 							LogCollision(peer, host, collision);
+							continue;
+						}
+
+						if (peers.HasFailed(host))
+						{
 							continue;
 						}
 
