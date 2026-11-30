@@ -910,7 +910,16 @@ namespace Aerospike.Client
 						}
 						exceptions[i] = e;
 					}
-					else if (Log.WarnEnabled())
+
+					// FR-44 / UX-4: seed answered but cannot be used — always warn.
+					if (IsSeedRejected(e))
+					{
+						if (Log.WarnEnabled())
+						{
+							Log.Warn(context, "Seed " + seed + " failed: " + e.Message);
+						}
+					}
+					else if (!failIfNotConnected && Log.WarnEnabled())
 					{
 						Log.Warn(context, "Seed " + seed + " failed: " + Util.GetErrorMessage(e));
 					}
@@ -929,6 +938,18 @@ namespace Aerospike.Client
 
 			if (failIfNotConnected)
 			{
+				// FR-44: raise -25 (or -28) from connect when every seed was rejected.
+				if (exceptions != null)
+				{
+					foreach (Exception ex in exceptions)
+					{
+						if (IsSeedRejected(ex))
+						{
+							throw (AerospikeException)ex;
+						}
+					}
+				}
+
 				StringBuilder sb = new StringBuilder(500);
 				sb.AppendLine("Failed to connect to host(s): ");
 
@@ -937,7 +958,7 @@ namespace Aerospike.Client
 					sb.Append(seedArray[i]);
 					sb.Append(' ');
 
-					Exception ex = exceptions[i];
+					Exception ex = exceptions != null ? exceptions[i] : null;
 
 					if (ex != null)
 					{
@@ -947,6 +968,15 @@ namespace Aerospike.Client
 				throw new AerospikeException.Connection(sb.ToString());
 			}
 			return false;
+		}
+
+		/// <summary>
+		/// True when the seed answered but cannot be used: strict translation miss (FR-44) or
+		/// missing alternate address (UX-4).
+		/// </summary>
+		private static bool IsSeedRejected(Exception e)
+		{
+			return e is AerospikeException.TranslationMiss or AerospikeException.AlternateAddressMissing;
 		}
 
 		private void AddSeedAndPeers(Node seed, Peers peers)

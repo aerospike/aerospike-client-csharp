@@ -25,7 +25,7 @@ namespace Aerospike.Client
 	internal static class ConformanceAdapter
 	{
 		// Tend interval must be large enough that tendInterval/2 covers provider timeouts used by
-		// L1 fixtures (default 2000ms). C# validates deadline <= tendInterval/2; Java does not.
+		// L1 fixtures (default 2000ms). The client requires deadline <= tendInterval/2.
 		private const int TendInterval = 10000;
 
 		/// <summary>
@@ -111,7 +111,21 @@ namespace Aerospike.Client
 			{
 				select(0);
 				last = null;
-				manager.Start();
+
+				// First refresh is recorded even when it leaves no seeds (DISCOVERY_ONLY, no
+				// static). Start() throws -27 in that case; fixtures still need the empty row
+				// (e.g. no-instance-matches).
+				try
+				{
+					manager.Start();
+				}
+				catch (AerospikeException ae) when (ae.Result == ResultCode.SEED_DISCOVERY_FAILED)
+				{
+					if (last == null)
+					{
+						throw;
+					}
+				}
 
 				if (last == null)
 				{
