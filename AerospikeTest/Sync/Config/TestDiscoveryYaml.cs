@@ -225,6 +225,50 @@ namespace Aerospike.Test
 			}
 		}
 
+		[TestMethod]
+		public void DnsRecordTypeAcceptsUpperAndMixedCase()
+		{
+			(string yamlType, DnsSeedCandidateProvider.RecordType expected)[] cases =
+			[
+				("A", DnsSeedCandidateProvider.RecordType.A),
+				("SRV", DnsSeedCandidateProvider.RecordType.SRV),
+				("Srv", DnsSeedCandidateProvider.RecordType.SRV)
+			];
+
+			foreach ((string yamlType, DnsSeedCandidateProvider.RecordType expected) in cases)
+			{
+				string yaml = $"""
+					version: 1.2.0
+					static:
+					  client:
+					    discovery:
+					      provider: dns
+					      dns:
+					        record_type: {yamlType}
+					        names:
+					          - seeds.example.com
+					        servers:
+					          - 127.0.0.1
+					dynamic:
+					  client:
+					    tend_interval: 1000
+					""";
+
+				(AerospikeClient client, string path) = Open(yaml);
+
+				try
+				{
+					ClientPolicy policy = ConfigTestHelpers.GetClientPolicy(client);
+					DnsSeedCandidateProvider dns = (DnsSeedCandidateProvider)policy.seedCandidateProvider;
+					Assert.AreEqual(expected, dns.Type, yamlType);
+				}
+				finally
+				{
+					Close(client, path);
+				}
+			}
+		}
+
 		/// <summary>
 		/// Conformance aws-tags/dns client.yaml files are static-only (no dynamic section).
 		/// Missing dynamic must not discard static discovery.
@@ -249,7 +293,6 @@ namespace Aerospike.Test
 				              - prod-a
 				        port: 4710
 				        timeout_ms: 80
-				        init_timeout_ms: 100
 				        endpoint: http://127.0.0.1:59999
 				""";
 
@@ -321,7 +364,6 @@ namespace Aerospike.Test
 				        address_field: private_ip
 				        port: 3100
 				        timeout_ms: 80
-				        init_timeout_ms: 100
 				        endpoint: http://127.0.0.1:59999
 				dynamic:
 				  client:
@@ -338,7 +380,6 @@ namespace Aerospike.Test
 				Assert.AreEqual("us-east-1", aws.Region);
 				Assert.AreEqual(3100, aws.Port);
 				Assert.AreEqual(80, aws.Timeout);
-				Assert.AreEqual(100, aws.InitTimeout);
 				Assert.AreEqual(AwsEc2TagSeedCandidateProvider.AddressField.PRIVATE_IP, aws.Address);
 				Assert.AreEqual("http://127.0.0.1:59999", aws.Endpoint);
 				Assert.AreEqual(1, aws.Filters.Count);

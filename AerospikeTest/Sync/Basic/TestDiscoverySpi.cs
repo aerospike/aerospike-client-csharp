@@ -68,16 +68,18 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void EmptyResultWithNoSeedIsNotDiscoveryFailure()
+		public void EmptyResultWithNoSeedIsDiscoveryFailure()
 		{
-			Host[] snapshot = null;
 			SpiProvider provider = new SpiProvider(false);
 			ClientPolicy policy = Policy(SeedMergePolicy.MERGE);
 			SeedCandidateManager manager = new SeedCandidateManager(
-				provider, policy, [], h => snapshot = h, Log.Context.Empty);
+				provider, policy, [], _ => { }, Log.Context.Empty);
 
-			manager.Start();
-			Assert.AreEqual(0, snapshot.Length);
+			AerospikeException ae = Assert.Throws<AerospikeException>(() => manager.Start());
+			Assert.AreEqual(ResultCode.SEED_DISCOVERY_FAILED, ae.Result);
+			StringAssert.Contains(ae.Message, "returned no hosts and no seed host is left");
+			StringAssert.Contains(ae.Message, "Merge policy: merge");
+			StringAssert.Contains(ae.Message, "configured seeds: 0");
 			manager.Close();
 		}
 

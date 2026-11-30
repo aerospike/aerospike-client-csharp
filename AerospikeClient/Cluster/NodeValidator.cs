@@ -57,14 +57,24 @@ namespace Aerospike.Client
 			features = 0;
 
 			IPAddress[] addresses = Connection.GetHostAddresses(host.name, cluster.connectionTimeout);
+			List<IPAddress> remaining = new List<IPAddress>(addresses);
+			int timeout = ConnectTimeout(cluster);
 			Exception exception = null;
 
-			// Try all addresses because they might point to different nodes.
-			foreach (IPAddress address in addresses)
+			// FR-49: stagger multi-address seed connects; each attempt gets the full connect timeout.
+			while (remaining.Count > 0)
 			{
+				IPAddress address = addresses.Length > 1 ?
+					ConnectFirst(host, remaining, timeout, 0) : TakeFirst(remaining);
+
+				if (address == null)
+				{
+					break;
+				}
+
 				try
 				{
-					ValidateAddress(cluster, address, host.tlsName, host.port, true);
+					ValidateAddress(cluster, address, host.tlsName, host.port, true, 0);
 					SetHostname(host, address);
 
 					Node node = cluster.CreateNode(this, false);
@@ -96,9 +106,25 @@ namespace Aerospike.Client
 				return null;
 			}
 
-			// Exception can't be null here because Connection.GetHostAddresses()
-			// will throw exception if aliases length is zero.
-			throw exception;
+			if (exception != null)
+			{
+				throw exception;
+			}
+
+			throw new AerospikeException.Connection("No connection to " + host + " completed for " +
+				addresses.Length + " addresses with connect timeout " + timeout + "ms");
+		}
+
+		private static IPAddress TakeFirst(List<IPAddress> addresses)
+		{
+			IPAddress address = addresses[0];
+			addresses.RemoveAt(0);
+			return address;
+		}
+
+		private static int ConnectTimeout(Cluster cluster)
+		{
+			return cluster.connectionTimeout > 0 ? cluster.connectionTimeout : cluster.tendInterval;
 		}
 
 		private bool ValidatePeers(Peers peers, Node node)
@@ -149,8 +175,8 @@ namespace Aerospike.Client
 		/// <summary>
 		/// Verify that a host alias references a valid node. When the host resolves to several
 		/// addresses, connects are started one at a time, the last validated address first, then in
-		/// DNS order, the next one when the stagger delay passes or an earlier connect fails
-		/// (FR-49). All connects end by min(connectTimeout, tendInterval).
+		/// DNS order (FR-49). Each connect gets the full connect timeout; the tend interval bounds
+		/// the whole attempt so one host cannot hold the tend longer than that.
 		/// </summary>
 		public void ValidateNode(Cluster cluster, Host host)
 		{
@@ -187,17 +213,14 @@ namespace Aerospike.Client
 				}
 			}
 
-			int bound = cluster.connectionTimeout > 0
-				? Math.Min(cluster.connectionTimeout, cluster.tendInterval)
-				: cluster.tendInterval;
-			int delayMs = Math.Min(StaggerDelayMs, Math.Max(1, bound / addresses.Length));
+			int timeout = ConnectTimeout(cluster);
 			long deadline = Stopwatch.GetTimestamp() +
-				(long)(bound * (Stopwatch.Frequency / 1000.0));
+				(long)(cluster.tendInterval * (Stopwatch.Frequency / 1000.0));
 			Exception exception = null;
 
 			while (true)
 			{
-				IPAddress address = ConnectFirst(host, remaining, delayMs, deadline);
+				IPAddress address = ConnectFirst(host, remaining, timeout, deadline);
 
 				if (address == null)
 				{
@@ -232,14 +255,14 @@ namespace Aerospike.Client
 			}
 
 			throw new AerospikeException.Connection("No connection to " + host + " completed for " +
-				addresses.Length + " addresses within " + bound + "ms");
+				addresses.Length + " addresses with connect timeout " + timeout +
+				"ms within tend interval " + cluster.tendInterval + "ms");
 		}
 
 		/// <summary>
-		/// Stagger TCP connects across <paramref name="addresses"/> (FR-49) and return those that
-		/// completed within <paramref name="boundMs"/>, preferred first then DNS order. Used by
-		/// unit tests; production multi-address validation uses
-		/// <see cref="ValidateNode(Cluster, Host)"/>.
+		/// Stagger TCP connects across <paramref name="addresses"/> (FR-49) and return the first that
+		/// completed within <paramref name="boundMs"/>, preferred first then DNS order. Used by unit
+		/// tests; production multi-address validation uses <see cref="ValidateNode(Cluster, Host)"/>.
 		/// </summary>
 		internal static IPAddress[] ConnectAll(int boundMs, int port, IPAddress preferred, IPAddress[] addresses)
 		{
@@ -265,14 +288,13 @@ namespace Aerospike.Client
 				}
 			}
 
-			int delayMs = Math.Min(StaggerDelayMs, Math.Max(1, boundMs / Math.Max(1, addresses.Length)));
 			long deadline = Stopwatch.GetTimestamp() +
 				(long)(boundMs * (Stopwatch.Frequency / 1000.0));
 			Host host = new Host("connect-all", port);
 
 			// One staggered race: return the first address that connects. Remaining in-flight
 			// connects are closed by ConnectFirst (same as Java validateAny's first win).
-			IPAddress winner = ConnectFirst(host, remaining, delayMs, deadline);
+			IPAddress winner = ConnectFirst(host, remaining, boundMs, deadline);
 
 			if (winner == null)
 			{
@@ -284,32 +306,84 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
-		/// Return the first address whose connect completes, or null when none completes by the
-		/// deadline. The returned address and addresses whose connect failed are removed from
-		/// <paramref name="addresses"/>.
+		/// Return the first address whose connect completes, or null when every connect fails or the
+		/// deadline passes. Connects are started one at a time with a fixed <see cref="StaggerDelayMs"/>
+		/// stagger; each gets up to <paramref name="connectTimeoutMs"/>, cut short by
+		/// <paramref name="deadlineTicks"/> when non-zero. The returned address and addresses whose
+		/// connect failed are removed from <paramref name="addresses"/>.
 		/// </summary>
-		internal static IPAddress ConnectFirst(Host host, List<IPAddress> addresses, int delayMs, long deadlineTicks)
+		internal static IPAddress ConnectFirst(
+			Host host,
+			List<IPAddress> addresses,
+			int connectTimeoutMs,
+			long deadlineTicks)
 		{
 			IPAddress connected = null;
 			int next = 0;
-			List<(IPAddress Address, Socket Socket, Task Task)> pending = new List<(IPAddress, Socket, Task)>();
+			List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending =
+				new List<(IPAddress, Socket, Task, long)>();
 			long nextStart = Stopwatch.GetTimestamp();
+			long staggerTicks = (long)(StaggerDelayMs * (Stopwatch.Frequency / 1000.0));
+			long connectLimitTicks = (long)(connectTimeoutMs * (Stopwatch.Frequency / 1000.0));
 
 			try
 			{
 				while (connected == null)
 				{
 					long now = Stopwatch.GetTimestamp();
+					bool open = deadlineTicks == 0 || now - deadlineTicks < 0;
 
-					if (now - deadlineTicks >= 0)
+					// Drop attempts that exceeded their per-connect timeout.
+					for (int i = pending.Count - 1; i >= 0; i--)
 					{
-						break;
+						(IPAddress Address, Socket Socket, Task Task, long Expire) item = pending[i];
+
+						if (item.Task.IsCompleted || now - item.Expire < 0)
+						{
+							continue;
+						}
+
+						if (Log.DebugEnabled())
+						{
+							Log.Debug("Address " + item.Address + ' ' + host.port +
+								" failed: connect timed out");
+						}
+
+						try
+						{
+							item.Socket.Dispose();
+						}
+						catch
+						{
+						}
+
+						pending.RemoveAt(i);
+						int index = addresses.IndexOf(item.Address);
+
+						if (index >= 0)
+						{
+							addresses.RemoveAt(index);
+
+							if (index < next)
+							{
+								next--;
+							}
+						}
+
+						nextStart = now;
 					}
 
-					if (next < addresses.Count && now - nextStart >= 0)
+					if (open && next < addresses.Count && now - nextStart >= 0)
 					{
 						IPAddress address = addresses[next];
-						int state = StartConnect(pending, address, host.port);
+						long end = now + connectLimitTicks;
+
+						if (deadlineTicks != 0 && end - deadlineTicks > 0)
+						{
+							end = deadlineTicks;
+						}
+
+						int state = StartConnect(pending, address, host.port, end);
 
 						if (state == 0) // CONNECTED immediately
 						{
@@ -320,7 +394,7 @@ namespace Aerospike.Client
 						if (state == 1) // PENDING
 						{
 							next++;
-							nextStart = now + (long)(delayMs * (Stopwatch.Frequency / 1000.0));
+							nextStart = now + staggerTicks;
 						}
 						else // FAILED
 						{
@@ -330,27 +404,39 @@ namespace Aerospike.Client
 						continue;
 					}
 
-					if (pending.Count == 0)
+					bool more = open && next < addresses.Count &&
+						(deadlineTicks == 0 || nextStart - deadlineTicks < 0);
+
+					if (pending.Count == 0 && !more)
 					{
 						break;
 					}
 
 					int waitMs;
 
-					if (next < addresses.Count && nextStart - deadlineTicks < 0)
+					if (more && (pending.Count == 0 || nextStart - EarliestExpire(pending) < 0))
 					{
 						waitMs = (int)Math.Max(1,
 							(nextStart - now) / (Stopwatch.Frequency / 1000.0));
 					}
-					else
+					else if (pending.Count > 0)
+					{
+						waitMs = (int)Math.Max(1,
+							(EarliestExpire(pending) - now) / (Stopwatch.Frequency / 1000.0));
+					}
+					else if (deadlineTicks != 0)
 					{
 						waitMs = (int)Math.Max(1,
 							(deadlineTicks - now) / (Stopwatch.Frequency / 1000.0));
 					}
+					else
+					{
+						break;
+					}
 
 					List<Task> running = new List<Task>(pending.Count);
 
-					foreach ((IPAddress Address, Socket Socket, Task Task) item in pending)
+					foreach ((IPAddress Address, Socket Socket, Task Task, long Expire) item in pending)
 					{
 						if (!item.Task.IsCompleted)
 						{
@@ -375,7 +461,7 @@ namespace Aerospike.Client
 
 					for (int i = pending.Count - 1; i >= 0; i--)
 					{
-						(IPAddress Address, Socket Socket, Task Task) item = pending[i];
+						(IPAddress Address, Socket Socket, Task Task, long Expire) item = pending[i];
 
 						if (!item.Task.IsCompleted)
 						{
@@ -426,7 +512,7 @@ namespace Aerospike.Client
 			}
 			finally
 			{
-				foreach ((IPAddress Address, Socket Socket, Task Task) item in pending)
+				foreach ((IPAddress Address, Socket Socket, Task Task, long Expire) item in pending)
 				{
 					try
 					{
@@ -446,13 +532,29 @@ namespace Aerospike.Client
 			return connected;
 		}
 
+		private static long EarliestExpire(List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending)
+		{
+			long earliest = long.MaxValue;
+
+			foreach ((IPAddress Address, Socket Socket, Task Task, long Expire) item in pending)
+			{
+				if (item.Expire < earliest)
+				{
+					earliest = item.Expire;
+				}
+			}
+
+			return earliest;
+		}
+
 		/// <summary>
 		/// 0 = connected immediately, 1 = pending, 2 = failed.
 		/// </summary>
 		private static int StartConnect(
-			List<(IPAddress Address, Socket Socket, Task Task)> pending,
+			List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending,
 			IPAddress address,
-			int port)
+			int port,
+			long expireTicks)
 		{
 			Socket socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
 
@@ -485,7 +587,7 @@ namespace Aerospike.Client
 					return 2;
 				}
 
-				pending.Add((address, socket, task));
+				pending.Add((address, socket, task, expireTicks));
 				return 1;
 			}
 			catch (Exception e)
@@ -590,6 +692,9 @@ namespace Aerospike.Client
 			int timeoutMs)
 		{
 			int timeout = timeoutMs > 0 ? timeoutMs : cluster.connectionTimeout;
+			// FR-44: with on_miss strict, a seed must have a translation for its own address.
+			bool strictSeed = detectLoadBalancer &&
+				cluster.translationOnMiss == TranslationMissMode.STRICT;
 			IPEndPoint socketAddress = new IPEndPoint(address, port);
 			Connection conn = (cluster.tlsPolicy != null) ?
 				new TlsConnection(cluster, tlsName, socketAddress, timeout, null) :
@@ -613,8 +718,9 @@ namespace Aerospike.Client
 						conn = sc.clearConn;
 
 						// Disable load balancer detection since non-TLS address has already
-						// been retrieved via service info command.
+						// been retrieved and translated via service info command.
 						detectLoadBalancer = false;
+						strictSeed = false;
 					}
 				}
 
@@ -643,10 +749,11 @@ namespace Aerospike.Client
 					}
 				}
 
-				if (detectLoadBalancer || cluster.useServicesAlternate)
+				if (detectLoadBalancer || cluster.useServicesAlternate || strictSeed)
 				{
 					// Seed may be load balancer with changing address. Determine real address.
 					// The alternate address list must also contain the node itself.
+					// A strict seed must also have a translation for its own address.
 					addressCommand = (cluster.tlsPolicy != null) ?
 						cluster.useServicesAlternate ? "service-tls-alt" : "service-tls-std" :
 						cluster.useServicesAlternate ? "service-clear-alt" : "service-clear-std";
@@ -687,6 +794,14 @@ namespace Aerospike.Client
 				if (detectLoadBalancer)
 				{
 					SetAddress(cluster, map, addressCommand, tlsName);
+				}
+				else if (strictSeed)
+				{
+					if (map.TryGetValue(addressCommand, out string result) &&
+						!string.IsNullOrEmpty(result))
+					{
+						TranslateHosts(cluster, this.name, tlsName, Host.ParseServiceHosts(result));
+					}
 				}
 			}
 			catch (Exception)
@@ -817,25 +932,11 @@ namespace Aerospike.Client
 				return;
 			}
 
-			List<Host> hosts = Host.ParseServiceHosts(result);
-			Host h;
+			List<Host> hosts = TranslateHosts(cluster, this.name, tlsName, Host.ParseServiceHosts(result));
 
 			// Search real hosts for seed.
-			foreach (Host host in hosts)
+			foreach (Host h in hosts)
 			{
-				try
-				{
-					h = TranslateServiceHost(cluster, host);
-				}
-				catch (AerospikeException.TranslationMiss tm)
-				{
-					if (Log.WarnEnabled())
-					{
-						Log.Warn(cluster.context, tm.Message);
-					}
-					continue;
-				}
-
 				if (h.Equals(this.primaryHost))
 				{
 					// Found seed which is not a load balancer.
@@ -845,23 +946,10 @@ namespace Aerospike.Client
 
 			// Seed not found, so seed is probably a load balancer.
 			// Find first valid real host.
-			foreach (Host host in hosts)
+			foreach (Host h in hosts)
 			{
 				try
 				{
-					try
-					{
-						h = TranslateServiceHost(cluster, host);
-					}
-					catch (AerospikeException.TranslationMiss tm)
-					{
-						if (Log.WarnEnabled())
-						{
-							Log.Warn(cluster.context, tm.Message);
-						}
-						continue;
-					}
-
 					IPAddress[] addresses = Connection.GetHostAddresses(h.name, cluster.connectionTimeout);
 
 					foreach (IPAddress address in addresses)
@@ -916,10 +1004,34 @@ namespace Aerospike.Client
 			}
 		}
 
-		private Host TranslateServiceHost(Cluster cluster, Host host)
+		/// <summary>
+		/// Translate the addresses a node advertises. A strict miss skips the address. When every
+		/// address misses, the first miss is thrown.
+		/// </summary>
+		private static List<Host> TranslateHosts(Cluster cluster, string nodeName, string tlsName, List<Host> hosts)
 		{
-			string tls = host.tlsName ?? primaryHost?.tlsName;
-			return cluster.TranslateAddress(name, tls, host.name, host.port);
+			List<Host> translated = new List<Host>(hosts.Count);
+			AerospikeException.TranslationMiss miss = null;
+
+			foreach (Host host in hosts)
+			{
+				try
+				{
+					string tls = host.tlsName ?? tlsName;
+					translated.Add(cluster.TranslateAddress(nodeName, tls, host.name, host.port));
+				}
+				catch (AerospikeException.TranslationMiss tm)
+				{
+					miss ??= tm;
+				}
+			}
+
+			if (miss != null && translated.Count == 0)
+			{
+				throw miss;
+			}
+
+			return translated;
 		}
 	}
 
@@ -944,24 +1056,16 @@ namespace Aerospike.Client
 			map.TryGetValue("node", out string nodeName);
 			List<Host> hosts = Host.ParseServiceHosts(result);
 			Host clearHost;
+			AerospikeException.TranslationMiss miss = null;
+			int translated = 0;
 
 			// Find first valid non-TLS host.
 			foreach (Host host in hosts)
 			{
 				try
 				{
-					try
-					{
-						clearHost = cluster.TranslateAddress(nodeName, tlsName, host.name, host.port);
-					}
-					catch (AerospikeException.TranslationMiss tm)
-					{
-						if (Log.WarnEnabled())
-						{
-							Log.Warn(cluster.context, tm.Message);
-						}
-						continue;
-					}
+					clearHost = cluster.TranslateAddress(nodeName, tlsName, host.name, host.port);
+					translated++;
 
 					IPAddress[] addresses = Connection.GetHostAddresses(clearHost.name, cluster.connectionTimeout);
 
@@ -995,11 +1099,21 @@ namespace Aerospike.Client
 						}
 					}
 				}
+				catch (AerospikeException.TranslationMiss tm)
+				{
+					miss ??= tm;
+				}
 				catch (Exception)
 				{
 					// Try next host.
 				}
 			}
+
+			if (miss != null && translated == 0)
+			{
+				throw miss;
+			}
+
 			throw new AerospikeException("Invalid non-TLS address: " + result);
 		}
 	}

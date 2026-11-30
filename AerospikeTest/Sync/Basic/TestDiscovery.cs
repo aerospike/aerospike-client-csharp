@@ -321,7 +321,6 @@ namespace Aerospike.Test
 				.Region("us-east-1")
 				.TagFilter("aerospike-cluster", "prod-a")
 				.Timeout(15000)
-				.InitTimeout(15000)
 				.Build();
 
 			Host[] seeds = [new Host("127.0.0.1", 3000)];
@@ -382,7 +381,9 @@ namespace Aerospike.Test
 			manager.Tend(3, 1000);
 
 			Assert.IsTrue(manager.IsDeadlineCircuitOpen);
+			// FR-41: late successes were published; MERGE keeps static "init" first.
 			Assert.AreEqual("init", published[0].name);
+			CollectionAssert.Contains(Array.ConvertAll(published, h => h.name), "fresh");
 
 			int callsAfterTrip = provider.Calls;
 			manager.Tend(4, 1000);

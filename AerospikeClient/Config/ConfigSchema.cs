@@ -147,7 +147,6 @@ namespace Aerospike.Client.Config
 		public int? port { get; set; }
 		public string tls_name { get; set; }
 		public int? timeout_ms { get; set; }
-		public int? init_timeout_ms { get; set; }
 		public string endpoint { get; set; }
 	}
 

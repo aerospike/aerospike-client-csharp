@@ -59,6 +59,19 @@ namespace Aerospike.Test
 			}
 		}
 
+		/// <summary>
+		/// Translator that maps only the seed node's advertised address (identity), so a peer
+		/// is a miss under <see cref="TranslationMissMode.STRICT"/>.
+		/// </summary>
+		public sealed class SeedOnlyTranslator : IAddressTranslator
+		{
+			public Host Translate(Endpoint advertised)
+			{
+				return nodeA.Equals(advertised.nodeName) ?
+					new Host(advertised.host, advertised.port) : null;
+			}
+		}
+
 		[ClassInitialize]
 		public static void ClassInit(TestContext context)
 		{
@@ -101,12 +114,24 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void EmptyIpMapStrictDropsPeer()
+		public void EmptyIpMapStrictRejectsSeed()
 		{
 			ClientPolicy policy = NewPolicy();
 			policy.ipMap = new Dictionary<string, string>();
 			policy.translationOnMiss = TranslationMissMode.STRICT;
-			AssertMisses("ipmap-empty-strict", policy, "static-map");
+
+			AerospikeException.TranslationMiss e = Assert.Throws<AerospikeException.TranslationMiss>(
+				() =>
+				{
+					using AerospikeClient client = new AerospikeClient(policy, new Host(host, portA));
+				});
+
+			Console.WriteLine("ON-MISS-SEED ipmap-empty-strict " + e.Message);
+
+			foreach (string part in new string[] {nodeA, "alternate", "static-map"})
+			{
+				Assert.IsTrue(e.Message.Contains(part), part + " not in: " + e.Message);
+			}
 		}
 
 		[TestMethod]
@@ -119,12 +144,12 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void CustomEmptyStrictDropsPeer()
+		public void CustomSeedOnlyStrictDropsPeer()
 		{
 			ClientPolicy policy = NewPolicy();
-			policy.addressTranslator = new EmptyTranslator();
+			policy.addressTranslator = new SeedOnlyTranslator();
 			policy.translationOnMiss = TranslationMissMode.STRICT;
-			AssertMisses("custom-empty-strict", policy, typeof(EmptyTranslator).FullName);
+			AssertMisses("custom-seed-only-strict", policy, typeof(SeedOnlyTranslator).FullName);
 		}
 
 		[TestMethod]

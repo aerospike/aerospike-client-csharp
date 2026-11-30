@@ -63,6 +63,26 @@ namespace Aerospike.Test
 		}
 
 		/// <summary>
+		/// Translator that maps only the named seed node's advertised address (identity), so a peer
+		/// is a miss under <see cref="TranslationMissMode.STRICT"/>.
+		/// </summary>
+		public sealed class SeedOnlyTranslator : IAddressTranslator
+		{
+			private readonly string seedName;
+
+			public SeedOnlyTranslator(string seedName)
+			{
+				this.seedName = seedName;
+			}
+
+			public Host Translate(Endpoint advertised)
+			{
+				return seedName.Equals(advertised.nodeName) ?
+					new Host(advertised.host, advertised.port) : null;
+			}
+		}
+
+		/// <summary>
 		/// Translator that delegates to a function, so a test can swap the mapping mid run.
 		/// </summary>
 		internal sealed class FuncTranslator : IAddressTranslator
@@ -771,30 +791,40 @@ namespace Aerospike.Test
 		}
 
 		/// <summary>
-		/// on_miss strict with an empty static-map (ipMap): every peer misses, the UX-2 error names the
-		/// peer, its advertised endpoint, the standard list and the translator, and is repeated every
-		/// tend. Only the seed is a <see cref="Node"/> and serves the keys it holds.
+		/// on_miss strict with an empty static-map (ipMap): FR-44 rejects the seed because its own
+		/// advertised address also misses (-25).
 		/// </summary>
 		[TestMethod]
-		public void StrictEmptyIpMapDropsPeers()
+		public void StrictEmptyIpMapRejectsSeed()
 		{
 			ClientPolicy policy = L2Topology.Policy();
 			policy.ipMap = new Dictionary<string, string>();
 			policy.translationOnMiss = TranslationMissMode.STRICT;
-			AssertStrictMissDropsPeers("ipmap-empty-strict", policy, "static-map");
+
+			L2Node seed = L2Topology.Nodes()[0];
+			AerospikeException.TranslationMiss e = Assert.Throws<AerospikeException.TranslationMiss>(
+				() => new AerospikeClient(policy, L2Topology.Seed()).Close());
+
+			Console.WriteLine("L2-MISS-SEED ipmap-empty-strict " + e.Message);
+
+			foreach (string part in new string[] {seed.Name, "standard", "static-map"})
+			{
+				Assert.IsTrue(e.Message.Contains(part), part + " not in: " + e.Message);
+			}
 		}
 
 		/// <summary>
-		/// on_miss strict with a custom translator that maps nothing: as with the empty ipMap, named by
-		/// the translator class.
+		/// on_miss strict with a translator that maps only the seed: peers miss every tend, UX-2 names
+		/// the peer, and only the seed is a <see cref="Node"/>.
 		/// </summary>
 		[TestMethod]
-		public void StrictEmptyCustomTranslatorDropsPeers()
+		public void StrictSeedOnlyTranslatorDropsPeers()
 		{
+			L2Node seed = L2Topology.Nodes()[0];
 			ClientPolicy policy = L2Topology.Policy();
-			policy.addressTranslator = new EmptyTranslator();
+			policy.addressTranslator = new SeedOnlyTranslator(seed.Name);
 			policy.translationOnMiss = TranslationMissMode.STRICT;
-			AssertStrictMissDropsPeers("custom-empty-strict", policy, typeof(EmptyTranslator).FullName);
+			AssertStrictMissDropsPeers("custom-seed-only-strict", policy, typeof(SeedOnlyTranslator).FullName);
 		}
 
 		private static void AssertStrictMissDropsPeers(string row, ClientPolicy policy, string translator)

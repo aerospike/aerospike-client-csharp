@@ -52,9 +52,8 @@ namespace Aerospike.Client
 	/// </para>
 	/// <para>
 	/// All I/O of one refresh, credentials included, is bounded by <see cref="Builder.Timeout"/>
-	/// (default 5000 ms), including the first refresh. <see cref="Builder.InitTimeout"/> may still
-	/// override the first-refresh budget. The provider starts no thread and uses no HTTP proxy.
-	/// <see cref="SupportsDeadline"/> is false: use <see cref="DiscoveryExecutionMode.THREAD"/>
+	/// (default 5000 ms), including the first refresh. The provider starts no thread and uses no HTTP
+	/// proxy. <see cref="SupportsDeadline"/> is false: use <see cref="DiscoveryExecutionMode.THREAD"/>
 	/// (default). <c>timeout_ms</c> must not exceed <see cref="ClientPolicy.discoveryRefreshTimeoutMs"/>.
 	/// </para>
 	/// </summary>
@@ -153,9 +152,6 @@ namespace Aerospike.Client
 		/// <summary>Default refresh timeout in milliseconds (tech spec <c>aws.timeout_ms</c>).</summary>
 		public const int DefaultTimeout = 5000;
 
-		/// <summary>Default first refresh timeout in milliseconds.</summary>
-		public const int DefaultInitTimeout = 5000;
-
 		internal const string ApiVersion = "2016-11-15";
 		internal const string StateFilter = "instance-state-name";
 
@@ -170,7 +166,6 @@ namespace Aerospike.Client
 		private readonly int port;
 		private readonly string tlsName;
 		private readonly int timeout;
-		private readonly int initTimeout;
 		private readonly string endpoint;
 		private readonly Uri uri;
 		private readonly string hostHeader;
@@ -254,11 +249,6 @@ namespace Aerospike.Client
 				throw new AerospikeException("Invalid AWS EC2 seed provider timeout: " + builder.timeout);
 			}
 
-			if (builder.initTimeout <= 0)
-			{
-				throw new AerospikeException("Invalid AWS EC2 seed provider initTimeout: " + builder.initTimeout);
-			}
-
 			if (builder.credentials != null && builder.credentialsHook != null)
 			{
 				throw new AerospikeException(
@@ -285,7 +275,6 @@ namespace Aerospike.Client
 			this.port = builder.port;
 			this.tlsName = builder.tlsName;
 			this.timeout = builder.timeout;
-			this.initTimeout = builder.initTimeout;
 			this.endpoint = builder.endpoint;
 			this.hostHeader = AwsHttp.Host(uri);
 			this.path = string.IsNullOrEmpty(uri.AbsolutePath) ? "/" : uri.AbsolutePath;
@@ -348,7 +337,7 @@ namespace Aerospike.Client
 		/// <inheritdoc/>
 		public List<Host> RefreshSeedCandidates(SeedCandidateContext ctx)
 		{
-			int budget = ctx.tendIteration == 0 ? initTimeout : timeout;
+			int budget = timeout;
 			long deadline = AwsHttp.Deadline(budget);
 			Credentials credentials = chain.Get(deadline);
 			SortedSet<string> addresses = new SortedSet<string>(StringComparer.Ordinal);
@@ -434,12 +423,12 @@ namespace Aerospike.Client
 			}
 			catch (TimeoutException)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: DescribeInstances timed out after " + budget + "ms");
 			}
 			catch (IOException e)
 			{
-				throw new AerospikeException("AWS EC2 seed provider: DescribeInstances failed: " +
+				throw new SeedCandidateException("AWS EC2 seed provider: DescribeInstances failed: " +
 					AwsXml.Redact(e.ToString(), credentials.secretAccessKey, credentials.sessionToken, signature));
 			}
 
@@ -455,7 +444,7 @@ namespace Aerospike.Client
 			}
 			catch (Exception e)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: invalid DescribeInstances response: " + e.Message);
 			}
 		}
@@ -483,9 +472,6 @@ namespace Aerospike.Client
 
 		/// <summary>Total timeout in milliseconds for one refresh, credentials included.</summary>
 		public int Timeout => timeout;
-
-		/// <summary>Total timeout in milliseconds for the first refresh, credentials included.</summary>
-		public int InitTimeout => initTimeout;
 
 		/// <summary>Configured EC2 endpoint, or null for the regional endpoint.</summary>
 		public string Endpoint => endpoint;
@@ -515,7 +501,6 @@ namespace Aerospike.Client
 			internal int port = DefaultPort;
 			internal string tlsName;
 			internal int timeout = DefaultTimeout;
-			internal int initTimeout = DefaultInitTimeout;
 			internal string endpoint;
 			internal Credentials credentials;
 			internal CredentialsHook credentialsHook;
@@ -615,17 +600,6 @@ namespace Aerospike.Client
 			public Builder Timeout(int timeout)
 			{
 				this.timeout = timeout;
-				return this;
-			}
-
-			/// <summary>
-			/// Total time in milliseconds for the first refresh, which runs in the client constructor and
-			/// resolves the credential chain. Must be greater than zero. Default:
-			/// <see cref="DefaultInitTimeout"/>.
-			/// </summary>
-			public Builder InitTimeout(int initTimeout)
-			{
-				this.initTimeout = initTimeout;
 				return this;
 			}
 

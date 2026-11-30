@@ -95,8 +95,6 @@ namespace Aerospike.Client
 
 				if (provider is AwsEc2TagSeedCandidateProvider aws)
 				{
-					// Per-refresh timeout must fit the manager's refresh budget. InitTimeout may be
-					// longer so the first refresh can wait for a cold provider (aws-tags YAML).
 					if (aws.Timeout > refreshTimeoutMs)
 					{
 						throw new AerospikeException("AWS EC2 seed provider timeout " + aws.Timeout +
@@ -186,11 +184,9 @@ namespace Aerospike.Client
 			initSeeds = merged;
 			MarkInitialRefreshDone();
 
-			if (error != null && merged.Length == 0)
+			if (merged.Length == 0 && (error != null || provider is not StaticSeedCandidateProvider))
 			{
-				throw new AerospikeException(ResultCode.SEED_DISCOVERY_FAILED,
-					"Seed candidate provider " + ProviderName(provider) +
-					" failed and no seed host is left: " + error.Message, error);
+				throw SeedDiscoveryFailed(error);
 			}
 		}
 
@@ -207,17 +203,27 @@ namespace Aerospike.Client
 
 			if (!initialRefreshEvent.Wait(refreshTimeoutMs))
 			{
-				throw new AerospikeException(ResultCode.SEED_DISCOVERY_FAILED,
-					"Seed candidate provider " + ProviderName(provider) +
-					" did not produce an initial snapshot within " + refreshTimeoutMs + "ms");
+				throw SeedDiscoveryFailed(new AerospikeException(
+					"First refresh did not complete within the discovery refresh timeout " +
+					refreshTimeoutMs + "ms"));
 			}
 
 			if (snapshot.Length == 0 && initSeeds.Length == 0)
 			{
-				throw new AerospikeException(ResultCode.SEED_DISCOVERY_FAILED,
-					"Seed candidate provider " + ProviderName(provider) +
-					" failed and no seed host is left");
+				throw SeedDiscoveryFailed(null);
 			}
+		}
+
+		private AerospikeException SeedDiscoveryFailed(Exception error)
+		{
+			string reason = error != null ?
+				"failed and no seed host is left: " + error.Message :
+				"returned no hosts and no seed host is left";
+
+			return new AerospikeException(ResultCode.SEED_DISCOVERY_FAILED,
+				"Seed candidate provider " + ProviderName(provider) + ' ' + reason +
+				". Merge policy: " + mergePolicy.ToString().ToLowerInvariant() +
+				", configured seeds: " + staticSeeds.Length, error);
 		}
 
 		/// <summary>
@@ -265,41 +271,33 @@ namespace Aerospike.Client
 			sw.Stop();
 			long elapsed = sw.ElapsedMilliseconds;
 
-			if (elapsed > tendRefreshDeadlineMs)
+			// FR-41: publish a successful late refresh (including empty REPLACE); failures keep last.
+			if (error == null && hosts != null)
 			{
-				int count = Interlocked.Increment(ref overrunCount);
+				PublishSnapshot(Merge(hosts, false));
+			}
 
-				if (Log.WarnEnabled())
-				{
-					Log.Warn(logContext, "Seed candidate refresh took " + elapsed +
-						"ms, exceeding tend deadline " + tendRefreshDeadlineMs +
-						"ms. Consecutive overruns: " + count);
-				}
-
-				if (count >= MaxOverruns)
-				{
-					deadlineCircuitOpen = true;
-					PublishSnapshot(initSeeds);
-					Log.Error(logContext, "Seed candidate provider exceeded tend deadline " + count +
-						" consecutive times. Provider disabled for this client and initial seeds restored");
-				}
-
+			if (elapsed <= tendRefreshDeadlineMs)
+			{
+				Interlocked.Exchange(ref overrunCount, 0);
 				return;
 			}
 
-			Interlocked.Exchange(ref overrunCount, 0);
+			int count = Interlocked.Increment(ref overrunCount);
 
-			// Provider failure or a null result keeps the previous snapshot (Java SeedRefresher parity).
-			if (error != null || hosts == null)
+			if (Log.WarnEnabled())
 			{
-				return;
+				Log.Warn(logContext, "Seed candidate refresh took " + elapsed +
+					"ms, exceeding tend deadline " + tendRefreshDeadlineMs +
+					"ms. Consecutive overruns: " + count);
 			}
 
-			Host[] seeds = Merge(hosts, false);
-
-			if (seeds.Length > 0)
+			if (count >= MaxOverruns)
 			{
-				PublishSnapshot(seeds);
+				deadlineCircuitOpen = true;
+				// Keep the last published snapshot (do not restore init seeds).
+				Log.Error(logContext, "Seed candidate provider exceeded tend deadline " + count +
+					" consecutive times. Provider disabled for this client and the last published seeds kept");
 			}
 		}
 
@@ -429,7 +427,7 @@ namespace Aerospike.Client
 			{
 				bool init = !initialRefreshDone;
 				Host[] discovered = RefreshOrEmpty(tendIteration++, out Exception error);
-				Host[] merged = Merge(discovered, init);
+				Host[] merged = Merge(discovered ?? Array.Empty<Host>(), init);
 
 				if (init)
 				{
@@ -443,8 +441,9 @@ namespace Aerospike.Client
 							" failed and no seed host is left: " + error.Message);
 					}
 				}
-				else if (merged.Length > 0)
+				else if (error == null && discovered != null)
 				{
+					// Successful periodic refresh, including an empty REPLACE result.
 					PublishSnapshot(merged);
 				}
 

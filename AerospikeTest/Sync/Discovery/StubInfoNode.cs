@@ -52,6 +52,12 @@ namespace Aerospike.Test
 			Values["replicas"] = "";
 			Values["peers-generation"] = "1";
 			Values["build"] = "8.1.0.0";
+			// Empty until a test sets them: FR-44 requests these under on_miss strict, and "ok"
+			// is not a valid host list (ParseServiceHosts would throw).
+			Values["service-clear-std"] = "";
+			Values["service-clear-alt"] = "";
+			Values["service-tls-std"] = "";
+			Values["service-tls-alt"] = "";
 
 			Thread thread = new Thread(Accept) { IsBackground = true, Name = "stub-" + name };
 			thread.Start();

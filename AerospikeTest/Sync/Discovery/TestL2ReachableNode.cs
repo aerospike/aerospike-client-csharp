@@ -142,33 +142,45 @@ namespace Aerospike.Test
 		}
 
 		/// <summary>
-		/// useServicesAlternate, on_miss strict and an empty ipMap: the peer with an alternate address
-		/// misses on the alternate list on every tend and only the seed is a <see cref="Node"/>.
+		/// useServicesAlternate, on_miss strict and an empty ipMap: FR-44 rejects the seed because its
+		/// own alternate address also misses (-25).
 		/// </summary>
 		[TestMethod]
-		public void AlternateEmptyIpMapStrictDropsPeer()
+		public void AlternateEmptyIpMapStrictRejectsSeed()
 		{
 			RequireAlternates();
 
+			L2Node seed = WithAlternate(L2Topology.Nodes())[0];
 			ClientPolicy policy = AlternatePolicy();
 			policy.ipMap = new Dictionary<string, string>();
 			policy.translationOnMiss = TranslationMissMode.STRICT;
-			AssertAlternateMisses("alternate-ipmap-empty-strict", policy, "static-map");
+
+			AerospikeException.TranslationMiss e = Assert.Throws<AerospikeException.TranslationMiss>(
+				() => new AerospikeClient(policy, new Host(L2Topology.Host, seed.Port)).Close());
+
+			Console.WriteLine("L2-ALT-SEED ipmap-empty-strict " + e.Message);
+
+			foreach (string part in new string[] {seed.Name, "alternate", "static-map"})
+			{
+				Assert.IsTrue(e.Message.Contains(part), part + " not in: " + e.Message);
+			}
 		}
 
 		/// <summary>
-		/// useServicesAlternate, on_miss strict and a custom translator that maps nothing: as with the
-		/// empty ipMap, named by the translator class.
+		/// useServicesAlternate, on_miss strict and a translator that maps only the seed: the peer
+		/// misses on the alternate list every tend and only the seed is a <see cref="Node"/>.
 		/// </summary>
 		[TestMethod]
-		public void AlternateEmptyCustomStrictDropsPeer()
+		public void AlternateSeedOnlyCustomStrictDropsPeer()
 		{
 			RequireAlternates();
 
+			L2Node seed = WithAlternate(L2Topology.Nodes())[0];
 			ClientPolicy policy = AlternatePolicy();
-			policy.addressTranslator = new TestL2Topology.EmptyTranslator();
+			policy.addressTranslator = new TestL2Topology.SeedOnlyTranslator(seed.Name);
 			policy.translationOnMiss = TranslationMissMode.STRICT;
-			AssertAlternateMisses("alternate-custom-empty-strict", policy, typeof(TestL2Topology.EmptyTranslator).FullName);
+			AssertAlternateMisses("alternate-custom-seed-only-strict", policy,
+				typeof(TestL2Topology.SeedOnlyTranslator).FullName);
 		}
 
 		/// <summary>
@@ -232,7 +244,7 @@ namespace Aerospike.Test
 
 				CollectionAssert.AreEqual(names, L2Topology.NodeNames(client));
 				Assert.IsTrue(missing.Count >= MISS_RETRIES,
-					"Node " + reachable.Name + " without alternate not reported every tend: " + TestL2Topology.Fmt(TestL2Topology.Errors));
+					"Node " + reachable.Name + " without alternate not reported every tend: " + TestL2Topology.Fmt(TestL2Topology.Warnings));
 				Console.WriteLine("L2-ALT-LOG " + row + ' ' + missing[0]);
 				Assert.AreEqual(expectedTranslationMisses, misses.Count, TestL2Topology.Fmt(misses));
 			}
@@ -367,11 +379,11 @@ namespace Aerospike.Test
 		{
 			List<string> list = new List<string>();
 
-			foreach (string error in TestL2Topology.Errors)
+			foreach (string message in TestL2Topology.Warnings)
 			{
-				if (error.Contains("Node " + node.Name) && error.Contains("useServicesAlternate"))
+				if (message.Contains("Node " + node.Name) && message.Contains("useServicesAlternate"))
 				{
-					list.Add(error);
+					list.Add(message);
 				}
 			}
 			return list;

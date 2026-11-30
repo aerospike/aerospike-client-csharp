@@ -473,7 +473,6 @@ namespace Aerospike.Test
 			AwsEc2TagSeedCandidateProvider.Builder builder = AwsEc2TagSeedCandidateProvider.CreateBuilder()
 				.Region(AsString(aws["region"]))
 				.Timeout(timeout)
-				.InitTimeout(IntOr(Get(aws, "init_timeout_ms"), Math.Max(timeout, ProviderTimeout)))
 				.Endpoint("http://127.0.0.1:" + fixtureHttpPort)
 				.Credentials(AccessKey, SecretKey, SessionToken);
 

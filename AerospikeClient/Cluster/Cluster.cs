@@ -777,18 +777,17 @@ namespace Aerospike.Client
 					FindNodesToRemove(peers);
 				}
 
-				// Add peer nodes to cluster before removing the nodes they replace.
+				// Remove nodes and add peer nodes in a batch (FR-50: never hold both a node and its
+				// replacement in nodes at once).
 				bool added = peers.nodes.Count > 0;
 
-				if (added)
-				{
-					AddNodes(peers.nodes);
-				}
-
-				// Remove nodes in a batch.
 				if (peers.nodesToRemove.Count > 0)
 				{
 					RemoveNodes(peers);
+				}
+				else if (added)
+				{
+					AddNodes(peers.nodes);
 				}
 
 				if (added)
@@ -911,10 +910,6 @@ namespace Aerospike.Client
 						}
 						exceptions[i] = e;
 					}
-					else if (e is AerospikeException.AlternateAddressMissing)
-					{
-						Log.Error(context, "Seed " + seed + " failed: " + e.Message);
-					}
 					else if (Log.WarnEnabled())
 					{
 						Log.Warn(context, "Seed " + seed + " failed: " + Util.GetErrorMessage(e));
@@ -994,15 +989,13 @@ namespace Aerospike.Client
 
 				bool added = peers.nodes.Count > 0;
 
-				if (added)
-				{
-					// Add new peer nodes to cluster before removing the nodes they replace.
-					AddNodes(peers.nodes);
-				}
-
 				if (peers.nodesToRemove.Count > 0)
 				{
 					RemoveNodes(peers);
+				}
+				else if (added)
+				{
+					AddNodes(peers.nodes);
 				}
 
 				if (!added)
@@ -1148,6 +1141,10 @@ namespace Aerospike.Client
 			nodesMap[node.Name] = node;
 		}
 
+		/// <summary>
+		/// Remove nodes and add the peer nodes that replace them in the same copy, so the nodes
+		/// array never holds a node and its replacement (FR-50).
+		/// </summary>
 		private void RemoveNodes(Peers peers)
 		{
 			HashSet<Node> nodesToRemove = peers.nodesToRemove;
@@ -1193,22 +1190,23 @@ namespace Aerospike.Client
 				}
 			}
 
-			// Remove all nodes at once to avoid copying entire array multiple times.
-			RemoveNodesCopy(nodesToRemove);
+			// Remove and add in one copy-on-write so nodes never holds both.
+			RemoveNodesCopy(nodesToRemove, peers.nodes);
 			peers.removeNodes.Clear();
 			nodesToRemove.Clear();
 		}
 
 		/// <summary>
-		/// Remove nodes using copy on write semantics.
+		/// Remove nodes and add nodes using copy on write semantics.
 		/// </summary>
-		private void RemoveNodesCopy(HashSet<Node> nodesToRemove)
+		private void RemoveNodesCopy(HashSet<Node> nodesToRemove, Dictionary<string, Node> nodesToAdd)
 		{
 			// Create temporary nodes array.
 			// Since nodes are only marked for deletion using node references in the nodes array,
 			// and the tend thread is the only thread modifying nodes, we are guaranteed that nodes
 			// in nodesToRemove exist.  Therefore, we know the final array size. 
-			Node[] nodeArray = new Node[nodes.Length - nodesToRemove.Count];
+			int expected = nodes.Length - nodesToRemove.Count;
+			Node[] nodeArray = new Node[expected + nodesToAdd.Count];
 			int count = 0;
 
 			// Add nodes that are not in remove list (reference equality).
@@ -1228,17 +1226,26 @@ namespace Aerospike.Client
 			}
 
 			// Do sanity check to make sure assumptions are correct.
+			if (count < expected && Log.WarnEnabled())
+			{
+				Log.Warn(context, "Node remove mismatch. Expected " + expected + " Received " + count);
+			}
+
+			// Add new nodes.
+			foreach (Node node in nodesToAdd.Values)
+			{
+				nodeArray[count++] = node;
+				AddNode(node);
+			}
+
 			if (count < nodeArray.Length)
 			{
-				if (Log.WarnEnabled())
-				{
-					Log.Warn(context, "Node remove mismatch. Expected " + nodeArray.Length + " Received " + count);
-				}
 				// Resize array.
 				Node[] nodeArray2 = new Node[count];
 				Array.Copy(nodeArray, 0, nodeArray2, 0, count);
 				nodeArray = nodeArray2;
 			}
+
 			hasPartitionQuery = Cluster.SupportsPartitionQuery(nodeArray);
 
 			// Replace nodes with copy.

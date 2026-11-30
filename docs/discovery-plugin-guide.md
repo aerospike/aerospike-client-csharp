@@ -106,14 +106,19 @@ interrupts it, so an overrunning call blocks the tend for its full duration.
 | Case | Behaviour |
 | --- | --- |
 | The call returns within the deadline | Its result is merged into the seed list, see [Merge policy](#merge-policy). The overrun count is reset to 0. |
-| The call takes longer than the deadline (an overrun) | The result is discarded, even when the call succeeded, and the previous seed list is kept. The warning `Seed candidate refresh took 140ms, exceeding tend deadline 100ms. Consecutive overruns: 1` is logged. |
-| Three consecutive overruns | The provider is disabled for that client instance: it is not called from the tend again. The seed list is restored to the one established at construction, and `Seed candidate provider exceeded tend deadline 3 consecutive times. Provider disabled for this client and initial seeds restored` is logged at error level. A new client instance starts with no overruns. |
+| The call takes longer than the deadline (an overrun) | A successful result is still merged into the seed list. The warning `Seed candidate refresh took 140ms, exceeding tend deadline 100ms. Consecutive overruns: 1` is logged. A failed call keeps the previous seed list. |
+| Three consecutive overruns | The provider is disabled for that client instance: it is not called from the tend again. The last published seed list is kept, and `Seed candidate provider exceeded tend deadline 3 consecutive times. Provider disabled for this client and the last published seeds kept` is logged at error level. A new client instance starts with no overruns. |
+
+A provider that fails irrecoverably, for example on a credential or API failure, may throw
+`Aerospike.Client.SeedCandidateException`, an `AerospikeException`. The client handles it as any
+other exception from the provider. The `aws-tags` provider throws it for credential and EC2 API
+failures.
 
 A refresh that throws:
 
 | When | Behaviour |
 | --- | --- |
-| At construction | The warning `Seed candidate provider <name> failed: <message>` is logged, the call counts as an empty result and the client continues with the seeds the merge policy leaves. When none are left, construction fails with `SEED_DISCOVERY_FAILED` (-27). `<name>` is `static`, `dns` or the provider's class name. |
+| At construction | The warning `Seed candidate provider <name> failed: <message>` is logged, the call counts as an empty result and the client continues with the seeds the merge policy leaves. When none are left, construction fails with `SEED_DISCOVERY_FAILED` (-27). `<name>` is `static`, `dns`, `aws-tags` or the provider's class name. |
 | On the tend | The warning `Seed candidate refresh failed: <message>` is logged and the previous seed list is kept. A call that throws after the deadline also counts as an overrun; one that throws within it resets the count. |
 
 Returned hosts are used as seeds, so they must carry the TLS name when TLS is enabled. A null TLS
@@ -134,7 +139,7 @@ these checks. This applies to the built-in providers too.
 | --- | --- | --- |
 | `static` (`StaticSeedCandidateProvider`) | No. `NeedsPeriodicRefresh()` returns false and the provider does no I/O; it is called once, at construction. | None applies. |
 | `dns` (`DnsSeedCandidateProvider`) | Yes, in either mode. `NeedsPeriodicRefresh()` and `SupportsDeadline()` return true, and all I/O of one refresh is bounded by its `timeout` (`dns.timeout_ms`, default 80 ms). | `timeout` must not exceed `discoveryRefreshTimeoutMs` in `THREAD` mode or `discoveryTendRefreshDeadlineMs` in `TEND` mode. This is checked at client construction, which fails otherwise: `DNS seed provider timeout 150 must be less or equal to the discovery tend refresh deadline 100`. |
-| `aws-tags` (`AwsEc2TagSeedCandidateProvider`) | Yes, in `THREAD` mode only. `NeedsPeriodicRefresh()` returns true and `SupportsDeadline()` returns false, so client construction fails in `TEND` mode. All I/O of one refresh is bounded by its `timeout` (`aws.timeout_ms`, default 5000 ms), and of the first by `initTimeout` (`aws.init_timeout_ms`, default 5000 ms). | `timeout` must not exceed `discoveryRefreshTimeoutMs`. This is checked at client construction, which fails otherwise: `AWS EC2 seed provider timeout 12000 must be less or equal to the discovery refresh timeout 10000`. |
+| `aws-tags` (`AwsEc2TagSeedCandidateProvider`) | Yes, in `THREAD` mode only. `NeedsPeriodicRefresh()` returns true and `SupportsDeadline()` returns false, so client construction fails in `TEND` mode. All I/O of one refresh, including the first, is bounded by its `timeout` (`aws.timeout_ms`, default 5000 ms). | `timeout` must not exceed `discoveryRefreshTimeoutMs`. This is checked at client construction, which fails otherwise: `AWS EC2 seed provider timeout 12000 must be less or equal to the discovery refresh timeout 10000`. |
 
 When no provider is configured, the client uses `StaticSeedCandidateProvider` over the hosts
 passed to its constructor.
@@ -217,24 +222,24 @@ occurrence. The policy orders seed attempts only; it does not change node identi
 | Policy | At initialization | On a periodic refresh | On re-seed with zero active nodes | Use when |
 | --- | --- | --- | --- | --- |
 | `MERGE` (`merge`, default) | Static seeds, then discovered seeds. | The list becomes the static seeds, then the discovered seeds. An empty result leaves only the static seeds. | Tries the static seeds, then the discovered seeds of the last refresh that was applied, or of initialization before the first one. | Moving an existing deployment to discovery: the static seeds stay a known-good endpoint while discovery catches up. |
-| `REPLACE` (`replace`) | Static seeds, then discovered seeds, as `MERGE`. An empty result leaves only the static seeds. | The discovered seeds replace the list, and the static seeds are no longer tried. An empty result keeps the previous list. | Tries the discovered seeds of the last refresh that was applied, none when it returned none; before the first one, the list from initialization. | A new cloud deployment where the static seeds only bootstrap the client, for example a seed name that is retired once discovery works. |
+| `REPLACE` (`replace`) | Static seeds, then discovered seeds, as `MERGE`. An empty result leaves only the static seeds. | The discovered seeds replace the list, and the static seeds are no longer tried. An empty result empties the list. | Tries the discovered seeds of the last refresh that was applied, none when it returned none; before the first one, the list from initialization. | A new cloud deployment where the static seeds only bootstrap the client, for example a seed name that is retired once discovery works. |
 | `DISCOVERY_ONLY` (`discovery_only`) | Discovered seeds only; the static seeds when discovery returns none. | The list becomes the discovered seeds; the static seeds when the result is empty. | Tries the seeds of the last refresh that was applied: discovered seeds, or the static seeds when that refresh returned none. | The static seeds are an emergency fallback only, for example a fixed address of a standby site that should be tried only when discovery comes back empty. |
 
 For every policy:
 
 - The seed list is rebuilt only when the provider is called. A re-seed does not call the provider:
   it tries the current seed list in order.
-- A refresh that throws keeps the previous list, as does a refresh that overruns the tend
-  deadline in `TEND` mode. A refresh that returns an empty list is applied like any other result
-  under `MERGE` and `DISCOVERY_ONLY` (the list can become empty when no static seeds were passed
-  to the constructor); under `REPLACE`, an empty result after initialization keeps the previous
-  list.
+- A refresh that throws keeps the previous list. A successful refresh that overruns the tend
+  deadline in `TEND` mode is still applied; only a failed overrun keeps the previous list. A
+  refresh that returns an empty list is applied like any other result, so the list can become
+  empty: under `REPLACE`, or under `MERGE` and `DISCOVERY_ONLY` when no static seeds were passed
+  to the constructor.
 - A provider that throws at initialization counts as an empty result. When the merged list is
   then empty, construction fails with `SEED_DISCOVERY_FAILED` (-27).
 - After construction, the client appends the addresses of the nodes it found to the seed list.
   They are tried on re-seed until a refresh is applied, which replaces the whole list.
-- When the provider is disabled after three consecutive overruns, the list from initialization is
-  restored and kept for the life of the client.
+- When the provider is disabled after three consecutive overruns, the last published seed list is
+  kept for the life of the client.
 - Without a configured provider, every policy yields the static seeds.
 
 ## DNS lookups

@@ -80,7 +80,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void OverrunBlocksTendAndKeepsLastGood()
+		public void OverrunStillPublishesLateSuccess()
 		{
 			Host[] snapshot = Init;
 			TestSeedMergePolicy.TestProvider provider = new TestSeedMergePolicy.TestProvider(true) { Next = [A] };
@@ -88,8 +88,7 @@ namespace Aerospike.Test
 
 			manager.Start();
 			manager.Tend(1, 1000);
-			Host[] lastGood = snapshot;
-			Assert.AreEqual(A.name, lastGood[0].name);
+			Assert.AreEqual(A.name, snapshot[0].name);
 
 			provider.SleepMs = 50;
 			provider.Next = [B];
@@ -98,12 +97,14 @@ namespace Aerospike.Test
 			long elapsed = Environment.TickCount64 - begin;
 
 			Assert.IsTrue(elapsed >= 40, "tend returned after " + elapsed + "ms");
-			Assert.AreSame(lastGood, snapshot);
+			// FR-41: a successful late refresh is published.
+			Assert.AreEqual(B.name, snapshot[0].name);
 			Assert.AreEqual(1, manager.OverrunCount);
 			Assert.IsFalse(manager.IsDeadlineCircuitOpen);
 
 			manager.Tend(3, 1000);
 			Assert.AreEqual(2, manager.OverrunCount);
+			Assert.AreEqual(B.name, snapshot[0].name);
 
 			provider.SleepMs = 0;
 			manager.Tend(4, 1000);
@@ -113,18 +114,18 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void ThreeConsecutiveOverrunsTrip()
+		public void ThreeConsecutiveOverrunsTripKeepsLastPublished()
 		{
 			Host[] snapshot = Init;
 			TestSeedMergePolicy.TestProvider provider = new TestSeedMergePolicy.TestProvider(true) { Next = [A] };
 			SeedCandidateManager manager = Create(provider, 1000, h => snapshot = h, tendDeadlineMs: 20);
 
 			manager.Start();
-			Host[] initSeeds = snapshot;
 			manager.Tend(1, 1000);
 			Assert.AreEqual(A.name, snapshot[0].name);
 
 			provider.SleepMs = 40;
+			provider.Next = [B];
 
 			for (int i = 1; i <= 3; i++)
 			{
@@ -133,7 +134,9 @@ namespace Aerospike.Test
 			}
 
 			Assert.IsTrue(manager.IsDeadlineCircuitOpen);
-			Assert.AreSame(initSeeds, snapshot);
+			// FR-41: after the breaker trips, keep the last published snapshot (not init seeds).
+			Assert.AreEqual(B.name, snapshot[0].name);
+			Host[] lastPublished = snapshot;
 
 			int calls = provider.Calls;
 
@@ -143,7 +146,7 @@ namespace Aerospike.Test
 			}
 
 			Assert.AreEqual(calls, provider.Calls);
-			Assert.AreSame(initSeeds, snapshot);
+			Assert.AreSame(lastPublished, snapshot);
 			manager.Close();
 		}
 

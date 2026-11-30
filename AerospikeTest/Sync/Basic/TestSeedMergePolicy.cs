@@ -116,7 +116,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void ReplaceDropsStaticAfterInitAndKeepsPreviousOnEmpty()
+		public void ReplaceDropsStaticAfterInitAndPublishesEmpty()
 		{
 			Host[] snapshot = null;
 			int publishes = 0;
@@ -133,13 +133,12 @@ namespace Aerospike.Test
 
 			provider.Next = [D2, S1];
 			manager.Tend(1, 1000);
-			Host[] replaced = snapshot;
-			AssertHosts([D2, S1], replaced);
+			AssertHosts([D2, S1], snapshot);
 
 			provider.Next = [];
 			manager.Tend(2, 1000);
-			Assert.AreSame(replaced, snapshot);
-			Assert.AreEqual(afterInit + 1, publishes);
+			Assert.AreEqual(0, snapshot.Length);
+			Assert.AreEqual(afterInit + 2, publishes);
 
 			manager.Close();
 		}
@@ -166,7 +165,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void FailedOrEmptyRefreshNeverEmptiesSnapshot()
+		public void FailedRefreshKeepsSnapshotAndEmptyRefreshIsMerged()
 		{
 			foreach (SeedMergePolicy merge in new[] { SeedMergePolicy.MERGE, SeedMergePolicy.REPLACE, SeedMergePolicy.DISCOVERY_ONLY })
 			{
@@ -191,14 +190,22 @@ namespace Aerospike.Test
 
 				provider.Next = [];
 				manager.Tend(4, 1000);
-				Assert.IsTrue(snapshot.Length > 0, merge.ToString());
+
+				if (merge == SeedMergePolicy.REPLACE)
+				{
+					Assert.AreEqual(0, snapshot.Length, merge.ToString());
+				}
+				else
+				{
+					AssertHosts(StaticSeeds, snapshot);
+				}
 
 				manager.Close();
 			}
 		}
 
 		[TestMethod]
-		public void TripRestoresMergedInitSnapshot()
+		public void TripKeepsLastPublishedSnapshot()
 		{
 			foreach (SeedMergePolicy merge in new[] { SeedMergePolicy.MERGE, SeedMergePolicy.REPLACE, SeedMergePolicy.DISCOVERY_ONLY })
 			{
@@ -222,7 +229,9 @@ namespace Aerospike.Test
 				}
 
 				Assert.IsTrue(manager.IsDeadlineCircuitOpen, merge.ToString());
-				Assert.AreSame(initSeeds, snapshot, merge.ToString());
+				// FR-41: keep last published seeds; do not restore the init snapshot.
+				Assert.AreNotSame(initSeeds, snapshot, merge.ToString());
+				CollectionAssert.Contains(Array.ConvertAll(snapshot, h => h.name), D2.name, merge.ToString());
 				manager.Close();
 			}
 		}

@@ -218,7 +218,6 @@ static:
         address_field: private_ip
         port: 3000
         timeout_ms: 5000
-        init_timeout_ms: 5000
 ```
 
 The same provider in code:
@@ -242,8 +241,7 @@ AerospikeClient client = new AerospikeClient(policy, new Host("10.0.1.10", 3000)
 | `address_field` | string | `private_ip`, `public_ip`, `private_dns`, `public_dns` | `private_ip` | `AddressField` |
 | `port` | int | port set on every host | `3000` | `Port` |
 | `tls_name` | string | TLS name set on every host | none | `TlsName` |
-| `timeout_ms` | int | total milliseconds for one refresh, credentials and every page included | `5000` | `Timeout` |
-| `init_timeout_ms` | int | total milliseconds for the first refresh, which runs in the client constructor and resolves the credentials | `5000` | `InitTimeout` |
+| `timeout_ms` | int | total milliseconds for one refresh, credentials and every page included, including the first | `5000` | `Timeout` |
 | `endpoint` | string | EC2 endpoint URL, `http` or `https`, such as a VPC interface endpoint | `https://ec2.<region>.amazonaws.com` | `Endpoint` |
 
 Unknown keys inside the block are ignored. Static access keys (`credentials`) and the
@@ -290,11 +288,11 @@ the first source found, in this order, is used:
 
 Not in the chain: SSO, `credential_process`, `role_arn` profiles and cross-account roles.
 Use the hook for them; it may wrap the application's own AWS SDK credentials provider. The
-hook runs on the client's `discovery` thread, within `timeout_ms` (or `init_timeout_ms` for the
-first refresh). Credentials it returns with an expiry are cached until five minutes before
-it; without one they are used for the life of the provider.
+hook runs on the client's `discovery` thread, within `timeout_ms`. Credentials it returns with
+an expiry are cached until five minutes before it; without one they are used for the life of
+the provider.
 
-The chain resolves once, at the first refresh, within `init_timeout_ms`, and logs
+The chain resolves once, at the first refresh, within `timeout_ms`, and logs
 `AWS EC2 seed provider credentials from <source>` at info level. Later
 refreshes reuse the source that answered. Temporary credentials are cached with their
 expiry and reloaded on the refreshing thread when they are within five minutes of expiry,
@@ -313,10 +311,10 @@ AWS EC2 seed provider timeout 12000 must be less or equal to the discovery refre
 ```
 
 Every connect and read of a refresh is bounded by the time left of `timeout_ms`, credentials
-included, and the first refresh by `init_timeout_ms`. The endpoint host names are resolved
-by the system resolver, which the provider cannot bound. Client construction waits for the
-first refresh at most `refresh_timeout_ms`; a first refresh that completes later is applied for
-later re-seeds. A refresh that takes longer than `refresh_timeout_ms` is logged as
+included. The endpoint host names are resolved by the system resolver, which the provider
+cannot bound. Client construction waits for the first refresh at most `refresh_timeout_ms`; a
+first refresh that completes later is applied for later re-seeds. A refresh that takes longer
+than `refresh_timeout_ms` is logged as
 `Seed candidate refresh took 10400ms, exceeding refresh timeout 10000ms. Overruns: 1` and its
 result is still applied.
 
@@ -434,7 +432,7 @@ in code.
   any other provider or with no provider;
 - a `discovery.aws` block without `region` or `filters`, with an empty `filters`, a filter
   without `name` or with an empty `values`, an unknown `address_field`, or with `port` outside
-  1 to 65535 or `timeout_ms` or `init_timeout_ms` below 1;
+  1 to 65535 or `timeout_ms` below 1;
 - a `discovery.aws` value that the `AwsEc2TagSeedCandidateProvider` builder rejects, such as a
   `region` that is not a region name, an `endpoint` that is not an `http` or `https` URL, or a
   filter named `instance-state-name`. This is checked when the provider is built at client

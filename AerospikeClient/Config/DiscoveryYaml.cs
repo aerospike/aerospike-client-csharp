@@ -529,11 +529,6 @@ namespace Aerospike.Client.Config
 				builder.Timeout(aws.timeout_ms.Value);
 			}
 
-			if (aws.init_timeout_ms.HasValue)
-			{
-				builder.InitTimeout(aws.init_timeout_ms.Value);
-			}
-
 			if (aws.endpoint != null)
 			{
 				builder.Endpoint(aws.endpoint);

@@ -159,7 +159,7 @@ namespace Aerospike.Client
 			}
 			else
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: no AWS credentials found in config, environment, " +
 					"shared credentials file, web identity or ECS, and IMDS is disabled");
 			}
@@ -174,7 +174,7 @@ namespace Aerospike.Client
 			{
 				if (found == Source.Imds)
 				{
-					throw new AerospikeException(
+					throw new SeedCandidateException(
 						"AWS EC2 seed provider: no AWS credentials found in config, " +
 						"environment, shared credentials file, web identity or ECS, and " +
 						ae.BaseMessage.Replace("AWS EC2 seed provider: ", "", StringComparison.Ordinal), ae);
@@ -239,13 +239,13 @@ namespace Aerospike.Client
 			}
 			catch (Exception e)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: credentials hook failed: " + e.GetType().FullName, e);
 			}
 
 			if (credentials == null)
 			{
-				throw new AerospikeException("AWS EC2 seed provider: credentials hook returned null");
+				throw new SeedCandidateException("AWS EC2 seed provider: credentials hook returned null");
 			}
 
 			return credentials;
@@ -302,7 +302,7 @@ namespace Aerospike.Client
 			}
 			catch (IOException e)
 			{
-				throw new AerospikeException("AWS EC2 seed provider: failed to read " + path + ": " + e, e);
+				throw new SeedCandidateException("AWS EC2 seed provider: failed to read " + path + ": " + e, e);
 			}
 
 			Dictionary<string, string> keys = new Dictionary<string, string>();
@@ -353,7 +353,7 @@ namespace Aerospike.Client
 			}
 			catch (IOException e)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: failed to read AWS_WEB_IDENTITY_TOKEN_FILE: " + e, e);
 			}
 
@@ -386,13 +386,13 @@ namespace Aerospike.Client
 			}
 			catch (Exception)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: invalid STS AssumeRoleWithWebIdentity response");
 			}
 
 			if (credentials == null)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: STS AssumeRoleWithWebIdentity response has no credentials");
 			}
 
@@ -417,7 +417,7 @@ namespace Aerospike.Client
 				}
 				catch (IOException e)
 				{
-					throw new AerospikeException(
+					throw new SeedCandidateException(
 						"AWS EC2 seed provider: failed to read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: " + e, e);
 				}
 			}
@@ -437,7 +437,7 @@ namespace Aerospike.Client
 
 			if (response.Status != 200)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: ECS credentials failed: HTTP " + response.Status);
 			}
 
@@ -460,7 +460,7 @@ namespace Aerospike.Client
 
 			if (response.Status != 200)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: IMDS token failed: HTTP " + response.Status);
 			}
 
@@ -474,7 +474,7 @@ namespace Aerospike.Client
 
 				if (response.Status != 200)
 				{
-					throw new AerospikeException(
+					throw new SeedCandidateException(
 						"AWS EC2 seed provider: IMDS role failed: HTTP " + response.Status +
 						" (no instance profile attached?)");
 				}
@@ -485,7 +485,7 @@ namespace Aerospike.Client
 
 				if (role.Length == 0)
 				{
-					throw new AerospikeException(
+					throw new SeedCandidateException(
 						"AWS EC2 seed provider: IMDS returned no instance profile role");
 				}
 
@@ -497,7 +497,7 @@ namespace Aerospike.Client
 
 			if (response.Status != 200)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: IMDS credentials failed: HTTP " + response.Status);
 			}
 
@@ -506,7 +506,7 @@ namespace Aerospike.Client
 
 			if (code != null && !code.Equals("Success", StringComparison.Ordinal))
 			{
-				throw new AerospikeException("AWS EC2 seed provider: IMDS credentials failed: " + code);
+				throw new SeedCandidateException("AWS EC2 seed provider: IMDS credentials failed: " + code);
 			}
 
 			json.TryGetValue("AccessKeyId", out string key);
@@ -531,11 +531,11 @@ namespace Aerospike.Client
 			}
 			catch (TimeoutException)
 			{
-				throw new AerospikeException("AWS EC2 seed provider: " + action + " timed out");
+				throw new SeedCandidateException("AWS EC2 seed provider: " + action + " timed out");
 			}
 			catch (Exception e) when (e is IOException || e is ArgumentException || e is UriFormatException)
 			{
-				throw new AerospikeException("AWS EC2 seed provider: " + action + " failed: " +
+				throw new SeedCandidateException("AWS EC2 seed provider: " + action + " failed: " +
 					AwsXml.Redact(e.ToString(), secrets));
 			}
 		}
@@ -549,7 +549,7 @@ namespace Aerospike.Client
 		{
 			if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(secret) || expiration == null)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: " + action + " response has no credentials");
 			}
 
@@ -562,7 +562,7 @@ namespace Aerospike.Client
 			}
 			catch (Exception)
 			{
-				throw new AerospikeException(
+				throw new SeedCandidateException(
 					"AWS EC2 seed provider: " + action + " returned an invalid expiration: " + expiration);
 			}
 
@@ -577,7 +577,7 @@ namespace Aerospike.Client
 			}
 			catch (Exception)
 			{
-				throw new AerospikeException("AWS EC2 seed provider: invalid " + action + " response");
+				throw new SeedCandidateException("AWS EC2 seed provider: invalid " + action + " response");
 			}
 		}
 

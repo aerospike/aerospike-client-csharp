@@ -143,7 +143,8 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void Case1BothNodesJoinThroughProvider()
 		{
-			using (AerospikeClient client = new AerospikeClient(NewPolicy(Provider(80)), Array.Empty<Host>()))
+			using (AerospikeClient client = new AerospikeClient(
+				NewPolicy(Provider(AwsEc2TagSeedCandidateProvider.DefaultTimeout)), Array.Empty<Host>()))
 			{
 				string seeds = AssertJoins("join", client);
 				Assert.AreEqual(SeedList(hostA, hostB), seeds);
@@ -177,7 +178,8 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void Case4UnauthorizedOperationKeepsClientRunning()
 		{
-			using (AerospikeClient client = new AerospikeClient(NewPolicy(Provider(80)), Array.Empty<Host>()))
+			using (AerospikeClient client = new AerospikeClient(
+				NewPolicy(Provider(AwsEc2TagSeedCandidateProvider.DefaultTimeout)), Array.Empty<Host>()))
 			{
 				AssertJoins("unauthorized-before", client);
 				messages.Clear();

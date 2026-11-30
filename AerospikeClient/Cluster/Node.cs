@@ -417,9 +417,12 @@ namespace Aerospike.Client
 
 					if (peer.alternateMissing)
 					{
-						// Match Java: peer alternate-missing is ERROR (tests and ops treat it as ERROR).
-						Log.Error(cluster.context,
-							new AerospikeException.AlternateAddressMissing(peer.nodeName, null).Message);
+						// UX-4: peer alternate-missing is WARN unless it leaves no usable node.
+						if (Log.WarnEnabled())
+						{
+							Log.Warn(cluster.context,
+								new AerospikeException.AlternateAddressMissing(peer.nodeName, null).Message);
+						}
 						peersValidated = false;
 						continue;
 					}
@@ -491,11 +494,8 @@ namespace Aerospike.Client
 						{
 							peers.Fail(host);
 
-							if (e is AerospikeException.AlternateAddressMissing)
-							{
-								Log.Error(cluster.context, "Add node " + host + " failed: " + e.Message);
-							}
-							else if (Log.WarnEnabled())
+							// UX-4: peer alternate-missing is WARN unless it leaves no usable node.
+							if (Log.WarnEnabled())
 							{
 								Log.Warn(cluster.context, "Add node " + host + " failed: " + Util.GetErrorMessage(e));
 							}

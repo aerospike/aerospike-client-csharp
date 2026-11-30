@@ -113,7 +113,7 @@ namespace Aerospike.Client
 		/// <summary>
 		/// Return an exception for an AWS Query API error response.
 		/// </summary>
-		internal AerospikeException Error(string action, AwsHttp.Response response, params string[] secrets)
+		internal SeedCandidateException Error(string action, AwsHttp.Response response, params string[] secrets)
 		{
 			string code = null;
 			string message = null;
@@ -159,7 +159,7 @@ namespace Aerospike.Client
 				sb.Append(" (request id ").Append(requestId).Append(')');
 			}
 
-			return new AerospikeException(Redact(sb.ToString(), secrets));
+			return new SeedCandidateException(Redact(sb.ToString(), secrets));
 		}
 
 		/// <summary>
