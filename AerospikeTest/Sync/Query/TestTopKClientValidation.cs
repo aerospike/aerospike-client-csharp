@@ -130,11 +130,13 @@ namespace Aerospike.Test
 		/// <summary>
 		/// AE-07 / AE-08: Top-K skips partition-round retries for TIMEOUT (9),
 		/// QUERY_TIMEOUT (212), and FAIL_FORBIDDEN (22, order-by-jobs-limit).
-		/// Per-node query commands also use SyncCommand maxRetries 0, so a
-		/// timeout fails that node attempt immediately; <see cref="QueryPolicy.maxRetries"/>
-		/// only governs PartitionTracker rounds. The executor emits the merged
-		/// Top-K buffer only after the cluster round completes, so a
-		/// timeout/refusal yields the error with no partial Top-K records.
+		/// After the request was sent, connection close / SERVER_NOT_AVAILABLE (-8)
+		/// is also not retried (server abandoned-response timeout). Pre-send
+		/// SERVER_NOT_AVAILABLE still retries. Per-node query commands use
+		/// SyncCommand maxRetries 0; <see cref="QueryPolicy.maxRetries"/> only
+		/// governs PartitionTracker rounds. The executor emits the merged Top-K
+		/// buffer only after the cluster round completes, so a timeout / connection
+		/// close / refusal yields the error with no partial Top-K records.
 		/// Live coverage is in <see cref="TestQueryGuardrails"/>.
 		/// </summary>
 		[TestMethod]
@@ -142,6 +144,7 @@ namespace Aerospike.Test
 		{
 			Statement topK = TopKStatement();
 			PartitionTracker topKTracker = new(new QueryPolicy(), topK, (Node[])null);
+			Assert.IsTrue(topKTracker.IsTopK);
 			Assert.IsFalse(topKTracker.RetryOnTimeout);
 			Assert.IsFalse(topKTracker.ShouldRetry(null, new AerospikeException(ResultCode.TIMEOUT)));
 			Assert.IsFalse(topKTracker.ShouldRetry(null, new AerospikeException(ResultCode.QUERY_TIMEOUT)));
@@ -149,14 +152,35 @@ namespace Aerospike.Test
 			Assert.IsFalse(topKTracker.ShouldRetry(null, new AerospikeException(ResultCode.DEVICE_OVERLOAD)));
 			Assert.IsFalse(topKTracker.ShouldRetry(null, new AerospikeException(ResultCode.QUERY_ABORTED)));
 
+			// Post-send connection close (EOF): do not rescan.
+			Assert.IsTrue(PartitionTracker.IsTopKInterruptedReply(
+				new AerospikeException.Connection("early eof")));
+			Assert.IsFalse(topKTracker.ShouldRetry(null,
+				new AerospikeException.Connection("early eof"), commandSentCounter: 1));
+			Assert.IsFalse(topKTracker.ShouldRetry(null,
+				new AerospikeException(ResultCode.SERVER_NOT_AVAILABLE), commandSentCounter: 1));
+			Assert.IsFalse(topKTracker.ShouldRetry(null,
+				new AerospikeException(ResultCode.TIMEOUT), commandSentCounter: 1));
+
+			// Pre-send connection failure: still eligible for a partition round retry.
+			NodePartitions emptyParts = new(null, 1);
+			Assert.IsTrue(topKTracker.ShouldRetry(emptyParts,
+				new AerospikeException.Connection("no free connection"), commandSentCounter: 0));
+			Assert.IsTrue(topKTracker.ShouldRetry(emptyParts,
+				new AerospikeException(ResultCode.SERVER_NOT_AVAILABLE), commandSentCounter: 0));
+
 			Statement plain = new();
 			plain.SetNamespace("test");
 			plain.SetSetName(Set);
 			PartitionTracker plainTracker = new(new QueryPolicy(), plain, (Node[])null);
+			Assert.IsFalse(plainTracker.IsTopK);
 			Assert.IsTrue(plainTracker.RetryOnTimeout);
 			// Guardrail deadlines use 212, which is never retried even for plain queries.
 			Assert.IsFalse(plainTracker.ShouldRetry(null, new AerospikeException(ResultCode.QUERY_TIMEOUT)));
 			Assert.IsFalse(plainTracker.ShouldRetry(null, new AerospikeException(ResultCode.FAIL_FORBIDDEN)));
+			// Plain queries still retry connection errors after send.
+			Assert.IsTrue(plainTracker.ShouldRetry(emptyParts,
+				new AerospikeException.Connection("early eof"), commandSentCounter: 1));
 		}
 
 		/// <summary>AT-01: Reject huge or zero k before allocating.</summary>

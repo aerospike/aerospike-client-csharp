@@ -28,6 +28,7 @@ namespace Aerospike.Client
 		private readonly PartitionFilter partitionFilter;
 		private readonly Replica replica;
 		private readonly bool retryOnTimeout = true;
+		private readonly bool isTopK;
 		private List<NodePartitions> nodePartitionsList;
 		private List<AerospikeException> exceptions;
 		private volatile int recordCount;
@@ -44,6 +45,11 @@ namespace Aerospike.Client
 		/// </summary>
 		internal bool RetryOnTimeout => retryOnTimeout;
 
+		/// <summary>
+		/// Whether this tracker is for a Top-K query.
+		/// </summary>
+		internal bool IsTopK => isTopK;
+
 		public PartitionTracker(ScanPolicy policy, Node[] nodes)
 			: this((Policy)policy, nodes)
 		{
@@ -54,7 +60,8 @@ namespace Aerospike.Client
 			: this((Policy)policy, nodes)
 		{
 			SetMaxRecords(policy, stmt);
-			retryOnTimeout = !stmt.HasTopK;
+			isTopK = stmt.HasTopK;
+			retryOnTimeout = !isTopK;
 		}
 
 		private PartitionTracker(Policy policy, Node[] nodes)
@@ -84,7 +91,8 @@ namespace Aerospike.Client
 			: this((Policy)policy, nodeFilter)
 		{
 			SetMaxRecords(policy, stmt);
-			retryOnTimeout = !stmt.HasTopK;
+			isTopK = stmt.HasTopK;
+			retryOnTimeout = !isTopK;
 		}
 
 		private PartitionTracker(Policy policy, Node nodeFilter)
@@ -107,7 +115,8 @@ namespace Aerospike.Client
 		public PartitionTracker(QueryPolicy policy, Statement stmt, Node[] nodes, PartitionFilter filter)
 			: this((Policy)policy, nodes, filter, (stmt.maxRecords > 0) ? stmt.maxRecords : policy.maxRecords)
 		{
-			retryOnTimeout = !stmt.HasTopK;
+			isTopK = stmt.HasTopK;
+			retryOnTimeout = !isTopK;
 		}
 #pragma warning restore 0618
 
@@ -528,9 +537,29 @@ namespace Aerospike.Client
 			return false;
 		}
 
-		public bool ShouldRetry(NodePartitions nodePartitions, AerospikeException ae)
+		/// <summary>
+		/// Whether a partition round should be retried after <paramref name="ae"/>.
+		/// </summary>
+		/// <param name="nodePartitions">partitions assigned to the failed node</param>
+		/// <param name="ae">error from the node attempt</param>
+		/// <param name="commandSentCounter">
+		/// how many times the request was written on the socket for this attempt.
+		/// For Top-K, a timeout or connection drop after the request was sent cuts off
+		/// the reply; retrying would restart that node's full scan, so those errors are
+		/// not retried. Failures before send (counter 0), such as no free connection, still
+		/// retry like a plain query.
+		/// </param>
+		public bool ShouldRetry(NodePartitions nodePartitions, AerospikeException ae, int commandSentCounter = 0)
 		{
 			ae.Iteration = iteration;
+
+			// Top-K: once the request was sent, a TIMEOUT or connection close (EOF from the
+			// server's abandoned-response timeout maps to SERVER_NOT_AVAILABLE) means the
+			// reply was cut off. Do not rescan the node.
+			if (isTopK && commandSentCounter > 0 && IsTopKInterruptedReply(ae))
+			{
+				return false;
+			}
 
 			switch (ae.Result)
 			{
@@ -554,6 +583,17 @@ namespace Aerospike.Client
 				default:
 					return false;
 			}
+		}
+
+		/// <summary>
+		/// Errors that mean a Top-K node's reply was cut off after the request was sent.
+		/// Connection EOF is <see cref="ResultCode.SERVER_NOT_AVAILABLE"/> (-8) in this client
+		/// (<see cref="AerospikeException.Connection"/>); Go surfaces the same case as NETWORK_ERROR.
+		/// </summary>
+		internal static bool IsTopKInterruptedReply(AerospikeException ae)
+		{
+			return ae.Result == ResultCode.TIMEOUT ||
+				ae.Result == ResultCode.SERVER_NOT_AVAILABLE;
 		}
 
 		private void AddException(Node node, AerospikeException ae)

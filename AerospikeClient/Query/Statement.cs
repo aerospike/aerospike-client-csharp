@@ -475,14 +475,18 @@ namespace Aerospike.Client
 		/// <see cref="Policy.socketTimeout"/> longer than the expected run time (or 0 for no
 		/// socket idle limit), and set <see cref="Policy.totalTimeout"/> as the query deadline.
 		/// The client does not change the application's timeout policy, and does not retry a
-		/// Top-K query after a client or server <see cref="ResultCode.TIMEOUT"/> or
-		/// <see cref="ResultCode.QUERY_TIMEOUT"/> (212, server query-max-run-time guardrail) —
-		/// each retry would restart a full scan on the timed-out node. When a node refuses the
+		/// Top-K query after a node's reply is cut off — client or server
+		/// <see cref="ResultCode.TIMEOUT"/>, <see cref="ResultCode.QUERY_TIMEOUT"/> (212,
+		/// server query-max-run-time guardrail), or a connection close after the request was
+		/// sent (<see cref="ResultCode.SERVER_NOT_AVAILABLE"/>, including the server's
+		/// abandoned-response timeout) — each retry would restart a full scan on that node.
+		/// Failures before send still retry like a plain query. When a node refuses the
 		/// query because <c>order-by-jobs-limit</c> is exhausted, the application receives
 		/// <see cref="ResultCode.FAIL_FORBIDDEN"/> (22) with the server detail text; the client
-		/// does not backoff-retry that refusal. On timeout or refusal the application receives
-		/// the error and no records (results are delivered only after the merge completes into
-		/// an ordered buffer of at most k, not streamed like an ordinary query).
+		/// does not backoff-retry that refusal. On timeout, connection close, or refusal the
+		/// application receives the error and no records (results are delivered only after the
+		/// merge completes into an ordered buffer of at most k, not streamed like an ordinary
+		/// query).
 		/// </para>
 		/// </summary>
 		/// <param name="k">maximum number of records to return, in [1, 1000]</param>

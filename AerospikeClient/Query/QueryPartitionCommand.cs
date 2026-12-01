@@ -70,7 +70,9 @@ namespace Aerospike.Client
 			}
 			catch (AerospikeException ae)
 			{
-				if (!tracker.ShouldRetry(nodePartitions, ae))
+				// Pass commandSentCounter so Top-K can refuse retry after a reply was
+				// cut off (timeout or connection close) without blocking pre-send retries.
+				if (!tracker.ShouldRetry(nodePartitions, ae, commandSentCounter))
 				{
 					throw;
 				}
