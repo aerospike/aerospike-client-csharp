@@ -931,7 +931,9 @@ namespace Aerospike.Test
 			Log.SetCallback((level, message) =>
 			{
 				if (level == Log.Level.WARN ||
-					(level == Log.Level.INFO && message.Contains("to the same address")))
+					(level == Log.Level.INFO &&
+						(message.Contains("with no address of its own") ||
+							message.Contains("also has it"))))
 				{
 					Warnings.Enqueue(message);
 				}

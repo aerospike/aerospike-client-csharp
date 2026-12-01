@@ -227,7 +227,7 @@ namespace Aerospike.Test
 
 		private static List<string> CollisionMessages()
 		{
-			return messages.Containing("to the same address");
+			return messages.Containing("with no address of its own");
 		}
 	}
 }

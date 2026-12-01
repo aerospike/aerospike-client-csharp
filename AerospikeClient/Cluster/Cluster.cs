@@ -1082,9 +1082,9 @@ namespace Aerospike.Client
 							peers.RemoveNode(node);
 						}
 					}
-					else
+					else if (!node.HasMoveCandidate())
 					{
-						// Node not responding. Remove it.
+						// Node not responding and cannot move to another address of its hostname.
 						peers.RemoveNode(node);
 					}
 				}

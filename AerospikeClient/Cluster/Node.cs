@@ -80,6 +80,8 @@ namespace Aerospike.Client
 		private const int MoveFailedTends = 3;
 		/// <summary>Last alternate address tried by <see cref="RefreshAddress"/>.</summary>
 		private IPAddress moveAddress;
+		/// <summary>How many alternate addresses <see cref="RefreshAddress"/> has tried while failing.</summary>
+		private int moveTries;
 		protected internal readonly uint features;
 		private volatile int performLogin;
 		protected internal bool partitionChanged = true;
@@ -222,6 +224,7 @@ namespace Aerospike.Client
 				failures = 0;
 				failedTends = 0;
 				moveAddress = null;
+				moveTries = 0;
 			}
 			catch (Exception e)
 			{
@@ -428,17 +431,23 @@ namespace Aerospike.Client
 					}
 
 					bool nodeValidated = false;
+					List<Host> sharedHosts = new List<Host>();
+					List<string> sharedOwners = new List<string>();
+					List<Host> notTried = new List<Host>();
+					bool collided = false;
 
-					// Try each address; skip a colliding host:port and continue (FR-46).
-					// Shared-owner check runs before HasFailed so a host already marked failed in
-					// this tend (or by the L1 harness) is still reported as a collision.
-					foreach (Host host in peer.hosts)
+					// Try each address; skip a shared host:port and continue (FR-46). A socket that
+					// already answers as another healthy node stops this peer (Java CLIENT-6026).
+					for (int i = 0; i < peer.hosts.Count; i++)
 					{
-						AerospikeException.TranslationCollision collision = FindCollision(peers, peer, host);
+						Host host = peer.hosts[i];
+						string owner = FindSharedOwner(peers, peer, host);
 
-						if (collision != null)
+						if (owner != null)
 						{
-							LogCollision(peer, host, collision);
+							LogShared(peer, host, owner);
+							sharedHosts.Add(host);
+							sharedOwners.Add(owner);
 							continue;
 						}
 
@@ -449,29 +458,41 @@ namespace Aerospike.Client
 
 						try
 						{
-							// Attempt connection to host.
 							NodeValidator nv = new NodeValidator();
 							nv.ValidateNode(cluster, host);
 
-							collision = FindCollision(peers, peer, host, nv);
+							owner = FindSocketOwner(peers, peer.nodeName, nv);
 
-							if (collision != null)
+							if (owner != null)
 							{
 								nv.primaryConn.Close();
-								LogCollision(peer, host, collision);
+								sharedHosts.Add(host);
+								sharedOwners.Add(owner);
+								notTried = peer.hosts.GetRange(i + 1, peer.hosts.Count - (i + 1));
+								collided = true;
+								break;
+							}
+
+							owner = FindKnownName(peers, peer.nodeName, nv);
+
+							if (owner != null)
+							{
+								nv.primaryConn.Close();
+								LogShared(peer, host, owner);
+								sharedHosts.Add(host);
+								sharedOwners.Add(owner);
 								continue;
 							}
 
 							if (!peer.nodeName.Equals(nv.name))
 							{
-								// Must look for new node name in the unlikely event that node names do not agree. 
 								if (Log.WarnEnabled())
 								{
-									Log.Warn(cluster.context, "Peer node " + peer.nodeName + " is different than actual node " + nv.name + " for host " + host);
+									Log.Warn(cluster.context, "Peer node " + peer.nodeName +
+										" is different than actual node " + nv.name + " for host " + host);
 								}
 							}
 
-							// Create new node.
 							Node node = cluster.CreateNode(nv, true);
 							node.advertisedHosts = peer.advertised;
 							peers.nodes[nv.name] = node;
@@ -496,12 +517,22 @@ namespace Aerospike.Client
 						{
 							peers.Fail(host);
 
-							// UX-4: peer alternate-missing is WARN unless it leaves no usable node.
 							if (Log.WarnEnabled())
 							{
-								Log.Warn(cluster.context, "Add node " + host + " failed: " + Util.GetErrorMessage(e));
+								Log.Warn(cluster.context, "Add node " + host + " failed: " +
+									(e is AerospikeException.AlternateAddressMissing
+										? e.Message
+										: Util.GetErrorMessage(e)));
 							}
 						}
+					}
+
+					if ((collided || (sharedHosts.Count > 0 && sharedHosts.Count == peer.hosts.Count)) &&
+						Log.WarnEnabled())
+					{
+						Log.Warn(cluster.context, new AerospikeException.TranslationCollision(
+							peer.nodeName, sharedHosts, sharedOwners, notTried,
+							cluster.TranslatorName()).Message);
 					}
 
 					if (!nodeValidated)
@@ -557,168 +588,132 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
-		/// Pre-connect host:port collision check for one address against this node, peer list, and
-		/// known nodes. Returns a collision that names the peer's other addresses when present.
+		/// Return the name of another node that also has the peer's host, or null.
 		/// </summary>
-		private AerospikeException.TranslationCollision FindCollision(Peers peers, Peer peer, Host host)
+		private string FindSharedOwner(Peers peers, Peer peer, Host host)
 		{
-			string other = null;
-
-			if (!name.Equals(peer.nodeName) && this.host.Equals(host))
+			if (!name.Equals(peer.nodeName) && SameAddress(this.host, host))
 			{
-				other = name;
+				return name;
 			}
-			else
+
+			foreach (Peer candidate in peers.peers)
 			{
-				foreach (Peer candidate in peers.peers)
+				if (!candidate.nodeName.Equals(peer.nodeName) &&
+					candidate.hosts != null &&
+					ContainsAddress(candidate.hosts, host))
 				{
-					if (!candidate.nodeName.Equals(peer.nodeName) &&
-						candidate.hosts != null &&
-						candidate.hosts.Contains(host))
-					{
-						other = candidate.nodeName;
-						break;
-					}
-				}
-
-				if (other == null)
-				{
-					Node node = FindNodeByHost(cluster.nodesMap, peer.nodeName, host);
-
-					if (node == null)
-					{
-						node = FindNodeByHost(peers.nodes, peer.nodeName, host);
-					}
-
-					if (node != null)
-					{
-						other = node.name;
-					}
+					return candidate.nodeName;
 				}
 			}
 
-			if (other == null)
+			Node node = FindNodeByHost(cluster.nodesMap, peer.nodeName, host);
+
+			if (node == null)
 			{
-				return null;
+				node = FindNodeByHost(peers.nodes, peer.nodeName, host);
 			}
 
-			return new AerospikeException.TranslationCollision(
-				peer.nodeName, other, host, cluster.TranslatorName(), OtherHostOptions(peer.hosts, host));
+			return node?.name;
 		}
 
 		/// <summary>
-		/// Log a skipped colliding address. INFO when the shared address is the server's own
-		/// unchanged advertisement; WARNING when a translator produced it (FR-46).
+		/// Return the name of a healthy node other than the peer that is already on the validated
+		/// socket, or null.
 		/// </summary>
-		private void LogCollision(Peer peer, Host host, AerospikeException.TranslationCollision collision)
+		private string FindSocketOwner(Peers peers, string nodeName, NodeValidator nv)
 		{
-			bool unchanged = false;
-
-			if (peer.advertised != null)
+			if (!name.Equals(nodeName) && address.Equals(nv.primaryAddress))
 			{
-				foreach (Host advertised in peer.advertised)
-				{
-					if (advertised.name.Equals(host.name) && advertised.port == host.port)
-					{
-						unchanged = true;
-						break;
-					}
-				}
-			}
-			else if (cluster.addressTranslator is PassThroughAddressTranslator)
-			{
-				unchanged = true;
+				return name;
 			}
 
-			if (unchanged)
-			{
-				if (Log.InfoEnabled())
-				{
-					Log.Info(cluster.context, collision.Message);
-				}
-			}
-			else if (Log.WarnEnabled())
-			{
-				Log.Warn(cluster.context, collision.Message);
-			}
-		}
+			Node node = FindNodeBySocket(cluster.nodesMap, nodeName, nv);
 
-		private static string OtherHostOptions(List<Host> hosts, Host shared)
-		{
-			if (hosts == null || hosts.Count <= 1)
+			if (node == null)
 			{
-				return null;
+				node = FindNodeBySocket(peers.nodes, nodeName, nv);
 			}
 
-			StringBuilder sb = new StringBuilder();
-
-			foreach (Host host in hosts)
-			{
-				if (host.Equals(shared))
-				{
-					continue;
-				}
-
-				if (sb.Length > 0)
-				{
-					sb.Append(", ");
-				}
-
-				sb.Append(host.name).Append(':').Append(host.port);
-			}
-
-			return sb.Length == 0 ? null : sb.ToString();
+			return node?.name;
 		}
 
 		/// <summary>
-		/// Post-validate collision check: newcomer resolved to an already-known node/address.
+		/// Return the name of a known node other than the peer that the validated host answers as,
+		/// or null.
 		/// </summary>
-		private AerospikeException.TranslationCollision FindCollision(Peers peers, Peer peer, Host host, NodeValidator nv)
+		private string FindKnownName(Peers peers, string nodeName, NodeValidator nv)
 		{
-			string other;
-
-			if (name.Equals(nv.name) || address.Equals(nv.primaryAddress))
-			{
-				other = name;
-			}
-			else
-			{
-				Node node = FindValidatedNode(cluster.nodesMap, peer.nodeName, nv);
-
-				if (node == null)
-				{
-					node = FindValidatedNode(peers.nodes, peer.nodeName, nv);
-
-					if (node != null)
-					{
-						// Neither peer becomes a node when both validate as the same node in this tend.
-						peers.nodes.Remove(node.name);
-						node.Close();
-					}
-				}
-
-				if (node != null)
-				{
-					other = node.name;
-				}
-				else if (!peer.nodeName.Equals(nv.name) && FindPeer(peers, nv.name))
-				{
-					other = nv.name;
-				}
-				else if (!peers.collided.TryGetValue(nv.name, out other))
-				{
-					other = null;
-				}
-			}
-
-			if (other == null)
+			if (nodeName.Equals(nv.name))
 			{
 				return null;
 			}
 
-			peers.collided[nv.name] = peer.nodeName;
-			return new AerospikeException.TranslationCollision(
-				peer.nodeName, other, host, cluster.TranslatorName(), OtherHostOptions(peer.hosts, host));
+			if (name.Equals(nv.name) ||
+				cluster.nodesMap.ContainsKey(nv.name) ||
+				peers.nodes.ContainsKey(nv.name) ||
+				FindPeer(peers, nv.name))
+			{
+				return nv.name;
+			}
+
+			return null;
+		}
+
+		/// <summary>
+		/// Log a skipped shared address. INFO when the address is the server's own advertisement;
+		/// WARNING when a translator produced it (FR-46 / Java CLIENT-6026).
+		/// </summary>
+		private void LogShared(Peer peer, Host host, string owner)
+		{
+			bool translated = peer.translated != null && peer.translated.Contains(host);
+			string message = "Skip address " + host.name + ':' + host.port + " of node " + peer.nodeName +
+				" because node " + owner + " also has it. Address translator " + cluster.TranslatorName();
+
+			if (translated)
+			{
+				if (Log.WarnEnabled())
+				{
+					Log.Warn(cluster.context, message);
+				}
+			}
+			else if (Log.InfoEnabled())
+			{
+				Log.Info(cluster.context, message);
+			}
+		}
+
+		private static bool SameAddress(Host h1, Host h2)
+		{
+			return h1.port == h2.port &&
+				string.Equals(h1.name, h2.name, StringComparison.OrdinalIgnoreCase);
+		}
+
+		private static bool ContainsAddress(List<Host> hosts, Host host)
+		{
+			foreach (Host h in hosts)
+			{
+				if (SameAddress(h, host))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		private static Node FindNodeBySocket(Dictionary<string, Node> nodes, string nodeName, NodeValidator nv)
+		{
+			foreach (Node node in nodes.Values)
+			{
+				if (!node.name.Equals(nodeName) && node.active && node.failures == 0 &&
+					node.address.Equals(nv.primaryAddress))
+				{
+					return node;
+				}
+			}
+
+			return null;
 		}
 
 		private static Node FindValidatedNode(Dictionary<string, Node> nodes, string nodeName, NodeValidator nv)
@@ -757,7 +752,7 @@ namespace Aerospike.Client
 		{
 			foreach (Node node in nodes.Values)
 			{
-				if (node.active && node.failures == 0 && !node.name.Equals(nodeName) && node.host.Equals(host))
+				if (node.active && node.failures == 0 && !node.name.Equals(nodeName) && SameAddress(node.host, host))
 				{
 					return node;
 				}
@@ -879,6 +874,7 @@ namespace Aerospike.Client
 			}
 
 			moveAddress = ia;
+			moveTries++;
 
 			int timeout = cluster.tendInterval / 2;
 
@@ -933,6 +929,41 @@ namespace Aerospike.Client
 						Util.GetErrorMessage(e));
 				}
 			}
+		}
+
+		/// <summary>
+		/// Return true if the node's hostname has an address the node has not yet tried to move to
+		/// (Java CLIENT-6029 / FR-48).
+		/// </summary>
+		internal bool HasMoveCandidate()
+		{
+			if (!active || hostname == null)
+			{
+				return false;
+			}
+
+			IPAddress[] addresses;
+
+			try
+			{
+				addresses = Dns.GetHostAddresses(hostname);
+			}
+			catch (Exception)
+			{
+				return false;
+			}
+
+			int count = 0;
+
+			foreach (IPAddress ia in addresses)
+			{
+				if (!ia.Equals(address.Address))
+				{
+					count++;
+				}
+			}
+
+			return moveTries < count;
 		}
 
 		/// <summary>

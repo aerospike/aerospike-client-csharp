@@ -107,6 +107,10 @@ namespace Aerospike.Client
 		/// Pre-translation advertised hosts for view-change detection. Null when unused.
 		/// </summary>
 		internal List<Host> advertised;
+		/// <summary>
+		/// Hosts whose host:port changed under the address translator.
+		/// </summary>
+		internal HashSet<Host> translated;
 		internal Node replaceNode;
 		/// <summary>
 		/// True when useServicesAlternate is set and this peer has no alternate-access-address.

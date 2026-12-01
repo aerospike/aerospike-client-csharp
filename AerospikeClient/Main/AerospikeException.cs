@@ -495,28 +495,91 @@ namespace Aerospike.Client
 		/// </summary>
 		public sealed class TranslationCollision : AerospikeException
 		{
+			private const int MaxListed = 3;
+
 			/// <summary>
-			/// Create translation collision exception.
+			/// Collision of a node's address with one other node.
 			/// </summary>
 			public TranslationCollision(string nodeName, string otherNodeName, Host host, string translator)
-				: this(nodeName, otherNodeName, host, translator, null)
+				: this(nodeName, new List<Host> { host }, new List<string> { otherNodeName }, translator)
 			{
 			}
 
 			/// <summary>
-			/// Create translation collision exception, naming other host:port options when present.
+			/// Collision of every address of a node. <paramref name="otherNodeNames"/>[i] is the node
+			/// that also has <paramref name="hosts"/>[i].
 			/// </summary>
 			public TranslationCollision(
 				string nodeName,
-				string otherNodeName,
-				Host host,
-				string translator,
-				string otherOptions)
-				: base(ResultCode.TRANSLATION_COLLISION, "Address translator " + translator + " translated nodes " +
-					nodeName + " and " + otherNodeName + " to the same address " + host.name + ':' + host.port +
-					(string.IsNullOrEmpty(otherOptions) ? "" : "; other addresses: " + otherOptions) +
-					". Give each node its own reachable address or mapping")
+				IList<Host> hosts,
+				IList<string> otherNodeNames,
+				string translator)
+				: this(nodeName, hosts, otherNodeNames, Array.Empty<Host>(), translator)
 			{
+			}
+
+			/// <summary>
+			/// Collision of a node that stopped on an address another node already answers at.
+			/// </summary>
+			public TranslationCollision(
+				string nodeName,
+				IList<Host> hosts,
+				IList<string> otherNodeNames,
+				IList<Host> notTried,
+				string translator)
+				: base(ResultCode.TRANSLATION_COLLISION,
+					CollisionMessage(nodeName, hosts, otherNodeNames, notTried, translator))
+			{
+			}
+
+			private static string CollisionMessage(
+				string nodeName,
+				IList<Host> hosts,
+				IList<string> otherNodeNames,
+				IList<Host> notTried,
+				string translator)
+			{
+				StringBuilder sb = new StringBuilder(200);
+				sb.Append("Address translator ").Append(translator).Append(" left node ").Append(nodeName)
+					.Append(" with no address of its own: ");
+
+				int max = Math.Min(hosts.Count, MaxListed);
+
+				for (int i = 0; i < max; i++)
+				{
+					if (i > 0)
+					{
+						sb.Append(", ");
+					}
+
+					Host host = hosts[i];
+					sb.Append(host.name).Append(':').Append(host.port).Append(" is used by ")
+						.Append(otherNodeNames[i]);
+				}
+
+				if (hosts.Count > max)
+				{
+					sb.Append(" and ").Append(hosts.Count - max).Append(" more");
+				}
+
+				if (notTried != null && notTried.Count > 0)
+				{
+					sb.Append(". Not tried: ");
+
+					for (int i = 0; i < notTried.Count; i++)
+					{
+						if (i > 0)
+						{
+							sb.Append(", ");
+						}
+
+						Host host = notTried[i];
+						sb.Append(host.name).Append(':').Append(host.port);
+					}
+				}
+
+				sb.Append(". Give each node its own reachable address or mapping");
+				return sb.ToString();
 			}
 		}
 

@@ -400,9 +400,9 @@ namespace Aerospike.Test
 				"A", "B", host, "pass-through");
 
 			Assert.AreEqual(ResultCode.TRANSLATION_COLLISION, ex.Result);
-			StringAssert.Contains(ex.Message, "A");
-			StringAssert.Contains(ex.Message, "B");
-			StringAssert.Contains(ex.Message, "shared:3000");
+			StringAssert.Contains(ex.Message, "left node A with no address of its own");
+			StringAssert.Contains(ex.Message, "shared:3000 is used by B");
+			StringAssert.Contains(ex.Message, "pass-through");
 		}
 
 		[TestMethod]

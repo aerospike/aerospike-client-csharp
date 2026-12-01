@@ -593,7 +593,7 @@ namespace Aerospike.Test
 
 			foreach (string warning in TestL2Topology.Warnings)
 			{
-				if (warning.Contains("to the same address") && warning.Contains(nodeName))
+				if (warning.Contains("with no address of its own") && warning.Contains(nodeName))
 				{
 					list.Add(warning);
 				}

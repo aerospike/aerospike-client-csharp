@@ -85,7 +85,11 @@ namespace Aerospike.Test
 			Assert.AreEqual(3000, hosts[0].port);
 			Assert.AreEqual(DnsSeedCandidateProvider.RecordType.A, provider.Type);
 			Assert.AreEqual(DnsSeedCandidateProvider.DefaultPort, provider.Port);
-			Assert.AreEqual(DnsSeedCandidateProvider.DefaultTimeout, provider.Timeout);
+			Assert.AreEqual(0, provider.Timeout);
+			Assert.AreEqual(DnsSeedCandidateProvider.DefaultThreadTimeout,
+				provider.WithModeDefault(DiscoveryExecutionMode.THREAD).Timeout);
+			Assert.AreEqual(DnsSeedCandidateProvider.DefaultTendTimeout,
+				provider.WithModeDefault(DiscoveryExecutionMode.TEND).Timeout);
 			Assert.IsNull(provider.TlsName);
 		}
 
@@ -258,7 +262,7 @@ namespace Aerospike.Test
 			AssertRejected(b => b.Names("a.example.com", ""), "Invalid DNS seed provider name");
 			AssertRejected(b => b.Names("a.example.com", "A.example.com"), "duplicate");
 			AssertRejected(b => b.Port(0), "Invalid DNS seed provider port: 0");
-			AssertRejected(b => b.Timeout(0), "Invalid DNS seed provider timeout: 0");
+			AssertRejected(b => b.Timeout(-1), "Invalid DNS seed provider timeout: -1");
 			AssertRejected(b => b.TlsName(""), "tlsName: empty");
 			AssertRejected(b => b.Servers("dns.example.com"), "expected an IP address");
 			AssertRejected(b => b.Servers("10.0.0.1:70000"), "invalid port");

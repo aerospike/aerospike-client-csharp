@@ -60,7 +60,7 @@ namespace Aerospike.Client
 			Action<Host[]> publisher,
 			Log.Context logContext)
 		{
-			this.provider = provider ?? throw new ArgumentNullException(nameof(provider));
+			ArgumentNullException.ThrowIfNull(provider);
 			this.publisher = publisher ?? throw new ArgumentNullException(nameof(publisher));
 			this.logContext = logContext;
 			this.clusterName = policy.clusterName;
@@ -71,8 +71,12 @@ namespace Aerospike.Client
 			this.refreshTimeoutMs = policy.discoveryRefreshTimeoutMs;
 			this.tendRefreshDeadlineMs = policy.discoveryTendRefreshDeadlineMs;
 			this.periodic = provider.NeedsPeriodicRefresh();
+			bool threaded = periodic && executionMode != DiscoveryExecutionMode.TEND;
+			this.provider = provider is DnsSeedCandidateProvider dnsProvider
+				? dnsProvider.WithModeDefault(threaded ? DiscoveryExecutionMode.THREAD : DiscoveryExecutionMode.TEND)
+				: provider;
 
-			if (executionMode == DiscoveryExecutionMode.TEND && periodic && !provider.SupportsDeadline())
+			if (executionMode == DiscoveryExecutionMode.TEND && periodic && !this.provider.SupportsDeadline())
 			{
 				throw new AerospikeException(
 					"A seed candidate provider that needs periodic refresh must support a deadline " +
@@ -87,13 +91,13 @@ namespace Aerospike.Client
 
 			if (executionMode == DiscoveryExecutionMode.THREAD && periodic)
 			{
-				if (provider is DnsSeedCandidateProvider dns && dns.Timeout > refreshTimeoutMs)
+				if (this.provider is DnsSeedCandidateProvider dns && dns.Timeout > refreshTimeoutMs)
 				{
 					throw new AerospikeException("DNS seed provider timeout " + dns.Timeout +
 						" must be less or equal to the discovery refresh timeout " + refreshTimeoutMs);
 				}
 
-				if (provider is AwsEc2TagSeedCandidateProvider aws)
+				if (this.provider is AwsEc2TagSeedCandidateProvider aws)
 				{
 					if (aws.Timeout > refreshTimeoutMs)
 					{

@@ -28,6 +28,7 @@ namespace Aerospike.Client
 		private string nodeName;
 		private string tlsName;
 		private List<Host> advertised;
+		private HashSet<Host> translated;
 		private readonly int portDefault;
 		public readonly int generation;
 
@@ -165,6 +166,7 @@ namespace Aerospike.Client
 				parser.offset + 1 < parser.length &&
 				parser.buffer[parser.offset + 1] == ']';
 			peer.advertised = advertised = cluster.notifyViewChange ? new List<Host>() : null;
+			peer.translated = translated = new HashSet<Host>();
 			peer.hosts = ParseHosts();
 			parser.Expect(']');
 			return peer;
@@ -247,7 +249,14 @@ namespace Aerospike.Client
 				advertised.Add(new Host(host, tlsName, port));
 			}
 
-			return cluster.TranslateAddress(nodeName, tlsName, host, port);
+			Host h = cluster.TranslateAddress(nodeName, tlsName, host, port);
+
+			if (h.port != port || !h.name.Equals(host))
+			{
+				translated.Add(h);
+			}
+
+			return h;
 		}
 	}
 }

@@ -114,7 +114,7 @@ static:
 | `record_type` | string | `a` (A and AAAA records), `srv` (SRV records) | `a` | `RecordType` |
 | `port` | int | port set on hosts resolved from A and AAAA records; ignored for `srv`, which uses each record's port | `3000` | `Port` |
 | `tls_name` | string | TLS name set on every returned host | none | `TlsName` |
-| `timeout_ms` | int | total milliseconds for one refresh, across every name, record type, SRV target and resolver | `80` | `Timeout` |
+| `timeout_ms` | int | total milliseconds for one refresh, across every name, record type, SRV target and resolver; `0` or omitted selects the mode default (2000 ms in `thread`, 80 ms in `tend`) | `0` (mode default) | `Timeout` |
 | `servers` | list of string | resolver addresses, `ip[:port]` (an IPv6 address with a port in brackets, `"[2001:db8::1]:53"`), tried in order | the system resolvers, read once when the provider is built | `Servers` |
 
 Unknown keys inside the block are ignored.
@@ -432,7 +432,7 @@ in code.
   any other provider or with no provider;
 - a `discovery.aws` block without `region` or `filters`, with an empty `filters`, a filter
   without `name` or with an empty `values`, an unknown `address_field`, or with `port` outside
-  1 to 65535 or `timeout_ms` below 1;
+  1 to 65535 or `timeout_ms` below 0;
 - a `discovery.aws` value that the `AwsEc2TagSeedCandidateProvider` builder rejects, such as a
   `region` that is not a region name, an `endpoint` that is not an `http` or `https` URL, or a
   filter named `instance-state-name`. This is checked when the provider is built at client
@@ -440,7 +440,7 @@ in code.
 - `discovery.provider: dns` without a `discovery.dns` block, or a `discovery.dns` block with
   any other provider or with no provider;
 - a `discovery.dns` block without `names`, with an empty `names`, with an unknown
-  `record_type`, or with `port` outside 1 to 65535 or `timeout_ms` below 1;
+  `record_type`, or with `port` outside 1 to 65535 or `timeout_ms` below 0;
 - a `discovery.dns` value that the `DnsSeedCandidateProvider` builder rejects, such as a
   duplicate name or a `servers` entry that is not an IP address. This is checked when the
   provider is built at client construction (`Invalid static.client.discovery.dns: ...`);

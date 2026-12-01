@@ -60,8 +60,15 @@ namespace Aerospike.Client
 		/// <summary>Default port for A and AAAA results.</summary>
 		public const int DefaultPort = 3000;
 
-		/// <summary>Default refresh timeout in milliseconds.</summary>
-		public const int DefaultTimeout = 80;
+		/// <summary>
+		/// Default refresh timeout in milliseconds in <see cref="DiscoveryExecutionMode.THREAD"/> mode.
+		/// </summary>
+		public const int DefaultThreadTimeout = 2000;
+
+		/// <summary>
+		/// Default refresh timeout in milliseconds in <see cref="DiscoveryExecutionMode.TEND"/> mode.
+		/// </summary>
+		public const int DefaultTendTimeout = 80;
 
 		private const int DnsPort = 53;
 
@@ -118,7 +125,7 @@ namespace Aerospike.Client
 				throw new AerospikeException("Invalid DNS seed provider tlsName: empty");
 			}
 
-			if (builder.timeout <= 0)
+			if (builder.timeout < 0)
 			{
 				throw new AerospikeException("Invalid DNS seed provider timeout: " + builder.timeout);
 			}
@@ -150,10 +157,38 @@ namespace Aerospike.Client
 			}
 		}
 
+		private DnsSeedCandidateProvider(DnsSeedCandidateProvider other, int timeout)
+		{
+			this.names = other.names;
+			this.recordType = other.recordType;
+			this.port = other.port;
+			this.tlsName = other.tlsName;
+			this.timeout = timeout;
+			this.servers = other.servers;
+			this.resolvers = other.resolvers;
+		}
+
+		/// <summary>
+		/// Return this provider when its timeout was set, otherwise a copy with the default timeout of
+		/// <paramref name="mode"/>: <see cref="DefaultThreadTimeout"/> or <see cref="DefaultTendTimeout"/>.
+		/// The client calls this at construction.
+		/// </summary>
+		public DnsSeedCandidateProvider WithModeDefault(DiscoveryExecutionMode mode)
+		{
+			if (timeout > 0)
+			{
+				return this;
+			}
+
+			return new DnsSeedCandidateProvider(this,
+				mode == DiscoveryExecutionMode.TEND ? DefaultTendTimeout : DefaultThreadTimeout);
+		}
+
 		/// <inheritdoc/>
 		public List<Host> RefreshSeedCandidates(SeedCandidateContext ctx)
 		{
-			long deadline = Stopwatch.GetTimestamp() + timeout * Stopwatch.Frequency / 1000;
+			int limit = timeout > 0 ? timeout : DefaultThreadTimeout;
+			long deadline = Stopwatch.GetTimestamp() + limit * Stopwatch.Frequency / 1000;
 			HostSet hosts = new HostSet();
 			Dictionary<string, string> failures = new Dictionary<string, string>();
 
@@ -551,7 +586,7 @@ namespace Aerospike.Client
 			internal DnsSeedCandidateProvider.RecordType recordType = DnsSeedCandidateProvider.RecordType.A;
 			internal int port = DefaultPort;
 			internal string tlsName;
-			internal int timeout = DefaultTimeout;
+			internal int timeout;
 			internal List<string> servers;
 
 			internal Builder()
@@ -605,9 +640,10 @@ namespace Aerospike.Client
 			}
 
 			/// <summary>
-			/// Total time in milliseconds for one refresh. Must be greater than zero.
+			/// Total time in milliseconds for one refresh. Must not be negative.
 			/// In tend mode must not exceed <see cref="ClientPolicy.discoveryTendRefreshDeadlineMs"/>.
-			/// Default: <see cref="DefaultTimeout"/>.
+			/// Default: 0, which selects <see cref="DefaultThreadTimeout"/> in thread mode and
+			/// <see cref="DefaultTendTimeout"/> in tend mode via <see cref="WithModeDefault"/>.
 			/// </summary>
 			public Builder Timeout(int timeout)
 			{
