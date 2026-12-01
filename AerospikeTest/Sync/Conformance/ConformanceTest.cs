@@ -14,6 +14,8 @@
  * License for the specific language governing permissions and limitations under
  * the License.
  */
+using Aerospike.Client;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
@@ -21,8 +23,6 @@ using System.Net.Http;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
-using Aerospike.Client;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using YamlDotNet.Serialization;
 
 namespace Aerospike.Test
@@ -56,6 +56,11 @@ namespace Aerospike.Test
 			["timeout"] = "timed out"
 		};
 		private const string CollisionCategory = "translation-collision";
+		/// <summary>
+		/// Per-address skip lines from <c>Node.LogShared</c> (FR-46 / CLIENT-6011). The harness
+		/// ignores these and only gates on the final <c>Error -26</c> TranslationCollision.
+		/// </summary>
+		private const string SkipAddressPrefix = "Skip address ";
 		private static readonly Dictionary<int, string> ResultCategories =
 			new Dictionary<int, string> { [ResultCode.TRANSLATION_COLLISION] = CollisionCategory };
 		private const string SeedNodeName = "BB9000000000000";
@@ -469,6 +474,12 @@ namespace Aerospike.Test
 
 			foreach (string message in logs)
 			{
+				// Skip FR-46 per-address lines; gate on Error -26 only.
+				if (message.StartsWith(SkipAddressPrefix, StringComparison.Ordinal))
+				{
+					continue;
+				}
+
 				if (Category(message) == null)
 				{
 					return new Outcome(Fail, "unexpected log: " + message);
