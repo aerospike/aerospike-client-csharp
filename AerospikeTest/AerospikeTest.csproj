@@ -19,6 +19,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="MSTest" Version="4.4.0" />
+    <PackageReference Include="YamlDotNet" Version="13.0.1" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="LuaResources\average_example.lua" />
@@ -28,6 +29,10 @@
     <EmbeddedResource Include="LuaResources\vector_stream_example.lua" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="conformance\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\AerospikeClient\AerospikeClient.csproj" />
+    <ProjectReference Include="..\AerospikeL5Driver\AerospikeL5Driver.csproj" />
   </ItemGroup>
 </Project>
