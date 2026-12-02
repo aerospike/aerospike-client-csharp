@@ -469,6 +469,139 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
+		/// Exception thrown when the address translator has no mapping for a server advertised endpoint
+		/// and <see cref="ClientPolicy.translationOnMiss"/> is
+		/// <see cref="TranslationMissMode.STRICT"/>. No node is created for the
+		/// endpoint. Not retryable.
+		/// </summary>
+		public sealed class TranslationMiss : AerospikeException
+		{
+			/// <summary>
+			/// Create translation miss exception.
+			/// </summary>
+			public TranslationMiss(Endpoint advertised, string translator)
+				: base(ResultCode.TRANSLATION_MISS, "Address translator " + translator + " has no mapping for node " +
+					advertised.nodeName + " advertised address " + advertised.host + ':' + advertised.port + " in the " +
+					(advertised.sourceList == Endpoint.SourceList.ALTERNATE ? "alternate" : "standard") +
+					" list. Add a mapping for that endpoint or node, or set translation.on_miss to pass_through")
+			{
+			}
+		}
+
+		/// <summary>
+		/// Exception thrown when a peer's translated address has the same host and port as another peer
+		/// in the same peers reply or as a live node with a different node name. The shared address is
+		/// skipped and the next address is tried; if none remain, the node is not added. Not retryable.
+		/// </summary>
+		public sealed class TranslationCollision : AerospikeException
+		{
+			private const int MaxListed = 3;
+
+			/// <summary>
+			/// Collision of a node's address with one other node.
+			/// </summary>
+			public TranslationCollision(string nodeName, string otherNodeName, Host host, string translator)
+				: this(nodeName, new List<Host> { host }, new List<string> { otherNodeName }, translator)
+			{
+			}
+
+			/// <summary>
+			/// Collision of every address of a node. <paramref name="otherNodeNames"/>[i] is the node
+			/// that also has <paramref name="hosts"/>[i].
+			/// </summary>
+			public TranslationCollision(
+				string nodeName,
+				IList<Host> hosts,
+				IList<string> otherNodeNames,
+				string translator)
+				: this(nodeName, hosts, otherNodeNames, Array.Empty<Host>(), translator)
+			{
+			}
+
+			/// <summary>
+			/// Collision of a node that stopped on an address another node already answers at.
+			/// </summary>
+			public TranslationCollision(
+				string nodeName,
+				IList<Host> hosts,
+				IList<string> otherNodeNames,
+				IList<Host> notTried,
+				string translator)
+				: base(ResultCode.TRANSLATION_COLLISION,
+					CollisionMessage(nodeName, hosts, otherNodeNames, notTried, translator))
+			{
+			}
+
+			private static string CollisionMessage(
+				string nodeName,
+				IList<Host> hosts,
+				IList<string> otherNodeNames,
+				IList<Host> notTried,
+				string translator)
+			{
+				StringBuilder sb = new StringBuilder(200);
+				sb.Append("Address translator ").Append(translator).Append(" left node ").Append(nodeName)
+					.Append(" with no address of its own: ");
+
+				int max = Math.Min(hosts.Count, MaxListed);
+
+				for (int i = 0; i < max; i++)
+				{
+					if (i > 0)
+					{
+						sb.Append(", ");
+					}
+
+					Host host = hosts[i];
+					sb.Append(host.name).Append(':').Append(host.port).Append(" is used by ")
+						.Append(otherNodeNames[i]);
+				}
+
+				if (hosts.Count > max)
+				{
+					sb.Append(" and ").Append(hosts.Count - max).Append(" more");
+				}
+
+				if (notTried != null && notTried.Count > 0)
+				{
+					sb.Append(". Not tried: ");
+
+					for (int i = 0; i < notTried.Count; i++)
+					{
+						if (i > 0)
+						{
+							sb.Append(", ");
+						}
+
+						Host host = notTried[i];
+						sb.Append(host.name).Append(':').Append(host.port);
+					}
+				}
+
+				sb.Append(". Give each node its own reachable address or mapping");
+				return sb.ToString();
+			}
+		}
+
+		/// <summary>
+		/// Exception thrown when <see cref="ClientPolicy.useServicesAlternate"/>
+		/// is true and a node has no alternate-access-address. No node is created for it. Not retryable.
+		/// </summary>
+		public sealed class AlternateAddressMissing : AerospikeException
+		{
+			/// <summary>
+			/// Create alternate address missing exception.
+			/// </summary>
+			public AlternateAddressMissing(string nodeName, Host host)
+				: base(ResultCode.ALTERNATE_ADDRESS_MISSING, "Node " + nodeName +
+					(host != null ? " " + host : "") +
+					" has no alternate-access-address and useServicesAlternate is true. Configure " +
+					"alternate-access-address on the server or set useServicesAlternate to false")
+			{
+			}
+		}
+
+		/// <summary>
 		/// Exception thrown when namespace is invalid.
 		/// </summary>
 		public sealed class InvalidNamespace : AerospikeException
