@@ -106,7 +106,7 @@ namespace Aerospike.Client
 
 		protected internal override void OnFailure(AerospikeException ae)
 		{
-			if (tracker.ShouldRetry(nodePartitions, ae))
+			if (tracker.ShouldRetry(nodePartitions, ae, commandSentCounter))
 			{
 				parent.ChildSuccess(serverNode);
 				return;
