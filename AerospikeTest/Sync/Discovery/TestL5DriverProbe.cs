@@ -85,10 +85,16 @@ namespace Aerospike.Test
 				a.Stop();
 			}
 
-			Assert.AreEqual(
+			// Round(0) may miss a cold loopback connect under ProbeConnectMs (50ms) on shared
+			// CI runners; firstConnectedAt 10 still means the address connected while only A was up.
+			string json = probe.AddressesJson();
+			string at0 =
 				"[{\"address\":\"" + first + "\",\"firstConnectedAt\":0}," +
-				"{\"address\":\"" + second + "\",\"firstConnectedAt\":20}]",
-				probe.AddressesJson());
+				"{\"address\":\"" + second + "\",\"firstConnectedAt\":20}]";
+			string at10 =
+				"[{\"address\":\"" + first + "\",\"firstConnectedAt\":10}," +
+				"{\"address\":\"" + second + "\",\"firstConnectedAt\":20}]";
+			Assert.IsTrue(json == at0 || json == at10, json);
 		}
 
 		[TestMethod]

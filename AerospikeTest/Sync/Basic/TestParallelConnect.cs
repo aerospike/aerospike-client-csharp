@@ -22,14 +22,23 @@ using Aerospike.Client;
 namespace Aerospike.Test
 {
 	/// <summary>
-	/// Multi-address connect staggers TCP handshakes (FR-49) and returns completed addresses within
-	/// min(connectTimeout, tendInterval), so one hung address does not cost a full connect timeout.
+	/// Multi-address connect staggers TCP handshakes (FR-49) and returns the first completed address
+	/// so one hung address does not cost a full connect timeout.
 	/// </summary>
 	[TestClass]
 	public class TestParallelConnect
 	{
 		private const long MarginMs = 250;
-		private const long Stagger = NodeValidator.StaggerDelayMs;
+
+		[TestMethod]
+		public void StaggerDelayMatchesFr49Formula()
+		{
+			Assert.AreEqual(0, NodeValidator.StaggerDelay(1000, 1));
+			Assert.AreEqual(250, NodeValidator.StaggerDelay(3000, 2));
+			Assert.AreEqual(100, NodeValidator.StaggerDelay(150, 2));
+			Assert.AreEqual(200, NodeValidator.StaggerDelay(800, 4));
+			Assert.AreEqual(250, NodeValidator.StaggerDelay(5000, 3));
+		}
 
 		[TestMethod]
 		public void HungAddressDelaysNextByStagger()
@@ -39,6 +48,8 @@ namespace Aerospike.Test
 			TcpListener listener = new TcpListener(serving, 0);
 			listener.Start();
 			int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+			int budgetMs = 3000;
+			int stagger = NodeValidator.StaggerDelay(budgetMs, 2);
 
 			try
 			{
@@ -58,13 +69,13 @@ namespace Aerospike.Test
 				});
 
 				Stopwatch sw = Stopwatch.StartNew();
-				IPAddress[] connected = NodeValidator.ConnectAll(3000, port, null, new[] { hung, serving });
+				IPAddress[] connected = NodeValidator.ConnectAll(budgetMs, port, null, new[] { hung, serving });
 				long elapsed = sw.ElapsedMilliseconds;
 
 				Assert.IsTrue(accept.Wait(2000));
-				Assert.IsTrue(acceptedAt >= Stagger && acceptedAt < Stagger + MarginMs,
+				Assert.IsTrue(acceptedAt >= stagger && acceptedAt < stagger + MarginMs,
 					"second address accepted at " + acceptedAt + "ms");
-				Assert.IsTrue(elapsed < Stagger + 250 + MarginMs, "ConnectAll took " + elapsed + "ms");
+				Assert.IsTrue(elapsed < stagger + 250 + MarginMs, "ConnectAll took " + elapsed + "ms");
 				CollectionAssert.Contains(connected, serving);
 				Assert.IsFalse(connected.Contains(hung));
 			}

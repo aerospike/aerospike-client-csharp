@@ -68,9 +68,11 @@ construction fails when:
 The refresh timeout is measured, not enforced: the client never interrupts a call. A call that
 returns later than `discoveryRefreshTimeoutMs` logs the warning
 `Seed candidate refresh took 10400ms, exceeding refresh timeout 10000ms. Overruns: 1` and its
-result is still applied when the call succeeds. There is no limit on the number of overruns. A
-call that throws is logged as `Seed candidate refresh failed: <message>` and the previous seed
-list is kept.
+result is still applied when the call succeeds. There is no limit on the number of overruns and no
+trip in `THREAD` mode. A call that throws is logged as
+`Seed candidate provider <name> failed: <message>` and the previous seed list is kept. A first
+refresh that finishes after construction abandoned the wait is logged as
+`Seed candidate refresh failed: <message>` when it fails.
 
 Client construction waits for the first refresh at most `discoveryRefreshTimeoutMs`. When it has not
 returned by then, the client continues with the seeds the merge policy leaves, or fails with
@@ -119,7 +121,7 @@ A refresh that throws:
 | When | Behaviour |
 | --- | --- |
 | At construction | The warning `Seed candidate provider <name> failed: <message>` is logged, the call counts as an empty result and the client continues with the seeds the merge policy leaves. When none are left, construction fails with `SEED_DISCOVERY_FAILED` (-27). `<name>` is `static`, `dns`, `aws-tags` or the provider's class name. |
-| On the tend | The warning `Seed candidate refresh failed: <message>` is logged and the previous seed list is kept. A call that throws after the deadline also counts as an overrun; one that throws within it resets the count. |
+| On the tend | The warning `Seed candidate provider <name> failed: <message>` is logged and the previous seed list is kept. A call that throws after the deadline also counts as an overrun; one that throws within it resets the count. |
 
 Returned hosts are used as seeds, so they must carry the TLS name when TLS is enabled. A null TLS
 name is defaulted as for the seeds passed to the constructor: the cluster name when
@@ -176,11 +178,14 @@ Key the translator's table on the list in use: a table written against the stand
 on every address when the client reads the alternate list. `use_services_alternate` is re-read on
 every config reload, so the list can change during the life of a client.
 
-The client rejects two peers translated to the same `host:port`, within one peers reply or
-against a live node with a different name, with `AerospikeException.TranslationCollision`
-(`TRANSLATION_COLLISION`, -26): the collision is logged at warning level, no node is created for
-the colliding peers and an existing live node is kept. A translator does not check for
-collisions.
+The client rejects two peers that share a `host:port` (compared case-insensitively, no DNS),
+within one peers reply or against a live node with a different name, with
+`AerospikeException.TranslationCollision` (`TRANSLATION_COLLISION`, -26). A peer skips a shared
+address and tries its next one; if another node already answers on the socket, the peer stops and
+remaining addresses are listed as not tried. The collision is logged at warning when the peer has
+no other address left, otherwise at info for each skipped address. A translator does not check
+for collisions. A `Node` whose hostname keeps failing may move to another resolved address after
+three failed tends (FR-48), and the client keeps at most one `Node` per server node name (FR-50).
 
 ## TLS
 

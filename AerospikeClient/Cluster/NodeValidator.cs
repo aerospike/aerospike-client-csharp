@@ -25,9 +25,43 @@ namespace Aerospike.Client
 	public sealed class NodeValidator
 	{
 		/// <summary>
-		/// Delay between starting connects to successive addresses of one host (FR-49 / RFC 8305).
+		/// Maximum delay between starting connects to successive addresses of one host
+		/// (FR-49 / RFC 8305). The actual delay is <see cref="StaggerDelay"/>.
 		/// </summary>
 		internal const int StaggerDelayMs = 250;
+
+		/// <summary>
+		/// Minimum stagger between successive multi-address connects (FR-49).
+		/// </summary>
+		internal const int MinStaggerDelayMs = 100;
+
+		/// <summary>
+		/// FR-49 stagger: <c>min(250, max(100, budget / n))</c> where <paramref name="budgetMs"/> is
+		/// the connect timeout when set, otherwise the tend interval, and <paramref name="addressCount"/>
+		/// is the number of addresses.
+		/// </summary>
+		internal static int StaggerDelay(int budgetMs, int addressCount)
+		{
+			if (addressCount <= 1)
+			{
+				return 0;
+			}
+
+			int budget = budgetMs > 0 ? budgetMs : StaggerDelayMs;
+			int scaled = budget / addressCount;
+
+			if (scaled < MinStaggerDelayMs)
+			{
+				scaled = MinStaggerDelayMs;
+			}
+
+			if (scaled > StaggerDelayMs)
+			{
+				scaled = StaggerDelayMs;
+			}
+
+			return scaled;
+		}
 
 		internal Node fallback;
 		internal string name;
@@ -307,8 +341,8 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Return the first address whose connect completes, or null when every connect fails or the
-		/// deadline passes. Connects are started one at a time with a fixed <see cref="StaggerDelayMs"/>
-		/// stagger; each gets up to <paramref name="connectTimeoutMs"/>, cut short by
+		/// deadline passes. Connects are started one at a time with an FR-49 stagger of
+		/// <see cref="StaggerDelay"/>; each gets up to <paramref name="connectTimeoutMs"/>, cut short by
 		/// <paramref name="deadlineTicks"/> when non-zero. The returned address and addresses whose
 		/// connect failed are removed from <paramref name="addresses"/>.
 		/// </summary>
@@ -323,7 +357,8 @@ namespace Aerospike.Client
 			List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending =
 				new List<(IPAddress, Socket, Task, long)>();
 			long nextStart = Stopwatch.GetTimestamp();
-			long staggerTicks = (long)(StaggerDelayMs * (Stopwatch.Frequency / 1000.0));
+			int staggerMs = StaggerDelay(connectTimeoutMs, addresses.Count);
+			long staggerTicks = (long)(staggerMs * (Stopwatch.Frequency / 1000.0));
 			long connectLimitTicks = (long)(connectTimeoutMs * (Stopwatch.Frequency / 1000.0));
 
 			try
