@@ -9,8 +9,6 @@ on:
   pull_request:
     branches:
       - stage
-      - CLIENT-5734_pluggable-discovery
-      - pluggable-discovery
     types:
       - opened
       - reopened
@@ -22,8 +20,6 @@ on:
   push:
     branches:
       - stage
-      - CLIENT-5734_pluggable-discovery
-      - pluggable-discovery
     paths:
       - AerospikeClient/Discovery/**
       - AerospikeClient/Cluster/**

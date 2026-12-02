@@ -21,8 +21,6 @@ on:
   pull_request:
     branches:
       - stage
-      - CLIENT-5734_pluggable-discovery
-      - pluggable-discovery
     types:
       - opened
       - reopened
@@ -30,8 +28,6 @@ on:
   push:
     branches:
       - stage
-      - CLIENT-5734_pluggable-discovery
-      - pluggable-discovery
   workflow_dispatch:
 
 jobs:
