@@ -16,6 +16,7 @@
  */
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using Microsoft.Extensions.Configuration;
@@ -57,9 +58,10 @@ namespace Aerospike.Client.Config
 				return;
 			}
 
-			// IConfiguration treats ':' as a path separator, so host:port map keys must be read
-			// from the YAML document directly.
-			LoadColonSafeMaps(client, yamlFilePath);
+			// IConfiguration treats ':' as a path separator and flattens sequences to "0"/"1"
+			// children, so host:port maps and registered-plugin options are read from the YAML
+			// document directly.
+			LoadYamlDirectFields(client, yamlFilePath);
 
 			IConfigurationSection discoverySection = clientSection?.GetSection("discovery");
 			IConfigurationSection translationSection = clientSection?.GetSection("translation");
@@ -83,7 +85,7 @@ namespace Aerospike.Client.Config
 			}
 		}
 
-		private static void LoadColonSafeMaps(StaticClientConfig client, string yamlFilePath)
+		private static void LoadYamlDirectFields(StaticClientConfig client, string yamlFilePath)
 		{
 			if (string.IsNullOrEmpty(yamlFilePath) || !File.Exists(yamlFilePath))
 			{
@@ -119,6 +121,19 @@ namespace Aerospike.Client.Config
 				client.ip_map = ipMap;
 			}
 
+			YamlMappingNode discovery = Map(clientNode, "discovery");
+
+			if (discovery != null)
+			{
+				client.discovery ??= new StaticDiscoveryConfig();
+				string provider = Scalar(discovery, "provider") ?? client.discovery.provider;
+
+				if (provider != null && !IsBuiltInSeedProvider(provider))
+				{
+					client.discovery.options = Options(discovery);
+				}
+			}
+
 			YamlMappingNode translation = Map(clientNode, "translation");
 
 			if (translation != null)
@@ -138,7 +153,61 @@ namespace Aerospike.Client.Config
 				{
 					client.translation.port_map = portMap;
 				}
+
+				string provider = Scalar(translation, "provider") ?? client.translation.provider;
+
+				if (provider != null && !IsBuiltInTranslator(provider))
+				{
+					client.translation.options = Options(translation);
+				}
 			}
+		}
+
+		private static bool IsBuiltInSeedProvider(string provider)
+		{
+			foreach (string name in YamlSeedProviders)
+			{
+				if (name.Equals(provider, StringComparison.OrdinalIgnoreCase))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		private static bool IsBuiltInTranslator(string provider)
+		{
+			foreach (string name in BuiltInTranslators)
+			{
+				if (name.Equals(provider, StringComparison.OrdinalIgnoreCase))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		private static string Scalar(YamlMappingNode parent, string key)
+		{
+			if (parent == null)
+			{
+				return null;
+			}
+
+			foreach (KeyValuePair<YamlNode, YamlNode> entry in parent.Children)
+			{
+				if (entry.Key is YamlScalarNode scalar &&
+					scalar.Value != null &&
+					scalar.Value.Equals(key, StringComparison.Ordinal) &&
+					entry.Value is YamlScalarNode value)
+				{
+					return value.Value;
+				}
+			}
+
+			return null;
 		}
 
 		private static YamlMappingNode Map(YamlMappingNode parent, string key)
@@ -196,9 +265,11 @@ namespace Aerospike.Client.Config
 
 			if (provider != null)
 			{
-				if (!YamlSeedProviders.Contains(provider))
+				if (!IsBuiltInSeedProvider(provider))
 				{
-					discovery.options = Options(section);
+					// Prefer the YamlDotNet options map loaded in LoadYamlDirectFields. Fall back
+					// to IConfiguration only when the YAML file was unavailable.
+					discovery.options ??= OptionsFromConfig(section);
 				}
 				else
 				{
@@ -311,9 +382,11 @@ namespace Aerospike.Client.Config
 		{
 			string provider = translation.provider;
 
-			if (provider != null && !BuiltInTranslators.Contains(provider))
+			if (provider != null && !IsBuiltInTranslator(provider))
 			{
-				translation.options = Options(section);
+				// Prefer the YamlDotNet options map loaded in LoadYamlDirectFields. Fall back
+				// to IConfiguration only when the YAML file was unavailable.
+				translation.options ??= OptionsFromConfig(section);
 			}
 			else if (provider != null)
 			{
@@ -378,7 +451,96 @@ namespace Aerospike.Client.Config
 			}
 		}
 
-		internal static Dictionary<string, object> Options(IConfigurationSection section)
+		/// <summary>
+		/// Build a registered plugin's options map from the YAML node tree so lists stay lists,
+		/// map keys may contain ':', and scalars keep bool/int/string types.
+		/// </summary>
+		internal static Dictionary<string, object> Options(YamlMappingNode section)
+		{
+			Dictionary<string, object> options = new Dictionary<string, object>();
+
+			foreach (KeyValuePair<YamlNode, YamlNode> entry in section.Children)
+			{
+				if (entry.Key is not YamlScalarNode keyNode || keyNode.Value == null)
+				{
+					throw new AerospikeException(
+						"Invalid plugin options map: expected a string key");
+				}
+
+				if (keyNode.Value.Equals("provider", StringComparison.OrdinalIgnoreCase))
+				{
+					continue;
+				}
+
+				options[keyNode.Value] = YamlValue(entry.Value, keyNode.Value);
+			}
+
+			return options;
+		}
+
+		private static object YamlValue(YamlNode node, string path)
+		{
+			switch (node)
+			{
+				case YamlScalarNode scalar:
+					return ScalarValue(scalar.Value);
+
+				case YamlSequenceNode sequence:
+					List<object> list = new List<object>(sequence.Children.Count);
+
+					for (int i = 0; i < sequence.Children.Count; i++)
+					{
+						list.Add(YamlValue(sequence.Children[i], path + '[' + i + ']'));
+					}
+
+					return list;
+
+				case YamlMappingNode mapping:
+					Dictionary<string, object> map = new Dictionary<string, object>();
+
+					foreach (KeyValuePair<YamlNode, YamlNode> entry in mapping.Children)
+					{
+						if (entry.Key is not YamlScalarNode keyNode || keyNode.Value == null)
+						{
+							throw new AerospikeException(
+								"Invalid " + path + " value: expected a string key");
+						}
+
+						map[keyNode.Value] = YamlValue(entry.Value, path + '.' + keyNode.Value);
+					}
+
+					return map;
+
+				default:
+					throw new AerospikeException("Invalid " + path + " value");
+			}
+		}
+
+		private static object ScalarValue(string value)
+		{
+			if (value == null)
+			{
+				return null;
+			}
+
+			if (bool.TryParse(value, out bool flag))
+			{
+				return flag;
+			}
+
+			if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int number))
+			{
+				return number;
+			}
+
+			return value;
+		}
+
+		/// <summary>
+		/// Fallback when the YAML file path is unavailable. IConfiguration splits ':' keys and
+		/// turns sequences into maps keyed "0", "1", so prefer <see cref="Options(YamlMappingNode)"/>.
+		/// </summary>
+		internal static Dictionary<string, object> OptionsFromConfig(IConfigurationSection section)
 		{
 			Dictionary<string, object> options = new Dictionary<string, object>();
 
@@ -393,7 +555,7 @@ namespace Aerospike.Client.Config
 
 				if (nested.Any())
 				{
-					options[child.Key] = Options(child);
+					options[child.Key] = OptionsFromConfig(child);
 				}
 				else
 				{
