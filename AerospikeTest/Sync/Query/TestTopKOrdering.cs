@@ -1038,7 +1038,7 @@ namespace Aerospike.Test
 
 		/// <summary>
 		/// AE-04: Top-K fails when a non-order-key projection op fails on a record
-		/// (list get on an integer bin). Plain query leaves the record out. Waits on SERVER-1560.
+		/// (list get on an integer bin). Plain query leaves the record out.
 		/// </summary>
 		[TestMethod]
 		public void TopKFailsWhenProjectionOpFails()
@@ -1068,11 +1068,11 @@ namespace Aerospike.Test
 					while (rs.Next())
 					{
 					}
-					Assert.Inconclusive("AE-04 expects Top-K to fail on projection op error (SERVER-1560)");
+					Assert.Inconclusive("AE-04 expects Top-K to fail on projection op error");
 				}
 				catch (AerospikeException)
 				{
-					// Expected once SERVER-1560 ships: abandon Top-K on unreadable projection.
+					// Expected: abandon Top-K on unreadable projection.
 				}
 
 				Statement plain = new();
@@ -1101,7 +1101,7 @@ namespace Aerospike.Test
 		}
 
 		/// <summary>
-		/// AE-06: a read expression the server cannot build should fail at query start (SERVER-1560).
+		/// AE-06: a read expression the server cannot build should fail at query start.
 		/// </summary>
 		[TestMethod]
 		public void UnbuildableReadExpressionFailsAtQueryStart()
@@ -1126,7 +1126,7 @@ namespace Aerospike.Test
 					while (rs.Next())
 					{
 					}
-					Assert.Inconclusive("AE-06 expects PARAMETER_ERROR at query start (SERVER-1560)");
+					Assert.Inconclusive("AE-06 expects PARAMETER_ERROR at query start");
 				}
 				catch (AerospikeException ae)
 				{
@@ -1144,10 +1144,9 @@ namespace Aerospike.Test
 		}
 
 		/// <summary>
-		/// AO-09 (8.2.1): project only a computed order bin. EVAL_NO_FAIL keeps
-		/// incomparable records (null order key, ranked last). Without it Top-K
-		/// fails with OP_NOT_APPLICABLE — the plan's older "drop records, no
-		/// error" expectation does not match current server behaviour.
+		/// AO-09 (8.2.1+): project only a computed order bin. Default flags leave
+		/// records with an uncomputable order key out (no error). EVAL_NO_FAIL
+		/// keeps them with a null order key, ranked last.
 		/// </summary>
 		[TestMethod]
 		public void ProjectOnlyComputedOrderKeyRespondAllOps()
@@ -1170,11 +1169,11 @@ namespace Aerospike.Test
 
 			try
 			{
-				// Without EVAL_NO_FAIL, an uncomputable order-key fails the Top-K
-				// query (OP_NOT_APPLICABLE) rather than dropping those records.
-				AerospikeException ae = Assert.Throws<AerospikeException>(
-					() => ComputedNegScores(set, ExpReadFlags.DEFAULT, 5));
-				Assert.AreEqual(ResultCode.OP_NOT_APPLICABLE, ae.Result);
+				List<object> kept = ComputedNegScores(set, ExpReadFlags.DEFAULT, 5);
+				Assert.AreEqual(3, kept.Count);
+				Assert.AreEqual(-1L, kept[0]);
+				Assert.AreEqual(-2L, kept[1]);
+				Assert.AreEqual(-3L, kept[2]);
 
 				List<object> noFail = ComputedNegScores(set, ExpReadFlags.EVAL_NO_FAIL, 5);
 				Assert.AreEqual(5, noFail.Count);
