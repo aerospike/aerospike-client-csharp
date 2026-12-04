@@ -50,8 +50,14 @@ namespace Aerospike.Client
 			// Throw an exception if an error occurred.
 			if (exception != null)
 			{
-				// Wrap exception because throwing will reset the exception's stack trace.
-				// Wrapped exceptions preserve the stack trace in the inner exception.
+				if (exception is AerospikeException)
+				{
+					// Preserve the server result code (e.g. QUERY_TIMEOUT) and the worker
+					// thread's stack trace. Matching QueryExecutor / Java Executor.
+					System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception).Throw();
+				}
+
+				// Unexpected client errors keep the historical wrapper message.
 				throw new AerospikeException("Command Failed: " + exception.Message, exception);
 			}
 		}
