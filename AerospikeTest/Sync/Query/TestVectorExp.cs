@@ -271,11 +271,18 @@ namespace Aerospike.Test
 				Assert.IsNull(ranked[Size]);
 				Assert.IsNull(ranked[Size + 1]);
 
-				// Without eval-no-fail, an uncomputable order-key fails the Top-K query
-				// (OP_NOT_APPLICABLE) rather than silently dropping those records.
-				AerospikeException ae = Assert.Throws<AerospikeException>(
-					() => Distances(ExpReadFlags.DEFAULT, k));
-				Assert.AreEqual(ResultCode.OP_NOT_APPLICABLE, ae.Result);
+				// Default flags (PRD R19): leave uncomputable order-key records out
+				// with no error, rather than failing the Top-K query.
+				List<object> kept = Distances(ExpReadFlags.DEFAULT, k);
+				Assert.AreEqual(Size, kept.Count);
+
+				previous = double.NegativeInfinity;
+				for (int i = 0; i < Size; i++)
+				{
+					double dist = (double)kept[i];
+					Assert.IsTrue(dist >= previous, "Comparable distances must remain ascending");
+					previous = dist;
+				}
 			}
 			finally
 			{
