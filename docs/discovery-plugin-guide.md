@@ -178,6 +178,11 @@ Key the translator's table on the list in use: a table written against the stand
 on every address when the client reads the alternate list. `use_services_alternate` is re-read on
 every config reload, so the list can change during the life of a client.
 
+When `useServicesAlternate` / `use_services_alternate` is true and a node has no alternate
+access address, the client fails that endpoint with `AerospikeException.AlternateAddressMissing`
+(`ALTERNATE_ADDRESS_MISSING`, -28). A seed miss fails client construction (or seed connect); a
+peer miss is logged and retried on a later tend.
+
 The client rejects two peers that share a `host:port` (compared case-insensitively, no DNS),
 within one peers reply or against a live node with a different name, with
 `AerospikeException.TranslationCollision` (`TRANSLATION_COLLISION`, -26). A peer skips a shared

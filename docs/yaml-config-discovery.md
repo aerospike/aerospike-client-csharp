@@ -44,6 +44,10 @@ static:
 `dynamic.client.use_service_alternative` sets the same field and is applied after
 `static.client.use_services_alternate`, so it wins when both are set.
 
+When `use_services_alternate` is `true` and a node does not advertise an alternate access
+address, the client raises `AerospikeException.AlternateAddressMissing` with result code
+`ALTERNATE_ADDRESS_MISSING` (-28).
+
 ## `static.client.discovery`
 
 | Key | Type | Values | Default | `ClientPolicy` field |

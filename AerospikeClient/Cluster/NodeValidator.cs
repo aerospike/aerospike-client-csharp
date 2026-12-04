@@ -25,8 +25,8 @@ namespace Aerospike.Client
 	public sealed class NodeValidator
 	{
 		/// <summary>
-		/// Maximum delay between starting connects to successive addresses of one host
-		/// (FR-49 / RFC 8305). The actual delay is <see cref="StaggerDelay"/>.
+		/// Default / maximum peer stagger and seed fallback when connect timeout is unset
+		/// (FR-49 / RFC 8305).
 		/// </summary>
 		internal const int StaggerDelayMs = 250;
 
@@ -36,18 +36,42 @@ namespace Aerospike.Client
 		internal const int MinStaggerDelayMs = 100;
 
 		/// <summary>
-		/// FR-49 stagger: <c>min(250, max(100, budget / n))</c> where <paramref name="budgetMs"/> is
-		/// the connect timeout when set, otherwise the tend interval, and <paramref name="addressCount"/>
-		/// is the number of addresses.
+		/// FR-49 seed stagger: <c>max(100, connectTimeout / n)</c> when
+		/// <paramref name="connectTimeoutMs"/> is greater than 0; otherwise <c>250</c>.
+		/// <paramref name="addressCount"/> is the number of addresses for the seed host.
 		/// </summary>
-		internal static int StaggerDelay(int budgetMs, int addressCount)
+		internal static int SeedStaggerDelay(int connectTimeoutMs, int addressCount)
 		{
 			if (addressCount <= 1)
 			{
 				return 0;
 			}
 
-			int budget = budgetMs > 0 ? budgetMs : StaggerDelayMs;
+			if (connectTimeoutMs <= 0)
+			{
+				return StaggerDelayMs;
+			}
+
+			int scaled = connectTimeoutMs / addressCount;
+			return scaled < MinStaggerDelayMs ? MinStaggerDelayMs : scaled;
+		}
+
+		/// <summary>
+		/// FR-49 peer stagger: <c>min(250, max(100, budget / n))</c> where budget is
+		/// <c>min(connectTimeout, tendInterval)</c> when <paramref name="connectTimeoutMs"/> is
+		/// greater than 0, otherwise <paramref name="tendIntervalMs"/>.
+		/// <paramref name="addressCount"/> is the number of addresses for the peer host.
+		/// </summary>
+		internal static int PeerStaggerDelay(int connectTimeoutMs, int tendIntervalMs, int addressCount)
+		{
+			if (addressCount <= 1)
+			{
+				return 0;
+			}
+
+			int budget = connectTimeoutMs > 0
+				? Math.Min(connectTimeoutMs, tendIntervalMs)
+				: tendIntervalMs;
 			int scaled = budget / addressCount;
 
 			if (scaled < MinStaggerDelayMs)
@@ -93,13 +117,14 @@ namespace Aerospike.Client
 			IPAddress[] addresses = Connection.GetHostAddresses(host.name, cluster.connectionTimeout);
 			List<IPAddress> remaining = new List<IPAddress>(addresses);
 			int timeout = ConnectTimeout(cluster);
+			int seedStagger = SeedStaggerDelay(cluster.connectionTimeout, addresses.Length);
 			Exception exception = null;
 
 			// FR-49: stagger multi-address seed connects; each attempt gets the full connect timeout.
 			while (remaining.Count > 0)
 			{
 				IPAddress address = addresses.Length > 1 ?
-					ConnectFirst(host, remaining, timeout, 0) : TakeFirst(remaining);
+					ConnectFirst(host, remaining, timeout, seedStagger, 0) : TakeFirst(remaining);
 
 				if (address == null)
 				{
@@ -248,13 +273,15 @@ namespace Aerospike.Client
 			}
 
 			int timeout = ConnectTimeout(cluster);
+			int peerStagger = PeerStaggerDelay(cluster.connectionTimeout, cluster.tendInterval,
+				addresses.Length);
 			long deadline = Stopwatch.GetTimestamp() +
 				(long)(cluster.tendInterval * (Stopwatch.Frequency / 1000.0));
 			Exception exception = null;
 
 			while (true)
 			{
-				IPAddress address = ConnectFirst(host, remaining, timeout, deadline);
+				IPAddress address = ConnectFirst(host, remaining, timeout, peerStagger, deadline);
 
 				if (address == null)
 				{
@@ -325,10 +352,12 @@ namespace Aerospike.Client
 			long deadline = Stopwatch.GetTimestamp() +
 				(long)(boundMs * (Stopwatch.Frequency / 1000.0));
 			Host host = new Host("connect-all", port);
+			// Test helper: treat bound as both connect timeout and tend interval (peer formula).
+			int staggerMs = PeerStaggerDelay(boundMs, boundMs, addresses.Length);
 
 			// One staggered race: return the first address that connects. Remaining in-flight
 			// connects are closed by ConnectFirst (same as Java validateAny's first win).
-			IPAddress winner = ConnectFirst(host, remaining, boundMs, deadline);
+			IPAddress winner = ConnectFirst(host, remaining, boundMs, staggerMs, deadline);
 
 			if (winner == null)
 			{
@@ -342,7 +371,7 @@ namespace Aerospike.Client
 		/// <summary>
 		/// Return the first address whose connect completes, or null when every connect fails or the
 		/// deadline passes. Connects are started one at a time with an FR-49 stagger of
-		/// <see cref="StaggerDelay"/>; each gets up to <paramref name="connectTimeoutMs"/>, cut short by
+		/// <paramref name="staggerMs"/>; each gets up to <paramref name="connectTimeoutMs"/>, cut short by
 		/// <paramref name="deadlineTicks"/> when non-zero. The returned address and addresses whose
 		/// connect failed are removed from <paramref name="addresses"/>.
 		/// </summary>
@@ -350,6 +379,7 @@ namespace Aerospike.Client
 			Host host,
 			List<IPAddress> addresses,
 			int connectTimeoutMs,
+			int staggerMs,
 			long deadlineTicks)
 		{
 			IPAddress connected = null;
@@ -357,7 +387,6 @@ namespace Aerospike.Client
 			List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending =
 				new List<(IPAddress, Socket, Task, long)>();
 			long nextStart = Stopwatch.GetTimestamp();
-			int staggerMs = StaggerDelay(connectTimeoutMs, addresses.Count);
 			long staggerTicks = (long)(staggerMs * (Stopwatch.Frequency / 1000.0));
 			long connectLimitTicks = (long)(connectTimeoutMs * (Stopwatch.Frequency / 1000.0));
 

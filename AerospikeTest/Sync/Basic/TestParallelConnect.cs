@@ -31,13 +31,31 @@ namespace Aerospike.Test
 		private const long MarginMs = 250;
 
 		[TestMethod]
-		public void StaggerDelayMatchesFr49Formula()
+		public void SeedStaggerDelayMatchesFr49Formula()
 		{
-			Assert.AreEqual(0, NodeValidator.StaggerDelay(1000, 1));
-			Assert.AreEqual(250, NodeValidator.StaggerDelay(3000, 2));
-			Assert.AreEqual(100, NodeValidator.StaggerDelay(150, 2));
-			Assert.AreEqual(200, NodeValidator.StaggerDelay(800, 4));
-			Assert.AreEqual(250, NodeValidator.StaggerDelay(5000, 3));
+			Assert.AreEqual(0, NodeValidator.SeedStaggerDelay(1000, 1));
+			Assert.AreEqual(1500, NodeValidator.SeedStaggerDelay(3000, 2));
+			Assert.AreEqual(100, NodeValidator.SeedStaggerDelay(150, 2));
+			Assert.AreEqual(200, NodeValidator.SeedStaggerDelay(800, 4));
+			Assert.AreEqual(1666, NodeValidator.SeedStaggerDelay(5000, 3));
+			Assert.AreEqual(250, NodeValidator.SeedStaggerDelay(0, 2));
+			Assert.AreEqual(250, NodeValidator.SeedStaggerDelay(-1, 4));
+		}
+
+		[TestMethod]
+		public void PeerStaggerDelayMatchesFr49Formula()
+		{
+			Assert.AreEqual(0, NodeValidator.PeerStaggerDelay(1000, 1000, 1));
+			Assert.AreEqual(250, NodeValidator.PeerStaggerDelay(3000, 3000, 2));
+			Assert.AreEqual(100, NodeValidator.PeerStaggerDelay(150, 1000, 2));
+			Assert.AreEqual(200, NodeValidator.PeerStaggerDelay(800, 800, 4));
+			Assert.AreEqual(250, NodeValidator.PeerStaggerDelay(5000, 5000, 3));
+			// Peer budget is min(connectTimeout, tendInterval) when connectTimeout > 0.
+			Assert.AreEqual(250, NodeValidator.PeerStaggerDelay(10000, 1000, 2));
+			Assert.AreEqual(100, NodeValidator.PeerStaggerDelay(10000, 200, 2));
+			// When connectTimeout is unset, budget is the tend interval.
+			Assert.AreEqual(250, NodeValidator.PeerStaggerDelay(0, 1000, 2));
+			Assert.AreEqual(100, NodeValidator.PeerStaggerDelay(0, 150, 2));
 		}
 
 		[TestMethod]
@@ -49,7 +67,7 @@ namespace Aerospike.Test
 			listener.Start();
 			int port = ((IPEndPoint)listener.LocalEndpoint).Port;
 			int budgetMs = 3000;
-			int stagger = NodeValidator.StaggerDelay(budgetMs, 2);
+			int stagger = NodeValidator.PeerStaggerDelay(budgetMs, budgetMs, 2);
 
 			try
 			{
