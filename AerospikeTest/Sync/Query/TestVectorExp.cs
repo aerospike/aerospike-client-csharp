@@ -273,13 +273,13 @@ namespace Aerospike.Test
 
 				// Default flags (PRD R19): leave uncomputable order-key records out
 				// with no error, rather than failing the Top-K query.
-				List<object> dropped = Distances(ExpReadFlags.DEFAULT, k);
-				Assert.AreEqual(Size, dropped.Count);
+				List<object> kept = Distances(ExpReadFlags.DEFAULT, k);
+				Assert.AreEqual(Size, kept.Count);
 
 				previous = double.NegativeInfinity;
 				for (int i = 0; i < Size; i++)
 				{
-					double dist = (double)dropped[i];
+					double dist = (double)kept[i];
 					Assert.IsTrue(dist >= previous, "Comparable distances must remain ascending");
 					previous = dist;
 				}

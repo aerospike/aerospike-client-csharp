@@ -1169,11 +1169,11 @@ namespace Aerospike.Test
 
 			try
 			{
-				List<object> dropped = ComputedNegScores(set, ExpReadFlags.DEFAULT, 5);
-				Assert.AreEqual(3, dropped.Count);
-				Assert.AreEqual(-1L, dropped[0]);
-				Assert.AreEqual(-2L, dropped[1]);
-				Assert.AreEqual(-3L, dropped[2]);
+				List<object> kept = ComputedNegScores(set, ExpReadFlags.DEFAULT, 5);
+				Assert.AreEqual(3, kept.Count);
+				Assert.AreEqual(-1L, kept[0]);
+				Assert.AreEqual(-2L, kept[1]);
+				Assert.AreEqual(-3L, kept[2]);
 
 				List<object> noFail = ComputedNegScores(set, ExpReadFlags.EVAL_NO_FAIL, 5);
 				Assert.AreEqual(5, noFail.Count);
