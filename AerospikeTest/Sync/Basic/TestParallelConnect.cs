@@ -17,6 +17,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
 using Aerospike.Client;
 
 namespace Aerospike.Test
@@ -123,6 +124,91 @@ namespace Aerospike.Test
 				long elapsed = sw.ElapsedMilliseconds;
 				Assert.IsTrue(elapsed < boundMs + MarginMs, "ConnectAll took " + elapsed + "ms: " + e.Message);
 				Assert.IsTrue(e.Message.Contains("within " + boundMs + "ms"), e.Message);
+			}
+		}
+
+		/// <summary>
+		/// FR-49: the staggered-connect winner is kept open so validation can reuse it (one TCP
+		/// accept for a host that answers on the first try).
+		/// </summary>
+		[TestMethod]
+		public void TryConnectFirstReturnsOpenWinnerSocket()
+		{
+			TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+			listener.Start();
+			int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+			int accepts = 0;
+			Task accept = listener.AcceptSocketAsync().ContinueWith(t =>
+			{
+				Interlocked.Increment(ref accepts);
+
+				try
+				{
+					if (t.Status == TaskStatus.RanToCompletion)
+					{
+						t.Result.Dispose();
+					}
+				}
+				catch
+				{
+				}
+			});
+
+			try
+			{
+				Host host = new Host("127.0.0.1", port);
+				List<IPAddress> addresses = new List<IPAddress> { IPAddress.Loopback };
+				Assert.IsTrue(NodeValidator.TryConnectFirst(host, addresses, 1000, 0, 0,
+					out IPAddress winner, out Socket socket));
+				Assert.AreEqual(IPAddress.Loopback, winner);
+				Assert.IsNotNull(socket);
+				Assert.IsTrue(socket.Connected);
+				Assert.IsTrue(accept.Wait(2000));
+				Assert.AreEqual(1, accepts);
+				socket.Dispose();
+			}
+			finally
+			{
+				listener.Stop();
+			}
+		}
+
+		/// <summary>
+		/// U-17: a first address that answers costs one TCP connect when the winner is reused (stub
+		/// node sees a single accept for validate).
+		/// </summary>
+		[TestMethod]
+		public void ValidateNodeReusesFirstConnect()
+		{
+			using (StubInfoNode stub = new StubInfoNode("BB9000000000000"))
+			{
+				string service = "127.0.0.1:" + stub.Port;
+				stub.Values["service-clear-std"] = service;
+				stub.Values["service-clear-alt"] = service;
+				stub.Values["peers-clear-std"] = "1,3000,[]";
+				stub.Values["peers-clear-alt"] = "1,3000,[]";
+
+				ClientPolicy policy = new ClientPolicy
+				{
+					failIfNotConnected = false,
+					timeout = 1000,
+					tendInterval = 1000
+				};
+
+				using (AerospikeClient client = new AerospikeClient(policy, new Host("127.0.0.1", 1)))
+				{
+					NodeValidator nv = new NodeValidator();
+					nv.ValidateNode(client.Cluster, new Host("localhost", stub.Port));
+					Assert.AreEqual("BB9000000000000", nv.name);
+				}
+
+				// localhost often resolves to IPv4 and IPv6; only the winner should be validated, so
+				// the stub sees one completed info session (node command) rather than two full
+				// validates. At least one accept must have completed.
+				Assert.IsTrue(stub.Commands().Contains("node"), string.Join(",", stub.Commands()));
+				int nodeCommands = stub.Commands().FindAll(c => c.Equals("node")).Count;
+				Assert.AreEqual(1, nodeCommands, "expected one validate, got " + nodeCommands +
+					": " + string.Join(",", stub.Commands()));
 			}
 		}
 

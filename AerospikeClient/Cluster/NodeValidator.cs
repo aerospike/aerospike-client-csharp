@@ -120,20 +120,29 @@ namespace Aerospike.Client
 			int seedStagger = SeedStaggerDelay(cluster.connectionTimeout, addresses.Length);
 			Exception exception = null;
 
-			// FR-49: stagger multi-address seed connects; each attempt gets the full connect timeout.
+			// FR-49: stagger multi-address seed connects; each attempt gets the full connect timeout,
+			// with no overall seed cap. Validate on the TCP connection that completed.
 			while (remaining.Count > 0)
 			{
-				IPAddress address = addresses.Length > 1 ?
-					ConnectFirst(host, remaining, timeout, seedStagger, 0) : TakeFirst(remaining);
+				Socket connected = null;
+				IPAddress address;
 
-				if (address == null)
+				if (addresses.Length > 1)
 				{
-					break;
+					if (!TryConnectFirst(host, remaining, timeout, seedStagger, 0, out address, out connected))
+					{
+						break;
+					}
+				}
+				else
+				{
+					address = TakeFirst(remaining);
 				}
 
 				try
 				{
-					ValidateAddress(cluster, address, host.tlsName, host.port, true, 0);
+					ValidateAddress(cluster, address, host.tlsName, host.port, true, 0, connected);
+					connected = null;
 					SetHostname(host, address);
 
 					Node node = cluster.CreateNode(this, false);
@@ -155,6 +164,10 @@ namespace Aerospike.Client
 					{
 						exception = e;
 					}
+				}
+				finally
+				{
+					connected?.Dispose();
 				}
 			}
 
@@ -240,10 +253,15 @@ namespace Aerospike.Client
 		public void ValidateNode(Cluster cluster, Host host)
 		{
 			IPAddress[] addresses = Connection.GetHostAddresses(host.name, cluster.connectionTimeout);
+			int timeout = ConnectTimeout(cluster);
+			long deadline = Stopwatch.GetTimestamp() +
+				(long)(cluster.tendInterval * (Stopwatch.Frequency / 1000.0));
+			Exception exception = null;
 
 			if (addresses.Length == 1)
 			{
-				ValidateAddress(cluster, addresses[0], host.tlsName, host.port, false, 0);
+				ValidateAddress(cluster, addresses[0], host.tlsName, host.port, false,
+					RemainingTimeoutMs(deadline, timeout), null);
 				SetHostname(host, addresses[0]);
 				cluster.validAddresses[host.name + ':' + host.port] = addresses[0];
 				return;
@@ -272,25 +290,22 @@ namespace Aerospike.Client
 				}
 			}
 
-			int timeout = ConnectTimeout(cluster);
 			int peerStagger = PeerStaggerDelay(cluster.connectionTimeout, cluster.tendInterval,
 				addresses.Length);
-			long deadline = Stopwatch.GetTimestamp() +
-				(long)(cluster.tendInterval * (Stopwatch.Frequency / 1000.0));
-			Exception exception = null;
 
 			while (true)
 			{
-				IPAddress address = ConnectFirst(host, remaining, timeout, peerStagger, deadline);
-
-				if (address == null)
+				if (!TryConnectFirst(host, remaining, timeout, peerStagger, deadline,
+					out IPAddress address, out Socket connected))
 				{
 					break;
 				}
 
 				try
 				{
-					ValidateAddress(cluster, address, host.tlsName, host.port, false, 0);
+					ValidateAddress(cluster, address, host.tlsName, host.port, false,
+						RemainingTimeoutMs(deadline, timeout), connected);
+					connected = null;
 					SetHostname(host, address);
 					cluster.validAddresses[host.name + ':' + host.port] = address;
 					return;
@@ -308,6 +323,10 @@ namespace Aerospike.Client
 						exception = e;
 					}
 				}
+				finally
+				{
+					connected?.Dispose();
+				}
 			}
 
 			if (exception != null)
@@ -318,6 +337,30 @@ namespace Aerospike.Client
 			throw new AerospikeException.Connection("No connection to " + host + " completed for " +
 				addresses.Length + " addresses with connect timeout " + timeout +
 				"ms within tend interval " + cluster.tendInterval + "ms");
+		}
+
+		/// <summary>
+		/// Milliseconds left for peer login/info before <paramref name="deadlineTicks"/>, capped by
+		/// <paramref name="connectTimeoutMs"/> when that is set. Returns 1 when the deadline has
+		/// already passed so validation fails quickly instead of using a full connect timeout.
+		/// </summary>
+		private static int RemainingTimeoutMs(long deadlineTicks, int connectTimeoutMs)
+		{
+			long remaining = (deadlineTicks - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency;
+
+			if (remaining <= 0)
+			{
+				return 1;
+			}
+
+			int ms = remaining > int.MaxValue ? int.MaxValue : (int)remaining;
+
+			if (connectTimeoutMs > 0 && ms > connectTimeoutMs)
+			{
+				return connectTimeoutMs;
+			}
+
+			return ms;
 		}
 
 		/// <summary>
@@ -356,33 +399,38 @@ namespace Aerospike.Client
 			int staggerMs = PeerStaggerDelay(boundMs, boundMs, addresses.Length);
 
 			// One staggered race: return the first address that connects. Remaining in-flight
-			// connects are closed by ConnectFirst (same as Java validateAny's first win).
-			IPAddress winner = ConnectFirst(host, remaining, boundMs, staggerMs, deadline);
-
-			if (winner == null)
+			// connects are closed by TryConnectFirst; the test helper closes the winner.
+			if (!TryConnectFirst(host, remaining, boundMs, staggerMs, deadline,
+				out IPAddress winner, out Socket socket))
 			{
 				throw new AerospikeException.Connection("No connection to port " + port + " completed for " +
 					addresses.Length + " addresses within " + boundMs + "ms");
 			}
 
+			socket.Dispose();
 			return new[] { winner };
 		}
 
 		/// <summary>
-		/// Return the first address whose connect completes, or null when every connect fails or the
-		/// deadline passes. Connects are started one at a time with an FR-49 stagger of
-		/// <paramref name="staggerMs"/>; each gets up to <paramref name="connectTimeoutMs"/>, cut short by
-		/// <paramref name="deadlineTicks"/> when non-zero. The returned address and addresses whose
-		/// connect failed are removed from <paramref name="addresses"/>.
+		/// Return true when a connect completes; <paramref name="connected"/> is the address and
+		/// <paramref name="socket"/> is the open TCP connection to validate on. Connects are started
+		/// one at a time with an FR-49 stagger of <paramref name="staggerMs"/>; each gets up to
+		/// <paramref name="connectTimeoutMs"/>, cut short by <paramref name="deadlineTicks"/> when
+		/// non-zero. The returned address and addresses whose connect failed are removed from
+		/// <paramref name="addresses"/>. Callers own <paramref name="socket"/> and must dispose or
+		/// hand it to address validation.
 		/// </summary>
-		internal static IPAddress ConnectFirst(
+		internal static bool TryConnectFirst(
 			Host host,
 			List<IPAddress> addresses,
 			int connectTimeoutMs,
 			int staggerMs,
-			long deadlineTicks)
+			long deadlineTicks,
+			out IPAddress connected,
+			out Socket socket)
 		{
-			IPAddress connected = null;
+			connected = null;
+			socket = null;
 			int next = 0;
 			List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending =
 				new List<(IPAddress, Socket, Task, long)>();
@@ -447,11 +495,12 @@ namespace Aerospike.Client
 							end = deadlineTicks;
 						}
 
-						int state = StartConnect(pending, address, host.port, end);
+						int state = StartConnect(pending, address, host.port, end, out Socket immediate);
 
 						if (state == 0) // CONNECTED immediately
 						{
 							connected = address;
+							socket = immediate;
 							break;
 						}
 
@@ -534,23 +583,34 @@ namespace Aerospike.Client
 
 						pending.RemoveAt(i);
 
-						try
-						{
-							item.Socket.Dispose();
-						}
-						catch
-						{
-						}
-
 						if (item.Task.Status == TaskStatus.RanToCompletion)
 						{
 							if (connected == null)
 							{
 								connected = item.Address;
+								socket = item.Socket;
+							}
+							else
+							{
+								try
+								{
+									item.Socket.Dispose();
+								}
+								catch
+								{
+								}
 							}
 						}
 						else
 						{
+							try
+							{
+								item.Socket.Dispose();
+							}
+							catch
+							{
+							}
+
 							if (Log.DebugEnabled() && item.Task.IsFaulted)
 							{
 								Log.Debug("Address " + item.Address + ' ' + host.port + " failed: " +
@@ -591,9 +651,10 @@ namespace Aerospike.Client
 			if (connected != null)
 			{
 				addresses.Remove(connected);
+				return true;
 			}
 
-			return connected;
+			return false;
 		}
 
 		private static long EarliestExpire(List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending)
@@ -612,14 +673,16 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
-		/// 0 = connected immediately, 1 = pending, 2 = failed.
+		/// 0 = connected immediately (<paramref name="connectedSocket"/> set), 1 = pending, 2 = failed.
 		/// </summary>
 		private static int StartConnect(
 			List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending,
 			IPAddress address,
 			int port,
-			long expireTicks)
+			long expireTicks,
+			out Socket connectedSocket)
 		{
+			connectedSocket = null;
 			Socket socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
 
 			try
@@ -629,17 +692,18 @@ namespace Aerospike.Client
 
 				if (task.IsCompleted)
 				{
+					if (task.Status == TaskStatus.RanToCompletion)
+					{
+						connectedSocket = socket;
+						return 0;
+					}
+
 					try
 					{
 						socket.Dispose();
 					}
 					catch
 					{
-					}
-
-					if (task.Status == TaskStatus.RanToCompletion)
-					{
-						return 0;
 					}
 
 					if (Log.DebugEnabled() && task.IsFaulted)
@@ -693,7 +757,7 @@ namespace Aerospike.Client
 		/// </summary>
 		internal void ValidateAlias(Cluster cluster, Host host, IPAddress address, int timeoutMs)
 		{
-			ValidateAddress(cluster, address, host.tlsName, host.port, false, timeoutMs);
+			ValidateAddress(cluster, address, host.tlsName, host.port, false, timeoutMs, null);
 			SetHostname(host, address);
 		}
 
@@ -742,27 +806,35 @@ namespace Aerospike.Client
 			return "user-agent-set:value=" + b64;
 		}
 
-		private void ValidateAddress(Cluster cluster, IPAddress address, string tlsName, int port, bool detectLoadBalancer)
-		{
-			ValidateAddress(cluster, address, tlsName, port, detectLoadBalancer, 0);
-		}
-
 		private void ValidateAddress(
 			Cluster cluster,
 			IPAddress address,
 			string tlsName,
 			int port,
 			bool detectLoadBalancer,
-			int timeoutMs)
+			int timeoutMs,
+			Socket connected)
 		{
 			int timeout = timeoutMs > 0 ? timeoutMs : cluster.connectionTimeout;
 			// FR-44: with on_miss strict, a seed must have a translation for its own address.
 			bool strictSeed = detectLoadBalancer &&
 				cluster.translationOnMiss == TranslationMissMode.STRICT;
 			IPEndPoint socketAddress = new IPEndPoint(address, port);
-			Connection conn = (cluster.tlsPolicy != null) ?
-				new TlsConnection(cluster, tlsName, socketAddress, timeout, null) :
-				new Connection(socketAddress, timeout, null);
+			Connection conn;
+
+			// FR-49: reuse the staggered-connect winner when present; otherwise open a new socket.
+			if (connected != null)
+			{
+				conn = (cluster.tlsPolicy != null) ?
+					new TlsConnection(cluster, tlsName, connected, timeout, null) :
+					new Connection(connected, timeout, null);
+			}
+			else
+			{
+				conn = (cluster.tlsPolicy != null) ?
+					new TlsConnection(cluster, tlsName, socketAddress, timeout, null) :
+					new Connection(socketAddress, timeout, null);
+			}
 
 			try
 			{

@@ -115,6 +115,10 @@ namespace Aerospike.Test
 			messages.Clear();
 		}
 
+		/// <summary>
+		/// N-18 (a) / PRD success metric: each control-cluster node advertises a shared interface
+		/// address plus its own published port. Both nodes join, each on its own address.
+		/// </summary>
 		[TestMethod]
 		public void DistinctPortsJoinBothNodes()
 		{

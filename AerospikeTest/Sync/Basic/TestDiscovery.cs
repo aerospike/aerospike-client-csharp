@@ -406,6 +406,30 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void TranslationCollisionListsOwnersAndNotTried()
+		{
+			List<Host> shared = new List<Host>
+			{
+				new Host("a.example", 3000),
+				new Host("b.example", 3000),
+				new Host("c.example", 3000),
+				new Host("d.example", 3000)
+			};
+			List<string> owners = new List<string> { "B", "C", "D", "E" };
+			List<Host> notTried = new List<Host> { new Host("own.example", 3001) };
+			AerospikeException.TranslationCollision ex = new AerospikeException.TranslationCollision(
+				"A", shared, owners, notTried, "static-map");
+
+			Assert.AreEqual(ResultCode.TRANSLATION_COLLISION, ex.Result);
+			StringAssert.Contains(ex.Message, "a.example:3000 is used by B");
+			StringAssert.Contains(ex.Message, "b.example:3000 is used by C");
+			StringAssert.Contains(ex.Message, "c.example:3000 is used by D");
+			StringAssert.Contains(ex.Message, "and 1 more");
+			StringAssert.Contains(ex.Message, "Not tried: own.example:3001");
+			StringAssert.Contains(ex.Message, "static-map");
+		}
+
+		[TestMethod]
 		public void AlternateAddressMissingExceptionMessage()
 		{
 			Host host = new Host("127.0.0.1", 3000);
