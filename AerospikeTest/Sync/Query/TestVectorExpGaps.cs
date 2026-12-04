@@ -163,7 +163,7 @@ namespace Aerospike.Test
 			}
 		}
 
-		/// <summary>AX-11: expression read / filter / distance on a stored vector (SERVER-1912).</summary>
+		/// <summary>AX-11: expression read / filter / distance on a stored vector.</summary>
 		[TestMethod]
 		public void VectorBinExpressionReadFilterAndDistance()
 		{

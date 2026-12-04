@@ -249,11 +249,15 @@ namespace Aerospike.Test
 				}, BinName);
 				Assert.IsTrue(scanned >= 1);
 
-				using Txn txn = new();
-				Policy rp = client.ReadPolicyDefault.Clone();
-				rp.Txn = txn;
-				AssertVector(client.Get(rp, key).GetVector(BinName), v);
-				client.Abort(txn);
+				// Txn reads need SC (Error 16 on AP). Full txn vector coverage is in TestVectorSc.
+				if (SuiteHelpers.scMode)
+				{
+					using Txn txn = new();
+					Policy rp = client.ReadPolicyDefault.Clone();
+					rp.Txn = txn;
+					AssertVector(client.Get(rp, key).GetVector(BinName), v);
+					client.Abort(txn);
+				}
 			}
 			finally
 			{
