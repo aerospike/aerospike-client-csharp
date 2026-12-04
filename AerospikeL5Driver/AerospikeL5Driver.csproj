@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -7,7 +7,7 @@
     <RootNamespace>Aerospike.L5Driver</RootNamespace>
     <AssemblyName>AerospikeL5Driver</AssemblyName>
     <IsPackable>false</IsPackable>
-    <Version>8.5.1</Version>
+    <Version>8.6.0</Version>
     <SignAssembly>True</SignAssembly>
     <DelaySign>True</DelaySign>
     <AssemblyOriginatorKeyFile>../AerospikePublicKey.snk</AssemblyOriginatorKeyFile>
