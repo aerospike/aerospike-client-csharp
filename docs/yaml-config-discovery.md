@@ -44,6 +44,10 @@ static:
 `dynamic.client.use_service_alternative` sets the same field and is applied after
 `static.client.use_services_alternate`, so it wins when both are set.
 
+When `use_services_alternate` is `true` and a node does not advertise an alternate access
+address, the client raises `AerospikeException.AlternateAddressMissing` with result code
+`ALTERNATE_ADDRESS_MISSING` (-28).
+
 ## `static.client.discovery`
 
 | Key | Type | Values | Default | `ClientPolicy` field |
@@ -148,7 +152,7 @@ Failure:
 | Case | Behaviour |
 | --- | --- |
 | Some names resolve | Their hosts are returned. Each failed name is logged at warning level, for example `DNS seed name b.example.com failed: NXDOMAIN`. |
-| Every name fails (NXDOMAIN, SERVFAIL, timeout or an empty answer) | The refresh fails with `DNS seed discovery failed for every name: a.example.com: NXDOMAIN; b.example.com: timeout`. On a periodic refresh the warning `Seed candidate refresh failed: ...` is logged and the previous seed list is kept. At client construction the warning `Seed candidate provider dns failed: ...` is logged and the client continues with the seed hosts passed to the constructor; with none, construction fails with `SEED_DISCOVERY_FAILED` (-27). |
+| Every name fails (NXDOMAIN, SERVFAIL, timeout or an empty answer) | The refresh fails with `DNS seed discovery failed for every name: a.example.com: NXDOMAIN; b.example.com: timeout`. On a periodic refresh the warning `Seed candidate provider dns failed: ...` is logged and the previous seed list is kept. At client construction the same warning is logged and the client continues with the seed hosts passed to the constructor; with none, construction fails with `SEED_DISCOVERY_FAILED` (-27). |
 
 Split network: the seed name resolves only on the client's network, to addresses the client
 can reach, while the servers advertise addresses of their own network. Point `servers` at
@@ -325,7 +329,7 @@ Failure:
 | An EC2 or STS error | The refresh fails with the HTTP status, AWS error code, message and request id, for example `AWS EC2 seed provider: DescribeInstances failed: HTTP 403 UnauthorizedOperation: You are not authorized to perform this operation. (request id ea966190-f9aa-478e-9ede-example)`. |
 | No credentials | The refresh fails with `AWS EC2 seed provider: no AWS credentials found in config, environment, shared credentials file, web identity or ECS, and IMDS token timed out` (or the IMDS failure). |
 | Timeout | The refresh fails with `AWS EC2 seed provider: DescribeInstances timed out after 80ms`. |
-| Any failure | On a periodic refresh the warning `Seed candidate refresh failed: ...` is logged and the previous seed list is kept. At client construction the warning `Seed candidate provider aws-tags failed: ...` is logged and the client continues with the seed hosts passed to the constructor; with none, construction fails with `SEED_DISCOVERY_FAILED` (-27). |
+| Any failure | On a periodic refresh the warning `Seed candidate provider aws-tags failed: ...` is logged and the previous seed list is kept. At client construction the same warning is logged and the client continues with the seed hosts passed to the constructor; with none, construction fails with `SEED_DISCOVERY_FAILED` (-27). |
 | No instance matches | Not a failure: the refresh returns no host, and `merge_policy` decides the seed list. |
 
 ## `static.client.translation`

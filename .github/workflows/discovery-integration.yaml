@@ -5,8 +5,9 @@ name: Discovery integration
 #
 # TLS certificate matching is an EE-only job. Its conformance test
 # environment starts one Enterprise server per certificate, so it runs on
-# same-repo pull requests, on push to the target branches (merge), and on
-# workflow_dispatch. Fork pull requests do not receive AES_FEATURES_CONF.
+# trusted same-repo pull requests, on push to the target branches (merge), and
+# on workflow_dispatch. Fork and Dependabot pull requests do not receive
+# AES_FEATURES_CONF.
 #
 # The aws-tags and dns provider suites (discovery-providers.yaml) run against
 # conformance test environments with a two node Enterprise cluster each, behind
@@ -51,13 +52,14 @@ jobs:
             ${{
               github.event_name == 'push'
               || github.event_name == 'workflow_dispatch'
-              || github.event.pull_request.head.repo.full_name == github.repository
+              || (github.event.pull_request.head.repo.full_name == github.repository
+                  && github.actor != 'dependabot[bot]')
             }}
         run: |
           set -euo pipefail
           layers='[]'
           if [[ "${ENTERPRISE}" != true ]]; then
-            reason='fork pull requests get no AES_FEATURES_CONF'
+            reason='fork and Dependabot pull requests get no AES_FEATURES_CONF'
             layers=$(jq -cn --arg reason "${reason}" '[
               {layer: "TLS certificate matching", tests: "certificate name matching against Enterprise servers", reason: $reason},
               {layer: "Discovery providers", tests: "TestAwsTagsDiscovery and TestDnsDiscovery", reason: $reason}

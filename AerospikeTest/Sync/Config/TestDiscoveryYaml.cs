@@ -492,7 +492,72 @@ namespace Aerospike.Test
 				Assert.IsNotNull(seenProviderOptions);
 				Assert.AreEqual("us-west", seenProviderOptions["region"]);
 				Assert.IsNotNull(seenTranslatorOptions);
-				Assert.AreEqual("7", seenTranslatorOptions["table_id"].ToString());
+				Assert.AreEqual(7, seenTranslatorOptions["table_id"]);
+			}
+			finally
+			{
+				Close(client, path);
+			}
+		}
+
+		[TestMethod]
+		public void RegisteredPluginOptionsPreserveListsAndColonKeys()
+		{
+			Dictionary<string, object> seenProviderOptions = null;
+			Dictionary<string, object> seenTranslatorOptions = null;
+
+			ClientPolicy code = OfflinePolicy();
+			code.RegisterSeedCandidateProvider("host-list", options =>
+			{
+				seenProviderOptions = new Dictionary<string, object>(options);
+				return new StaticSeedCandidateProvider(new Host("10.0.0.5", 3000));
+			});
+			code.RegisterAddressTranslator("node-table", options =>
+			{
+				seenTranslatorOptions = new Dictionary<string, object>(options);
+				return PassThroughAddressTranslator.Instance;
+			});
+
+			const string yaml = """
+				version: 1.2.0
+				static:
+				  client:
+				    discovery:
+				      provider: host-list
+				      merge_policy: merge
+				      enabled: true
+				      hosts:
+				        - "192.0.2.1:3000"
+				        - "192.0.2.2:3000"
+				    translation:
+				      provider: node-table
+				      on_miss: strict
+				      table:
+				        "10.0.0.1:3000": "lb.example.com:30001"
+				        "BB9020011AC4202": "lb.example.com:30002"
+				dynamic:
+				  client:
+				    tend_interval: 1000
+				""";
+
+			(AerospikeClient client, string path) = Open(yaml, code);
+
+			try
+			{
+				Assert.IsNotNull(seenProviderOptions);
+				Assert.AreEqual(true, seenProviderOptions["enabled"]);
+				Assert.IsInstanceOfType(seenProviderOptions["hosts"], typeof(List<object>));
+				List<object> hosts = (List<object>)seenProviderOptions["hosts"];
+				Assert.AreEqual(2, hosts.Count);
+				Assert.AreEqual("192.0.2.1:3000", hosts[0]);
+				Assert.AreEqual("192.0.2.2:3000", hosts[1]);
+
+				Assert.IsNotNull(seenTranslatorOptions);
+				Assert.IsInstanceOfType(seenTranslatorOptions["table"], typeof(Dictionary<string, object>));
+				Dictionary<string, object> table =
+					(Dictionary<string, object>)seenTranslatorOptions["table"];
+				Assert.AreEqual("lb.example.com:30001", table["10.0.0.1:3000"]);
+				Assert.AreEqual("lb.example.com:30002", table["BB9020011AC4202"]);
 			}
 			finally
 			{
