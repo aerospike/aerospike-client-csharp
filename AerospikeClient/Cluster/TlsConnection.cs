@@ -487,8 +487,17 @@ namespace Aerospike.Client
 		/// </summary>
 		public override void Close()
 		{
+			// Match AsyncConnectionTls: dispose stream first and ignore cleanup errors so a
+			// handshake reject (e.g. Invalid TLS name) is not replaced by a secondary failure.
+			try
+			{
+				sslStream.Dispose();
+			}
+			catch (Exception)
+			{
+			}
+
 			base.Close();
-			sslStream.Dispose();
 		}
 	}
 }
