@@ -1,9 +1,8 @@
 name: Discovery L3 K8s run
 
 # Kind plus AKO takes several minutes, so L3 runs as its own workflow. The job
-# needs the Enterprise feature key (AES_FEATURES_CONF). Fork pull requests do not
-# receive repository secrets, so on a fork pull request the job fails at the key
-# check.
+# needs the Enterprise feature key (AES_FEATURES_CONF). Fork and Dependabot pull
+# requests do not receive those secrets, so those jobs are skipped.
 #
 # setup-kind-ako writes the endpoint hostname into the runner hosts file, aimed
 # at the kind node. Tests run on the runner with dotnet, like the Java client.
@@ -33,6 +32,7 @@ on:
 jobs:
   l3:
     name: L3 discovery (k8s)
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${FEATURES}" ]]; then
-            echo "::error::AES_FEATURES_CONF is required to start the Enterprise cluster. L3 does not run on fork pull requests."
+            echo "::error::AES_FEATURES_CONF is required to start the Enterprise cluster. L3 does not run on fork or Dependabot pull requests."
             exit 1
           fi
 
@@ -77,6 +77,7 @@ jobs:
 
   l3-tls:
     name: L3 discovery (k8s, TLS)
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -93,7 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${FEATURES}" ]]; then
-            echo "::error::AES_FEATURES_CONF is required to start the Enterprise cluster. L3 does not run on fork pull requests."
+            echo "::error::AES_FEATURES_CONF is required to start the Enterprise cluster. L3 does not run on fork or Dependabot pull requests."
             exit 1
           fi
 

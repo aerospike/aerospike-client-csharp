@@ -20,7 +20,7 @@ using Aerospike.Client;
 namespace Aerospike.Test
 {
 	/// <summary>
-	/// CLIENT-6021: invalid hosts from a seed provider fail the refresh like an exception.
+	/// Invalid hosts from a seed provider fail the refresh like an exception.
 	/// </summary>
 	[TestClass]
 	public class TestInvalidSeedHost

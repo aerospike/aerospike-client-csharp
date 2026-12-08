@@ -17,19 +17,47 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
 using Aerospike.Client;
 
 namespace Aerospike.Test
 {
 	/// <summary>
-	/// Multi-address connect staggers TCP handshakes (FR-49) and returns completed addresses within
-	/// min(connectTimeout, tendInterval), so one hung address does not cost a full connect timeout.
+	/// Multi-address connect staggers TCP handshakes (FR-49) and returns the first completed address
+	/// so one hung address does not cost a full connect timeout.
 	/// </summary>
 	[TestClass]
 	public class TestParallelConnect
 	{
 		private const long MarginMs = 250;
-		private const long Stagger = NodeValidator.StaggerDelayMs;
+
+		[TestMethod]
+		public void SeedStaggerDelayMatchesFr49Formula()
+		{
+			Assert.AreEqual(0, NodeValidator.SeedStaggerDelay(1000, 1));
+			Assert.AreEqual(1500, NodeValidator.SeedStaggerDelay(3000, 2));
+			Assert.AreEqual(100, NodeValidator.SeedStaggerDelay(150, 2));
+			Assert.AreEqual(200, NodeValidator.SeedStaggerDelay(800, 4));
+			Assert.AreEqual(1666, NodeValidator.SeedStaggerDelay(5000, 3));
+			Assert.AreEqual(250, NodeValidator.SeedStaggerDelay(0, 2));
+			Assert.AreEqual(250, NodeValidator.SeedStaggerDelay(-1, 4));
+		}
+
+		[TestMethod]
+		public void PeerStaggerDelayMatchesFr49Formula()
+		{
+			Assert.AreEqual(0, NodeValidator.PeerStaggerDelay(1000, 1000, 1));
+			Assert.AreEqual(250, NodeValidator.PeerStaggerDelay(3000, 3000, 2));
+			Assert.AreEqual(100, NodeValidator.PeerStaggerDelay(150, 1000, 2));
+			Assert.AreEqual(200, NodeValidator.PeerStaggerDelay(800, 800, 4));
+			Assert.AreEqual(250, NodeValidator.PeerStaggerDelay(5000, 5000, 3));
+			// Peer budget is min(connectTimeout, tendInterval) when connectTimeout > 0.
+			Assert.AreEqual(250, NodeValidator.PeerStaggerDelay(10000, 1000, 2));
+			Assert.AreEqual(100, NodeValidator.PeerStaggerDelay(10000, 200, 2));
+			// When connectTimeout is unset, budget is the tend interval.
+			Assert.AreEqual(250, NodeValidator.PeerStaggerDelay(0, 1000, 2));
+			Assert.AreEqual(100, NodeValidator.PeerStaggerDelay(0, 150, 2));
+		}
 
 		[TestMethod]
 		public void HungAddressDelaysNextByStagger()
@@ -39,6 +67,8 @@ namespace Aerospike.Test
 			TcpListener listener = new TcpListener(serving, 0);
 			listener.Start();
 			int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+			int budgetMs = 3000;
+			int stagger = NodeValidator.PeerStaggerDelay(budgetMs, budgetMs, 2);
 
 			try
 			{
@@ -58,13 +88,13 @@ namespace Aerospike.Test
 				});
 
 				Stopwatch sw = Stopwatch.StartNew();
-				IPAddress[] connected = NodeValidator.ConnectAll(3000, port, null, new[] { hung, serving });
+				IPAddress[] connected = NodeValidator.ConnectAll(budgetMs, port, null, new[] { hung, serving });
 				long elapsed = sw.ElapsedMilliseconds;
 
 				Assert.IsTrue(accept.Wait(2000));
-				Assert.IsTrue(acceptedAt >= Stagger && acceptedAt < Stagger + MarginMs,
+				Assert.IsTrue(acceptedAt >= stagger && acceptedAt < stagger + MarginMs,
 					"second address accepted at " + acceptedAt + "ms");
-				Assert.IsTrue(elapsed < Stagger + 250 + MarginMs, "ConnectAll took " + elapsed + "ms");
+				Assert.IsTrue(elapsed < stagger + 250 + MarginMs, "ConnectAll took " + elapsed + "ms");
 				CollectionAssert.Contains(connected, serving);
 				Assert.IsFalse(connected.Contains(hung));
 			}
@@ -94,6 +124,91 @@ namespace Aerospike.Test
 				long elapsed = sw.ElapsedMilliseconds;
 				Assert.IsTrue(elapsed < boundMs + MarginMs, "ConnectAll took " + elapsed + "ms: " + e.Message);
 				Assert.IsTrue(e.Message.Contains("within " + boundMs + "ms"), e.Message);
+			}
+		}
+
+		/// <summary>
+		/// FR-49: the staggered-connect winner is kept open so validation can reuse it (one TCP
+		/// accept for a host that answers on the first try).
+		/// </summary>
+		[TestMethod]
+		public void TryConnectFirstReturnsOpenWinnerSocket()
+		{
+			TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+			listener.Start();
+			int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+			int accepts = 0;
+			Task accept = listener.AcceptSocketAsync().ContinueWith(t =>
+			{
+				Interlocked.Increment(ref accepts);
+
+				try
+				{
+					if (t.Status == TaskStatus.RanToCompletion)
+					{
+						t.Result.Dispose();
+					}
+				}
+				catch
+				{
+				}
+			});
+
+			try
+			{
+				Host host = new Host("127.0.0.1", port);
+				List<IPAddress> addresses = new List<IPAddress> { IPAddress.Loopback };
+				Assert.IsTrue(NodeValidator.TryConnectFirst(host, addresses, 1000, 0, 0,
+					out IPAddress winner, out Socket socket));
+				Assert.AreEqual(IPAddress.Loopback, winner);
+				Assert.IsNotNull(socket);
+				Assert.IsTrue(socket.Connected);
+				Assert.IsTrue(accept.Wait(2000));
+				Assert.AreEqual(1, accepts);
+				socket.Dispose();
+			}
+			finally
+			{
+				listener.Stop();
+			}
+		}
+
+		/// <summary>
+		/// U-17: a first address that answers costs one TCP connect when the winner is reused (stub
+		/// node sees a single accept for validate).
+		/// </summary>
+		[TestMethod]
+		public void ValidateNodeReusesFirstConnect()
+		{
+			using (StubInfoNode stub = new StubInfoNode("BB9000000000000"))
+			{
+				string service = "127.0.0.1:" + stub.Port;
+				stub.Values["service-clear-std"] = service;
+				stub.Values["service-clear-alt"] = service;
+				stub.Values["peers-clear-std"] = "1,3000,[]";
+				stub.Values["peers-clear-alt"] = "1,3000,[]";
+
+				ClientPolicy policy = new ClientPolicy
+				{
+					failIfNotConnected = false,
+					timeout = 1000,
+					tendInterval = 1000
+				};
+
+				using (AerospikeClient client = new AerospikeClient(policy, new Host("127.0.0.1", 1)))
+				{
+					NodeValidator nv = new NodeValidator();
+					nv.ValidateNode(client.Cluster, new Host("localhost", stub.Port));
+					Assert.AreEqual("BB9000000000000", nv.name);
+				}
+
+				// localhost often resolves to IPv4 and IPv6; only the winner should be validated, so
+				// the stub sees one completed info session (node command) rather than two full
+				// validates. At least one accept must have completed.
+				Assert.IsTrue(stub.Commands().Contains("node"), string.Join(",", stub.Commands()));
+				int nodeCommands = stub.Commands().FindAll(c => c.Equals("node")).Count;
+				Assert.AreEqual(1, nodeCommands, "expected one validate, got " + nodeCommands +
+					": " + string.Join(",", stub.Commands()));
 			}
 		}
 
