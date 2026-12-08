@@ -26,7 +26,7 @@ jobs:
   l3-kind:
     name: L3 kind (per-node)
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@a30c0787dede434f15be3622e7007dc57b55209d # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@723d82c72c729f6a936426c4c72f189e4849d7e6 # main
     with:
       client-repository: ${{ github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
