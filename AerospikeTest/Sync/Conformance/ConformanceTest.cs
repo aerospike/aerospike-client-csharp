@@ -57,8 +57,8 @@ namespace Aerospike.Test
 		};
 		private const string CollisionCategory = "translation-collision";
 		/// <summary>
-		/// Per-address skip lines from <c>Node.LogShared</c> (FR-46 / CLIENT-6011). The harness
-		/// ignores these and only gates on the final <c>Error -26</c> TranslationCollision.
+		/// Per-address skip lines from <c>Node.LogShared</c> (FR-46). The harness ignores these and
+		/// only gates on the final <c>Error -26</c> TranslationCollision.
 		/// </summary>
 		private const string SkipAddressPrefix = "Skip address ";
 		private static readonly Dictionary<int, string> ResultCategories =

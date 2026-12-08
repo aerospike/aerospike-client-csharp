@@ -99,8 +99,8 @@ namespace Aerospike.Test
 		/// </summary>
 		public static string UnresolvedHostname { get { Ensure(); return unresolvedHostname; } }
 		/// <summary>
-		/// "1" when the server under test advertises access-address hostnames verbatim (SERVER-1839);
-		/// "0" when it resolves them at startup. Set by the unresolved-access profile.
+		/// "1" when the server under test advertises access-address hostnames verbatim; "0" when it
+		/// resolves them at startup. Set by the unresolved-access profile.
 		/// </summary>
 		public static string VerbatimAccessAddress { get { Ensure(); return verbatimAccessAddress; } }
 

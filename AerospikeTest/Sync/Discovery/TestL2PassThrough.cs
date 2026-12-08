@@ -210,12 +210,14 @@ namespace Aerospike.Test
 		}
 
 		/// <summary>
-		/// N-18 on pass-through: two nodes advertise the same alternate-access-address and
+		/// N-18 (b) on pass-through: two nodes advertise the same alternate-access-address and
 		/// alternate-access-port. Seeded through a node that does not collide, neither colliding node
 		/// becomes a <see cref="Node"/>, the <see cref="AerospikeException.TranslationCollision"/> message names both
 		/// node ids, the <c>host:port</c> and the translator on every tend, and the other nodes keep
 		/// serving their partitions. The shared port gets a listener to one of the two only once both
 		/// are in the cluster, so neither was ever a <see cref="Node"/>.
+		/// N-18 (c) (same socket under a differently written address, remaining addresses untried) is
+		/// covered server-free by <c>TestFr46Collision.SameSocketStopsPeerAndListsNotTried</c>.
 		/// </summary>
 		[TestMethod]
 		public void N18PassThroughCollidingNodesCreateNoNode()

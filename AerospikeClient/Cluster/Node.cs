@@ -440,7 +440,7 @@ namespace Aerospike.Client
 					bool collided = false;
 
 					// Try each address; skip a shared host:port and continue (FR-46). A socket that
-					// already answers as another healthy node stops this peer (Java CLIENT-6026).
+					// already answers as another healthy node stops this peer.
 					for (int i = 0; i < peer.hosts.Count; i++)
 					{
 						Host host = peer.hosts[i];
@@ -665,7 +665,7 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Log a skipped shared address. INFO when the address is the server's own advertisement;
-		/// WARNING when a translator produced it (FR-46 / Java CLIENT-6026).
+		/// WARNING when a translator produced it (FR-46).
 		/// </summary>
 		private void LogShared(Peer peer, Host host, string owner)
 		{
@@ -936,7 +936,7 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Return true if the node's hostname has an address the node has not yet tried to move to
-		/// (Java CLIENT-6029 / FR-48).
+		/// (FR-48).
 		/// </summary>
 		internal bool HasMoveCandidate()
 		{

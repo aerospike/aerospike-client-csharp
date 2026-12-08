@@ -194,6 +194,105 @@ namespace Aerospike.Test
 			StringAssert.Contains(ex.Message, "tend refresh deadline");
 		}
 
+		[TestMethod]
+		public void ThreadModeFirstRefreshTimeoutKeepsStaticSeeds()
+		{
+			TestSeedMergePolicy.TestProvider provider = new TestSeedMergePolicy.TestProvider(true)
+			{
+				SleepMs = 400,
+				Next = [A]
+			};
+			Host[] snapshot = null;
+			SeedCandidateManager manager = CreateThread(provider, Init, SeedMergePolicy.DISCOVERY_ONLY,
+				h => snapshot = h, refreshTimeoutMs: 50, refreshIntervalMs: 30000);
+
+			manager.Start();
+			manager.AwaitInitialRefresh();
+
+			Assert.IsNotNull(snapshot);
+			Assert.AreEqual(1, snapshot.Length);
+			Assert.AreEqual(Init[0].name, snapshot[0].name);
+			Assert.AreEqual(Init[0].name, manager.GetCandidates()[0].name);
+
+			Assert.IsTrue(SpinWait.SpinUntil(() =>
+			{
+				foreach (Host host in manager.GetCandidates())
+				{
+					if (host.name == A.name)
+					{
+						return true;
+					}
+				}
+				return false;
+			}, 2000), "late first refresh should publish discovered hosts");
+			Assert.IsTrue(manager.OverrunCount >= 1);
+			Assert.IsFalse(manager.IsDeadlineCircuitOpen);
+			manager.Close();
+		}
+
+		[TestMethod]
+		public void ThreadModeFirstRefreshTimeoutThrowsWhenNoSeedLeft()
+		{
+			TestSeedMergePolicy.TestProvider provider = new TestSeedMergePolicy.TestProvider(true)
+			{
+				SleepMs = 400,
+				Next = [A]
+			};
+			SeedCandidateManager manager = CreateThread(provider, [], SeedMergePolicy.MERGE,
+				_ => { }, refreshTimeoutMs: 50, refreshIntervalMs: 30000);
+
+			manager.Start();
+			AerospikeException ex = Assert.Throws<AerospikeException>(manager.AwaitInitialRefresh);
+			Assert.AreEqual(ResultCode.SEED_DISCOVERY_FAILED, ex.Result);
+			StringAssert.Contains(ex.Message, "First refresh did not complete");
+			manager.Close();
+		}
+
+		[TestMethod]
+		public void ThreadModeOverrunIncrementsWithoutTrip()
+		{
+			TestSeedMergePolicy.TestProvider provider = new TestSeedMergePolicy.TestProvider(true)
+			{
+				SleepMs = 80,
+				Next = [A]
+			};
+			SeedCandidateManager manager = CreateThread(provider, Init, SeedMergePolicy.DISCOVERY_ONLY,
+				_ => { }, refreshTimeoutMs: 20, refreshIntervalMs: 1000);
+
+			manager.Start();
+			manager.AwaitInitialRefresh();
+
+			Assert.IsTrue(SpinWait.SpinUntil(() => manager.OverrunCount >= 2, 5000),
+				"expected at least two thread-mode overruns, got " + manager.OverrunCount);
+			Assert.IsFalse(manager.IsDeadlineCircuitOpen);
+			manager.Close();
+		}
+
+		[TestMethod]
+		public void ThreadModeUrgentRefreshHonoredAtMostOncePerInterval()
+		{
+			TestSeedMergePolicy.TestProvider provider = new TestSeedMergePolicy.TestProvider(true)
+			{
+				Next = [A]
+			};
+			SeedCandidateManager manager = CreateThread(provider, Init, SeedMergePolicy.DISCOVERY_ONLY,
+				_ => { }, refreshTimeoutMs: 2000, refreshIntervalMs: 5000);
+
+			manager.Start();
+			manager.AwaitInitialRefresh();
+			int afterFirst = provider.Calls;
+
+			manager.RequestUrgentRefresh();
+			manager.RequestUrgentRefresh();
+			manager.RequestUrgentRefresh();
+
+			Assert.IsTrue(SpinWait.SpinUntil(() => provider.Calls > afterFirst, 2000));
+			int afterUrgent = provider.Calls;
+			Thread.Sleep(200);
+			Assert.AreEqual(afterUrgent, provider.Calls);
+			manager.Close();
+		}
+
 		private static SeedCandidateManager Create(
 			TestSeedMergePolicy.TestProvider provider,
 			int refreshIntervalMs,
@@ -210,6 +309,26 @@ namespace Aerospike.Test
 			};
 			return new SeedCandidateManager(
 				provider, policy, Init, publisher ?? (_ => { }), Log.Context.Empty);
+		}
+
+		private static SeedCandidateManager CreateThread(
+			TestSeedMergePolicy.TestProvider provider,
+			Host[] staticSeeds,
+			SeedMergePolicy mergePolicy,
+			Action<Host[]> publisher,
+			int refreshTimeoutMs,
+			int refreshIntervalMs)
+		{
+			ClientPolicy policy = new ClientPolicy
+			{
+				discoveryExecutionMode = DiscoveryExecutionMode.THREAD,
+				tendInterval = 1000,
+				discoveryRefreshIntervalMs = refreshIntervalMs,
+				discoveryRefreshTimeoutMs = refreshTimeoutMs,
+				seedMergePolicy = mergePolicy
+			};
+			return new SeedCandidateManager(
+				provider, policy, staticSeeds, publisher, Log.Context.Empty);
 		}
 	}
 }
