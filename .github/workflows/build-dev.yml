@@ -76,7 +76,7 @@ jobs:
       package-version: ${{ steps.resolve-version.outputs.package-version }}
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -205,10 +205,10 @@ jobs:
   sign:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
     needs: build
-    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-artifacts.yaml@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-artifacts.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       gh-unsigned-artifacts: AerospikeClient-${{ github.run_id }}
-      gh-workflows-ref: v5.1.0
+      gh-workflows-ref: v5.2.0
     secrets:
       gpg-private-key: ${{ secrets.GPG_SECRET_KEY }}
       gpg-public-key: ${{ secrets.GPG_PUBLIC_KEY }}
@@ -227,7 +227,7 @@ jobs:
       servers: ${{ steps.servers.outputs.servers }}
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -306,7 +306,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -352,7 +352,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -366,7 +366,7 @@ jobs:
   deploy:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
     needs: [build, sign, test]
-    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       jf-project: database
       jf-build-name: aerospike-client-csharp
@@ -374,7 +374,7 @@ jobs:
       jf-metadata-build-id: ${{ github.run_id }}-${{ github.run_attempt }}-metadata
       version: ${{ needs.build.outputs.version }}
       gh-artifact-name: signed-artifacts
-      gh-workflows-ref: v5.1.0
+      gh-workflows-ref: v5.2.0
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
 
@@ -384,12 +384,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
     - name: Setup JFrog CLI
-      uses: step-security/setup-jfrog-cli@9d5fe0e81fc593a6c0c39bf83ad9a7b45587eed0 # v5.3.1
+      uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
       env:
         JF_URL: https://artifact.aerospike.io
         JF_PROJECT: database
@@ -412,7 +412,7 @@ jobs:
   deploy-test:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
     needs: [build, test, prepare-test-artifacts]
-    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       jf-project: database
       jf-build-name: aerospike-client-csharp-tests
@@ -420,7 +420,7 @@ jobs:
       jf-metadata-build-id: ${{ github.run_id }}-${{ github.run_attempt }}-tests-metadata
       version: ${{ needs.build.outputs.version }}
       gh-artifact-name: AerospikeTest-${{ github.run_id }}
-      gh-workflows-ref: v5.1.0
+      gh-workflows-ref: v5.2.0
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
 
@@ -430,12 +430,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
     - name: Setup JFrog CLI
-      uses: step-security/setup-jfrog-cli@9d5fe0e81fc593a6c0c39bf83ad9a7b45587eed0 # v5.3.1
+      uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
       env:
         JF_URL: https://artifact.aerospike.io
         JF_PROJECT: database
@@ -513,13 +513,13 @@ jobs:
   create-release-bundle:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
     needs: [build, deploy, prepare-release-bundle]
-    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       jf-project: database
       jf-build-names: "aerospike-client-csharp:${{ github.run_id }}-${{ github.run_attempt }}"
       jf-bundle-name: aerospike-client-csharp
       version: ${{ needs.build.outputs.version }}
-      gh-workflows-ref: v5.1.0
+      gh-workflows-ref: v5.2.0
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
 
@@ -529,12 +529,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
     - name: Setup JFrog CLI
-      uses: step-security/setup-jfrog-cli@9d5fe0e81fc593a6c0c39bf83ad9a7b45587eed0 # v5.3.1
+      uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
       env:
         JF_URL: https://artifact.aerospike.io
         JF_PROJECT: database
@@ -543,7 +543,7 @@ jobs:
         oidc-audience: aerospike
 
     - name: Promote release bundle to DEV
-      uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+      uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
       with:
         bundle-name: aerospike-client-csharp
         version: ${{ needs.build.outputs.version }}
@@ -551,7 +551,7 @@ jobs:
         jf-project: database
 
     - name: Promote release bundle to TEST
-      uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+      uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
       with:
         bundle-name: aerospike-client-csharp
         version: ${{ needs.build.outputs.version }}
