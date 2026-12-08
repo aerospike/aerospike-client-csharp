@@ -1,8 +1,11 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
+    # "/" covers .github/workflows. Composite actions under .github/actions/*
+    # are not scanned unless listed explicitly (Dependabot limitation).
     directories:
       - /
+      - /.github/actions/*
     target-branch: stage
     schedule:
       interval: weekly
