@@ -60,19 +60,7 @@ namespace Aerospike.Client
 			try
 			{
 				socket.NoDelay = true;
-
-				if (timeoutMillis > 0)
-				{
-					socket.SendTimeout = timeoutMillis;
-					socket.ReceiveTimeout = timeoutMillis;
-				}
-				else
-				{
-					// Never allow timeoutMillis of zero (no timeout) because WaitOne returns 
-					// immediately when that happens!
-					// Retry functionality will attempt to reconnect later.
-					timeoutMillis = 2000;
-				}
+				timeoutMillis = ApplyTimeout(timeoutMillis);
 
 #if NETFRAMEWORK
 				IAsyncResult result = socket.BeginConnect(address, null, null);
@@ -115,6 +103,46 @@ namespace Aerospike.Client
 				}
 				throw new AerospikeException.Connection(e);
 			}
+		}
+
+		/// <summary>
+		/// Wrap an already-connected socket so FR-49 staggered connect can validate on the TCP
+		/// connection that won, without opening a second one.
+		/// </summary>
+		internal Connection(Socket connected, int timeoutMillis, Pool<Connection> pool)
+		{
+			this.pool = pool;
+			this.socket = connected ?? throw new ArgumentNullException(nameof(connected));
+
+			try
+			{
+				socket.NoDelay = true;
+				ApplyTimeout(timeoutMillis);
+				lastUsed = DateTime.UtcNow;
+			}
+			catch (Exception e)
+			{
+				socket.Dispose();
+				throw new AerospikeException.Connection(e);
+			}
+		}
+
+		private int ApplyTimeout(int timeoutMillis)
+		{
+			if (timeoutMillis > 0)
+			{
+				socket.SendTimeout = timeoutMillis;
+				socket.ReceiveTimeout = timeoutMillis;
+				return timeoutMillis;
+			}
+
+			// Never allow timeoutMillis of zero (no timeout) because WaitOne returns
+			// immediately when that happens!
+			// Retry functionality will attempt to reconnect later.
+			timeoutMillis = 2000;
+			socket.SendTimeout = timeoutMillis;
+			socket.ReceiveTimeout = timeoutMillis;
+			return timeoutMillis;
 		}
 
 		public void SetTimeout(int timeoutMillis)

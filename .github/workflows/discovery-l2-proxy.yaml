@@ -5,7 +5,8 @@ name: Discovery L2 proxy
 # AerospikeTest/discovery/l2_run.sh, the manifest's L2_RUN. Community runs every
 # profile on every pull request. Enterprise (default and cn-only, with server TLS)
 # and the development server that advertises access addresses verbatim need
-# AES_FEATURES_CONF or JFrog OIDC, which fork pull requests do not get.
+# AES_FEATURES_CONF or JFrog OIDC, which fork and Dependabot pull requests do
+# not get.
 
 permissions:
   contents: read
@@ -39,15 +40,16 @@ jobs:
             ${{
               github.event_name == 'push'
               || github.event_name == 'workflow_dispatch'
-              || github.event.pull_request.head.repo.full_name == github.repository
+              || (github.event.pull_request.head.repo.full_name == github.repository
+                  && github.actor != 'dependabot[bot]')
             }}
         run: |
           set -euo pipefail
           layers='[]'
           if [[ "${ENTERPRISE}" != true ]]; then
             layers=$(jq -cn '[
-              {layer: "L2 EE", tests: "ee default and cn-only profiles", reason: "fork pull requests get no AES_FEATURES_CONF"},
-              {layer: "L2 verbatim access address", tests: "pass-through-ports with unresolvable hostnames and unresolved-access on the development server", reason: "fork pull requests get no JFrog OIDC"}
+              {layer: "L2 EE", tests: "ee default and cn-only profiles", reason: "fork and Dependabot pull requests get no AES_FEATURES_CONF"},
+              {layer: "L2 verbatim access address", tests: "pass-through-ports with unresolvable hostnames and unresolved-access on the development server", reason: "fork and Dependabot pull requests get no JFrog OIDC"}
             ]')
           fi
           echo "enterprise=${ENTERPRISE}" >> "${GITHUB_OUTPUT}"

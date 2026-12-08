@@ -22,9 +22,9 @@ namespace Aerospike.Test
 	/// <summary>
 	/// A node that configures an alternate-access-address which does not resolve in its container,
 	/// against the unresolved-access profile. <see cref="L2Topology.VerbatimAccessAddress"/> says
-	/// whether the server under test advertises access-address hostnames verbatim (SERVER-1839).
-	/// When it does, the node joins and advertises the hostname as configured; when it does not, the
-	/// server resolves the hostname at startup, does not start, and names the address in its log.
+	/// whether the server under test advertises access-address hostnames verbatim. When it does, the
+	/// node joins and advertises the hostname as configured; when it does not, the server resolves
+	/// the hostname at startup, does not start, and names the address in its log.
 	/// </summary>
 	[TestClass]
 	public class TestL2UnresolvedAccessAddress

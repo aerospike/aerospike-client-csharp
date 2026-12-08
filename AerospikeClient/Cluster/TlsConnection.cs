@@ -51,11 +51,27 @@ namespace Aerospike.Client
 		{
 			this.cluster = cluster;
 			this.tlsName = tlsName;
+			sslStream = Authenticate(cluster, tlsName, node);
+		}
 
+		/// <summary>
+		/// Wrap an already-connected socket and complete the TLS handshake on it (FR-49).
+		/// </summary>
+		internal TlsConnection(Cluster cluster, string tlsName, Socket connected, int timeoutMillis, Pool<Connection> pool)
+			: base(connected, timeoutMillis, pool)
+		{
+			this.cluster = cluster;
+			this.tlsName = tlsName;
+			sslStream = Authenticate(cluster, tlsName, null);
+		}
+
+		private SslStream Authenticate(Cluster cluster, string tlsName, Node node)
+		{
 			try
 			{
-				sslStream = new SslStream(new NetworkStream(socket, true), false);
-				sslStream.AuthenticateAsClient(ClientOptions(cluster, tlsName, ValidateServerCertificate));
+				SslStream stream = new SslStream(new NetworkStream(socket, true), false);
+				stream.AuthenticateAsClient(ClientOptions(cluster, tlsName, ValidateServerCertificate));
+				return stream;
 			}
 			catch (Exception)
 			{
@@ -471,8 +487,17 @@ namespace Aerospike.Client
 		/// </summary>
 		public override void Close()
 		{
+			// Match AsyncConnectionTls: dispose stream first and ignore cleanup errors so a
+			// handshake reject (e.g. Invalid TLS name) is not replaced by a secondary failure.
+			try
+			{
+				sslStream.Dispose();
+			}
+			catch (Exception)
+			{
+			}
+
 			base.Close();
-			sslStream.Dispose();
 		}
 	}
 }

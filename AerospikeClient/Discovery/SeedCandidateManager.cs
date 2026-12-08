@@ -48,7 +48,11 @@ namespace Aerospike.Client
 		private volatile bool deadlineCircuitOpen;
 		private volatile bool closed;
 		private volatile bool initialRefreshDone;
+		private volatile bool initialRefreshAbandoned;
+		private volatile bool urgentRequested;
+		private long lastUrgentMs;
 
+		private readonly object refreshLock = new object();
 		private Thread refreshThread;
 		private readonly AutoResetEvent wakeEvent = new AutoResetEvent(false);
 		private readonly ManualResetEventSlim initialRefreshEvent = new ManualResetEventSlim(false);
@@ -197,6 +201,8 @@ namespace Aerospike.Client
 		/// <summary>
 		/// In <see cref="DiscoveryExecutionMode.THREAD"/> with a periodic provider, wait for the
 		/// first snapshot up to <see cref="ClientPolicy.discoveryRefreshTimeoutMs"/>.
+		/// On timeout, keep whatever <see cref="Merge"/> leaves from static seeds (FR-1 / FR-41);
+		/// throw <see cref="ResultCode.SEED_DISCOVERY_FAILED"/> only when none remain.
 		/// </summary>
 		internal void AwaitInitialRefresh()
 		{
@@ -207,9 +213,34 @@ namespace Aerospike.Client
 
 			if (!initialRefreshEvent.Wait(refreshTimeoutMs))
 			{
-				throw SeedDiscoveryFailed(new AerospikeException(
+				Exception timeoutError = new AerospikeException(
 					"First refresh did not complete within the discovery refresh timeout " +
-					refreshTimeoutMs + "ms"));
+					refreshTimeoutMs + "ms");
+
+				lock (refreshLock)
+				{
+					if (!initialRefreshDone)
+					{
+						initialRefreshAbandoned = true;
+
+						if (Log.WarnEnabled())
+						{
+							Log.Warn(logContext, "Seed candidate provider " + ProviderName(provider) +
+								" failed: " + timeoutError.Message);
+						}
+
+						Host[] merged = Merge(Array.Empty<Host>(), true);
+						PublishSnapshot(merged);
+						initSeeds = merged;
+
+						if (merged.Length == 0)
+						{
+							throw SeedDiscoveryFailed(timeoutError);
+						}
+
+						return;
+					}
+				}
 			}
 
 			if (snapshot.Length == 0 && initSeeds.Length == 0)
@@ -240,7 +271,8 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Wake the background loop in <see cref="DiscoveryExecutionMode.THREAD"/> mode when the
-		/// cluster has zero active nodes. No-op in <see cref="DiscoveryExecutionMode.TEND"/>.
+		/// cluster has zero active nodes. Honored at most once per <see cref="refreshIntervalMs"/>.
+		/// No-op in <see cref="DiscoveryExecutionMode.TEND"/>.
 		/// </summary>
 		internal void RequestUrgentRefresh()
 		{
@@ -249,6 +281,15 @@ namespace Aerospike.Client
 				return;
 			}
 
+			long now = Environment.TickCount64;
+
+			if (urgentRequested && now - lastUrgentMs < refreshIntervalMs)
+			{
+				return;
+			}
+
+			urgentRequested = true;
+			lastUrgentMs = now;
 			wakeEvent.Set();
 		}
 
@@ -429,17 +470,36 @@ namespace Aerospike.Client
 
 			while (!closed)
 			{
-				bool init = !initialRefreshDone;
+				bool init;
+				bool abandoned;
+
+				lock (refreshLock)
+				{
+					init = !initialRefreshDone;
+					abandoned = initialRefreshAbandoned;
+				}
+
+				Stopwatch sw = Stopwatch.StartNew();
 				Host[] discovered = RefreshOrEmpty(tendIteration++, out Exception error);
+				sw.Stop();
+				CheckThreadOverrun(sw.ElapsedMilliseconds);
+
 				Host[] merged = Merge(discovered ?? Array.Empty<Host>(), init);
 
 				if (init)
 				{
-					initSeeds = merged;
-					PublishSnapshot(merged);
-					MarkInitialRefreshDone();
+					lock (refreshLock)
+					{
+						initSeeds = merged;
+						PublishSnapshot(merged);
+						MarkInitialRefreshDone();
+					}
 
-					if (error != null && merged.Length == 0 && Log.WarnEnabled())
+					if (abandoned && error != null && Log.WarnEnabled())
+					{
+						Log.Warn(logContext, "Seed candidate refresh failed: " + error.Message);
+					}
+					else if (error != null && merged.Length == 0 && Log.WarnEnabled())
 					{
 						Log.Warn(logContext, "Seed candidate provider " + ProviderName(provider) +
 							" failed and no seed host is left: " + error.Message);
@@ -464,6 +524,26 @@ namespace Aerospike.Client
 				{
 					break;
 				}
+			}
+		}
+
+		/// <summary>
+		/// Thread-mode FR-41: measure every refresh against <see cref="refreshTimeoutMs"/>. A late
+		/// success is still published; count overruns with no trip and no reset.
+		/// </summary>
+		private void CheckThreadOverrun(long elapsedMs)
+		{
+			if (executionMode != DiscoveryExecutionMode.THREAD || elapsedMs <= refreshTimeoutMs)
+			{
+				return;
+			}
+
+			int count = Interlocked.Increment(ref overrunCount);
+
+			if (Log.WarnEnabled())
+			{
+				Log.Warn(logContext, "Seed candidate refresh took " + elapsedMs +
+					"ms, exceeding refresh timeout " + refreshTimeoutMs + "ms. Overruns: " + count);
 			}
 		}
 

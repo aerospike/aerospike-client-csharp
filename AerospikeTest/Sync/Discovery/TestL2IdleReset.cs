@@ -25,8 +25,8 @@ namespace Aerospike.Test
 {
 	/// <summary>
 	/// Testing strategy section 4.3.2 row F-1 against the default <see cref="L2Topology"/>, in its own
-	/// run_l2.sh profile. Stale pooled sockets are discarded on checkout (CLIENT-5553 parity). Every
-	/// toxic the case adds is removed in <see cref="Restore"/>.
+	/// run_l2.sh profile. Stale pooled sockets are discarded on checkout. Every toxic the case adds is
+	/// removed in <see cref="Restore"/>.
 	/// </summary>
 	[TestClass]
 	public class TestL2IdleReset
