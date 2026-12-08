@@ -66,7 +66,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aerospike/aerospike-client-conformance
-          ref: a30c0787dede434f15be3622e7007dc57b55209d # main, REPLACE empty publishes []
+          ref: 723d82c72c729f6a936426c4c72f189e4849d7e6 # main, REPLACE empty publishes []
           path: conformance-fixtures
 
       - name: Setup .NET
@@ -75,7 +75,7 @@ jobs:
           dotnet-version: "8.0.x"
 
       - name: Setup Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -105,7 +105,7 @@ jobs:
 
       - name: Collect conformance report
         if: ${{ always() }}
-        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@a30c0787dede434f15be3622e7007dc57b55209d # main
+        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@723d82c72c729f6a936426c4c72f189e4849d7e6 # main
         with:
           reports-directory: TestResults
           fixtures-directory: ${{ github.workspace }}/conformance-fixtures
