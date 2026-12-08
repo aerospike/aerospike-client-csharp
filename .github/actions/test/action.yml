@@ -85,7 +85,7 @@ runs:
 
     - name: Setup Aerospike Server
       id: setup-server
-      uses: aerospike/shared-workflows/.github/actions/setup-aerospike-server@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+      uses: aerospike/shared-workflows/.github/actions/setup-aerospike-server@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
       with:
         server-tag: ${{ steps.resolve.outputs.server-tag }}
         server-container-repo: ${{ steps.resolve.outputs.server-container-repo }}
@@ -234,7 +234,7 @@ runs:
 
     - name: Generate coverage report
       if: ${{ !cancelled() }}
-      uses: danielpalme/ReportGenerator-GitHub-Action@70c37c4d588cff5bf9cf190830c6f01dfcfb884b # v5.6.1
+      uses: danielpalme/ReportGenerator-GitHub-Action@bda4c92e3cde8c572c3ab830ed5caf08ed157460 # v5.6.2
       with:
         reports: coverage/coverage.cobertura.xml
         targetdir: coverage/report

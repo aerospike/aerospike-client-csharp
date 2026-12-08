@@ -55,7 +55,7 @@ jobs:
 
       - name: Setup kind and AKO
         id: kind-ako
-        uses: aerospike/shared-workflows/.github/actions/setup-kind-ako@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+        uses: aerospike/shared-workflows/.github/actions/setup-kind-ako@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
         with:
           features-content: ${{ secrets.AES_FEATURES_CONF }}
 
@@ -100,7 +100,7 @@ jobs:
 
       - name: Setup kind and AKO
         id: kind-ako
-        uses: aerospike/shared-workflows/.github/actions/setup-kind-ako@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
+        uses: aerospike/shared-workflows/.github/actions/setup-kind-ako@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
         with:
           features-content: ${{ secrets.AES_FEATURES_CONF }}
           cluster-size: "2"
