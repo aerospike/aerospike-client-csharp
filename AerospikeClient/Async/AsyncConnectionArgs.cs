@@ -171,6 +171,8 @@ namespace Aerospike.Client
 					return;
 				}
 
+				MarkEverReceived();
+
 				if (received < args.Count)
 				{
 					args.SetBuffer(args.Offset + received, args.Count - received);

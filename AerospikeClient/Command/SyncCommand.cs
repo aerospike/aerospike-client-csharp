@@ -196,6 +196,14 @@ namespace Aerospike.Client
 							continue;
 						}
 
+						// TLS 1.3 can reject a client cert with an alert on the first read of a new
+						// connection after the handshake already succeeded. That send never reached
+						// the server — do not count it toward in-doubt.
+						if (conn.IsTlsFirstReadConnectionFailure(se))
+						{
+							commandSentCounter = sentCounter;
+						}
+
 						// Socket errors are considered temporary anomalies.
 						// Retry after closing connection.
 						node.CloseConnectionOnError(conn);
@@ -221,10 +229,15 @@ namespace Aerospike.Client
 							continue;
 						}
 
+						if (conn.IsTlsFirstReadConnectionFailure(ioe))
+						{
+							commandSentCounter = sentCounter;
+						}
+
 						// On Linux, a receive timeout is often IOException wrapping SocketException
 						// TimedOut (Windows raises SocketException directly). Treat that as a client
 						// timeout so retries, error-rate, and the thrown exception match SocketException.
-						if (IsSocketTimeout(ioe))
+						if (Connection.IsSocketTimeout(ioe))
 						{
 							node.CloseConnectionOnError(conn);
 							isClientTimeout = true;
@@ -267,7 +280,7 @@ namespace Aerospike.Client
 				catch (IOException ioe)
 				{
 					// Same Linux receive-timeout shape as the inner IOException handler.
-					if (IsSocketTimeout(ioe))
+					if (Connection.IsSocketTimeout(ioe))
 					{
 						isClientTimeout = true;
 						node.AddTimeout(ns);
@@ -536,23 +549,6 @@ namespace Aerospike.Client
 
 			string message = e.Message;
 			return message != null && message.Contains("reset", StringComparison.OrdinalIgnoreCase);
-		}
-
-		/// <summary>
-		/// True when <paramref name="e"/> is a socket receive/connect timeout, including the
-		/// Linux IOException-wrapper form of <see cref="SocketError.TimedOut"/>.
-		/// </summary>
-		private static bool IsSocketTimeout(Exception e)
-		{
-			for (Exception cur = e; cur != null; cur = cur.InnerException)
-			{
-				if (cur is SocketException se && se.SocketErrorCode == SocketError.TimedOut)
-				{
-					return true;
-				}
-			}
-
-			return false;
 		}
 
 		protected virtual bool IsSingle()

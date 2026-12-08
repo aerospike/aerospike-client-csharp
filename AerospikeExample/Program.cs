@@ -558,7 +558,7 @@ public static class Program
 			"  -c,  --clusterName <name>     Expected cluster name\n" +
 			"       --tls                    Enable TLS/SSL\n" +
 			"       --tlsName <name>         TLS name\n" +
-			"       --tlsProtocols <p>       TLS protocols (e.g. TLSv1.2)\n" +
+			"       --tlsProtocols <p>       TLS protocols (e.g. Tls12,Tls13)\n" +
 			"       --tlsRevoke <list>       Revoke certificates by serial number\n" +
 			"       --tlsClientCertFile <f>  TLS client certificate file\n" +
 			"       --tlsClientCertPassword <p>  TLS client certificate password\n" +

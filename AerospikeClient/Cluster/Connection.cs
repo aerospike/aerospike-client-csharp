@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2025 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -31,6 +31,13 @@ namespace Aerospike.Client
 		internal bool pooled;
 		/// <summary>True after any response bytes have been read on this checkout.</summary>
 		internal bool received;
+		/// <summary>
+		/// True after this connection has successfully read at least one application-data byte
+		/// over its lifetime. Never cleared (unlike checkout-scoped <see cref="received"/>).
+		/// Pooled connections are always true because they are only returned after a successful
+		/// command.
+		/// </summary>
+		internal bool everReceived;
 
 		/// <summary>
 		/// Create socket with connection timeout.
@@ -191,6 +198,7 @@ namespace Aerospike.Client
 					throw new SocketException((int)SocketError.ConnectionReset);
 				}
 				received = true;
+				MarkEverReceived();
 				pos += count;
 			}
 		}
@@ -231,8 +239,94 @@ namespace Aerospike.Client
 					throw new SocketException((int)SocketError.ConnectionReset);
 				}
 				received = true;
+				MarkEverReceived();
 				pos += count;
 			}
+		}
+
+		/// <summary>
+		/// Record that application data was read over the connection lifetime.
+		/// </summary>
+		protected internal void MarkEverReceived()
+		{
+			everReceived = true;
+		}
+
+		/// <summary>
+		/// True when a post-send failure on a TLS connection that has never received application
+		/// data should not mark a write in-doubt. Under TLS 1.3, a rejected client certificate
+		/// arrives as an alert on the first read after a handshake that already returned success;
+		/// the server never read the command.
+		/// </summary>
+		internal static bool IsTlsFirstReadConnectionFailure(bool isTlsConnection, bool everReceived, Exception e)
+		{
+			if (!isTlsConnection || everReceived || e == null)
+			{
+				return false;
+			}
+
+			// Timeouts after a successful send remain in-doubt: the server may have applied the write.
+			if (e is AerospikeException.Timeout || IsSocketTimeout(e))
+			{
+				return false;
+			}
+
+			if (e is AerospikeException ae && ae.Result == ResultCode.TIMEOUT)
+			{
+				return false;
+			}
+
+			// Async timeout thread disposes the socket; the ensuing ObjectDisposedException is a
+			// timeout race, not a TLS alert. Keep in-doubt so the write is not treated as unsent.
+			if (IsObjectDisposed(e))
+			{
+				return false;
+			}
+
+			return true;
+		}
+
+		/// <summary>
+		/// Instance form of <see cref="IsTlsFirstReadConnectionFailure(bool, bool, Exception)"/>.
+		/// </summary>
+		internal bool IsTlsFirstReadConnectionFailure(Exception e)
+		{
+			return IsTlsFirstReadConnectionFailure(this is TlsConnection, everReceived, e);
+		}
+
+		/// <summary>
+		/// True when <paramref name="e"/> is a socket receive/connect timeout, including the
+		/// Linux IOException-wrapper form of <see cref="SocketError.TimedOut"/>.
+		/// Same detection as the former SyncCommand.IsSocketTimeout helper.
+		/// </summary>
+		internal static bool IsSocketTimeout(Exception e)
+		{
+			for (Exception cur = e; cur != null; cur = cur.InnerException)
+			{
+				if (cur is SocketException se && se.SocketErrorCode == SocketError.TimedOut)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		/// <summary>
+		/// True when <paramref name="e"/> is or wraps <see cref="ObjectDisposedException"/>
+		/// (async timeout thread closed the socket while a read was in flight).
+		/// </summary>
+		internal static bool IsObjectDisposed(Exception e)
+		{
+			for (Exception cur = e; cur != null; cur = cur.InnerException)
+			{
+				if (cur is ObjectDisposedException)
+				{
+					return true;
+				}
+			}
+
+			return false;
 		}
 
 		public int Read(byte[] buffer, int pos, int length)
