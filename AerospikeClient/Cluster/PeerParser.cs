@@ -189,11 +189,18 @@ namespace Aerospike.Client
 				{
 					hosts.Add(ParseHost());
 				}
-				catch (AerospikeException.TranslationMiss tm)
+				catch (AerospikeException.TranslationMiss e)
 				{
 					if (Log.WarnEnabled())
 					{
-						Log.Warn(cluster.context, tm.Message);
+						Log.Warn(cluster.context, e.Message);
+					}
+				}
+				catch (Cluster.TranslatorFailure e)
+				{
+					if (Log.WarnEnabled())
+					{
+						Log.Warn(cluster.context, e.Message);
 					}
 				}
 
