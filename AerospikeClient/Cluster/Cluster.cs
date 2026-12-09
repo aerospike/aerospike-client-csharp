@@ -478,7 +478,8 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Translate a server advertised address. The advertised TLS name is always kept.
-		/// Throw <see cref="AerospikeException.TranslationMiss"/> on a strict miss.
+		/// Throw <see cref="AerospikeException.TranslationMiss"/> on a strict miss and
+		/// <see cref="TranslatorFailure"/> when the translator throws.
 		/// </summary>
 		internal Host TranslateAddress(string nodeName, string tlsName, string host, int port)
 		{
@@ -509,7 +510,17 @@ namespace Aerospike.Client
 			Endpoint advertised,
 			ConcurrentDictionary<string, string> misses)
 		{
-			Host result = translator.Translate(advertised);
+			Host result;
+
+			try
+			{
+				result = translator.Translate(advertised);
+			}
+			catch (Exception e)
+			{
+				throw new TranslatorFailure("Address translator " + SeedCandidateManager.TranslatorName(translator) +
+					" failed for " + advertised + ": " + Util.GetErrorMessage(e), e);
+			}
 
 			if (result == null || !IsValidPort(result.port))
 			{
@@ -2004,6 +2015,17 @@ namespace Aerospike.Client
 			foreach (Node node in nodeArray)
 			{
 				node.Close();
+			}
+		}
+
+		/// <summary>
+		/// The address translator threw. The address is skipped like a strict miss.
+		/// </summary>
+		internal sealed class TranslatorFailure : AerospikeException
+		{
+			internal TranslatorFailure(string message, Exception e)
+				: base(message, e)
+			{
 			}
 		}
 	}

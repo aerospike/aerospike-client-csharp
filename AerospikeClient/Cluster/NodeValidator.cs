@@ -1147,13 +1147,13 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
-		/// Translate the addresses a node advertises. A strict miss skips the address. When every
-		/// address misses, the first miss is thrown.
+		/// Translate the addresses a node advertises. A strict miss or a translator failure skips the
+		/// address. When no address is left, the first of them is thrown.
 		/// </summary>
 		private static List<Host> TranslateHosts(Cluster cluster, string nodeName, string tlsName, List<Host> hosts)
 		{
 			List<Host> translated = new List<Host>(hosts.Count);
-			AerospikeException.TranslationMiss miss = null;
+			AerospikeException miss = null;
 
 			foreach (Host host in hosts)
 			{
@@ -1162,9 +1162,13 @@ namespace Aerospike.Client
 					string tls = host.tlsName ?? tlsName;
 					translated.Add(cluster.TranslateAddress(nodeName, tls, host.name, host.port));
 				}
-				catch (AerospikeException.TranslationMiss tm)
+				catch (AerospikeException.TranslationMiss e)
 				{
-					miss ??= tm;
+					miss ??= e;
+				}
+				catch (Cluster.TranslatorFailure e)
+				{
+					miss ??= e;
 				}
 			}
 
@@ -1198,7 +1202,7 @@ namespace Aerospike.Client
 			map.TryGetValue("node", out string nodeName);
 			List<Host> hosts = Host.ParseServiceHosts(result);
 			Host clearHost;
-			AerospikeException.TranslationMiss miss = null;
+			AerospikeException miss = null;
 			int translated = 0;
 
 			// Find first valid non-TLS host.
@@ -1241,9 +1245,13 @@ namespace Aerospike.Client
 						}
 					}
 				}
-				catch (AerospikeException.TranslationMiss tm)
+				catch (AerospikeException.TranslationMiss e)
 				{
-					miss ??= tm;
+					miss ??= e;
+				}
+				catch (Cluster.TranslatorFailure e)
+				{
+					miss ??= e;
 				}
 				catch (Exception)
 				{
