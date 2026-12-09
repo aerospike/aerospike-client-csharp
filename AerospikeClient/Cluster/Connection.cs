@@ -14,8 +14,12 @@
  * License for the specific language governing permissions and limitations under
  * the License.
  */
+using System.ComponentModel;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Aerospike.Client
 {
@@ -24,6 +28,57 @@ namespace Aerospike.Client
 	/// </summary>
 	public class Connection
 	{
+		/// <summary>
+		/// Common OpenSSL-style exception text when the peer sends a fatal TLS alert:
+		/// "Received fatal alert: handshake_failure". Some stacks prefix the alert name in
+		/// parentheses before this text.
+		/// </summary>
+		private static readonly Regex ReceivedFatalAlert = new(
+			@"Received fatal alert:\s*([a-z_]+)",
+			RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+		/// <summary>
+		/// .NET SslStream message form: "Authentication failed because the remote party sent a TLS
+		/// alert: HandshakeFailure".
+		/// </summary>
+		private static readonly Regex DotNetTlsAlert = new(
+			@"TLS alert:\s*([A-Za-z_]+)",
+			RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+		/// <summary>
+		/// TLS alerts a server sends when it rejects the client certificate or the handshake.
+		/// Compared after normalizing PascalCase .NET names to snake_case.
+		/// </summary>
+		private static readonly HashSet<string> RejectionAlerts = new(StringComparer.Ordinal)
+		{
+			"handshake_failure",
+			"bad_certificate",
+			"unsupported_certificate",
+			"certificate_revoked",
+			"certificate_expired",
+			"certificate_unknown",
+			"unknown_ca",
+			"access_denied",
+			"certificate_required"
+		};
+
+		/// <summary>
+		/// Schannel / CERT HRESULTs observed when a peer rejects the client certificate. On Windows,
+		/// SslStream often surfaces the TLS 1.3 post-handshake alert as
+		/// <see cref="IOException"/> ("The decryption operation failed") wrapping a
+		/// <see cref="Win32Exception"/> with one of these codes, not an alert-name string.
+		/// </summary>
+		private static readonly HashSet<int> RejectionNativeCodes = new()
+		{
+			unchecked((int)0x80090325), // SEC_E_UNTRUSTED_ROOT
+			unchecked((int)0x80090327), // SEC_E_CERT_UNKNOWN
+			unchecked((int)0x80090328), // SEC_E_CERT_EXPIRED
+			unchecked((int)0x800B0109), // CERT_E_UNTRUSTEDROOT
+			unchecked((int)0x800B0101), // CERT_E_EXPIRED
+			unchecked((int)0x800B010C), // CERT_E_REVOKED
+			unchecked((int)0x80092010), // CRYPT_E_REVOKED
+		};
+
 		protected internal readonly Socket socket;
 		protected internal readonly Pool<Connection> pool;
 		private DateTime lastUsed;
@@ -254,9 +309,11 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// True when a post-send failure on a TLS connection that has never received application
-		/// data should not mark a write in-doubt. Under TLS 1.3, a rejected client certificate
-		/// arrives as an alert on the first read after a handshake that already returned success;
-		/// the server never read the command.
+		/// data is a peer rejection of the client certificate or handshake (R17). Under TLS 1.3,
+		/// that rejection arrives as an alert on the first read after a handshake that already
+		/// returned success; the server never read the command, so the write is not in-doubt.
+		/// Non-rejection first-read failures (reset after the server read the command, bad MAC,
+		/// timeouts) keep in-doubt.
 		/// </summary>
 		internal static bool IsTlsFirstReadConnectionFailure(bool isTlsConnection, bool everReceived, Exception e)
 		{
@@ -283,7 +340,113 @@ namespace Aerospike.Client
 				return false;
 			}
 
-			return true;
+			return IsRejectionAlert(e);
+		}
+
+		/// <summary>
+		/// True when <paramref name="e"/> or a cause is a TLS fatal alert / Schannel error that
+		/// means the peer rejected the client certificate or handshake.
+		/// </summary>
+		internal static bool IsRejectionAlert(Exception e)
+		{
+			for (Exception cur = e; cur != null; cur = cur.InnerException)
+			{
+				if (cur is Win32Exception win32 && RejectionNativeCodes.Contains(win32.NativeErrorCode))
+				{
+					return true;
+				}
+
+				if (IsRejectionAlertMessage(cur.Message))
+				{
+					return true;
+				}
+
+				// .NET sometimes wraps the alert only as AuthenticationException without the
+				// "TLS alert:" prefix (callback rejection path on the peer).
+				if (cur is AuthenticationException &&
+					cur.Message != null &&
+					cur.Message.IndexOf("certificate", StringComparison.OrdinalIgnoreCase) >= 0 &&
+					cur.Message.IndexOf("reject", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		private static bool IsRejectionAlertMessage(string message)
+		{
+			if (string.IsNullOrEmpty(message))
+			{
+				return false;
+			}
+
+			Match receivedFatal = ReceivedFatalAlert.Match(message);
+
+			if (receivedFatal.Success && IsRejectionAlertName(receivedFatal.Groups[1].Value))
+			{
+				return true;
+			}
+
+			Match dotnet = DotNetTlsAlert.Match(message);
+
+			if (dotnet.Success && IsRejectionAlertName(dotnet.Groups[1].Value))
+			{
+				return true;
+			}
+
+			// Windows SslStream often reports SEC_E_UNTRUSTED_ROOT only in the message text when
+			// the Win32Exception is not preserved through an AerospikeException wrapper.
+			if (message.IndexOf("authority that is not trusted", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				message.IndexOf("certificate is revoked", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				message.IndexOf("certificate has expired", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				return true;
+			}
+
+			return false;
+		}
+
+		/// <summary>
+		/// Normalize snake_case and PascalCase alert names to the rejection set.
+		/// </summary>
+		internal static bool IsRejectionAlertName(string alert)
+		{
+			if (string.IsNullOrEmpty(alert))
+			{
+				return false;
+			}
+
+			string normalized = NormalizeAlertName(alert);
+			return RejectionAlerts.Contains(normalized);
+		}
+
+		private static string NormalizeAlertName(string alert)
+		{
+			// HandshakeFailure -> handshake_failure; handshake_failure stays as-is.
+			StringBuilder sb = new(alert.Length + 4);
+
+			for (int i = 0; i < alert.Length; i++)
+			{
+				char c = alert[i];
+
+				if (c >= 'A' && c <= 'Z')
+				{
+					if (sb.Length > 0 && sb[sb.Length - 1] != '_')
+					{
+						sb.Append('_');
+					}
+
+					sb.Append((char)(c - 'A' + 'a'));
+				}
+				else if ((c >= 'a' && c <= 'z') || c == '_')
+				{
+					sb.Append(c);
+				}
+			}
+
+			return sb.ToString();
 		}
 
 		/// <summary>
