@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2025 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -14,8 +14,12 @@
  * License for the specific language governing permissions and limitations under
  * the License.
  */
+using System.ComponentModel;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Aerospike.Client
 {
@@ -24,6 +28,57 @@ namespace Aerospike.Client
 	/// </summary>
 	public class Connection
 	{
+		/// <summary>
+		/// Common OpenSSL-style exception text when the peer sends a fatal TLS alert:
+		/// "Received fatal alert: handshake_failure". Some stacks prefix the alert name in
+		/// parentheses before this text.
+		/// </summary>
+		private static readonly Regex ReceivedFatalAlert = new(
+			@"Received fatal alert:\s*([a-z_]+)",
+			RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+		/// <summary>
+		/// .NET SslStream message form: "Authentication failed because the remote party sent a TLS
+		/// alert: HandshakeFailure".
+		/// </summary>
+		private static readonly Regex DotNetTlsAlert = new(
+			@"TLS alert:\s*([A-Za-z_]+)",
+			RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+		/// <summary>
+		/// TLS alerts a server sends when it rejects the client certificate or the handshake.
+		/// Compared after normalizing PascalCase .NET names to snake_case.
+		/// </summary>
+		private static readonly HashSet<string> RejectionAlerts = new(StringComparer.Ordinal)
+		{
+			"handshake_failure",
+			"bad_certificate",
+			"unsupported_certificate",
+			"certificate_revoked",
+			"certificate_expired",
+			"certificate_unknown",
+			"unknown_ca",
+			"access_denied",
+			"certificate_required"
+		};
+
+		/// <summary>
+		/// Schannel / CERT HRESULTs observed when a peer rejects the client certificate. On Windows,
+		/// SslStream often surfaces the TLS 1.3 post-handshake alert as
+		/// <see cref="IOException"/> ("The decryption operation failed") wrapping a
+		/// <see cref="Win32Exception"/> with one of these codes, not an alert-name string.
+		/// </summary>
+		private static readonly HashSet<int> RejectionNativeCodes = new()
+		{
+			unchecked((int)0x80090325), // SEC_E_UNTRUSTED_ROOT
+			unchecked((int)0x80090327), // SEC_E_CERT_UNKNOWN
+			unchecked((int)0x80090328), // SEC_E_CERT_EXPIRED
+			unchecked((int)0x800B0109), // CERT_E_UNTRUSTEDROOT
+			unchecked((int)0x800B0101), // CERT_E_EXPIRED
+			unchecked((int)0x800B010C), // CERT_E_REVOKED
+			unchecked((int)0x80092010), // CRYPT_E_REVOKED
+		};
+
 		protected internal readonly Socket socket;
 		protected internal readonly Pool<Connection> pool;
 		private DateTime lastUsed;
@@ -31,6 +86,13 @@ namespace Aerospike.Client
 		internal bool pooled;
 		/// <summary>True after any response bytes have been read on this checkout.</summary>
 		internal bool received;
+		/// <summary>
+		/// True after this connection has successfully read at least one application-data byte
+		/// over its lifetime. Never cleared (unlike checkout-scoped <see cref="received"/>).
+		/// Pooled connections are always true because they are only returned after a successful
+		/// command.
+		/// </summary>
+		internal bool everReceived;
 
 		/// <summary>
 		/// Create socket with connection timeout.
@@ -191,6 +253,7 @@ namespace Aerospike.Client
 					throw new SocketException((int)SocketError.ConnectionReset);
 				}
 				received = true;
+				MarkEverReceived();
 				pos += count;
 			}
 		}
@@ -231,8 +294,202 @@ namespace Aerospike.Client
 					throw new SocketException((int)SocketError.ConnectionReset);
 				}
 				received = true;
+				MarkEverReceived();
 				pos += count;
 			}
+		}
+
+		/// <summary>
+		/// Record that application data was read over the connection lifetime.
+		/// </summary>
+		protected internal void MarkEverReceived()
+		{
+			everReceived = true;
+		}
+
+		/// <summary>
+		/// True when a post-send failure on a TLS connection that has never received application
+		/// data is a peer rejection of the client certificate or handshake (R17). Under TLS 1.3,
+		/// that rejection arrives as an alert on the first read after a handshake that already
+		/// returned success; the server never read the command, so the write is not in-doubt.
+		/// Non-rejection first-read failures (reset after the server read the command, bad MAC,
+		/// timeouts) keep in-doubt.
+		/// </summary>
+		internal static bool IsTlsFirstReadConnectionFailure(bool isTlsConnection, bool everReceived, Exception e)
+		{
+			if (!isTlsConnection || everReceived || e == null)
+			{
+				return false;
+			}
+
+			// Timeouts after a successful send remain in-doubt: the server may have applied the write.
+			if (e is AerospikeException.Timeout || IsSocketTimeout(e))
+			{
+				return false;
+			}
+
+			if (e is AerospikeException ae && ae.Result == ResultCode.TIMEOUT)
+			{
+				return false;
+			}
+
+			// Async timeout thread disposes the socket; the ensuing ObjectDisposedException is a
+			// timeout race, not a TLS alert. Keep in-doubt so the write is not treated as unsent.
+			if (IsObjectDisposed(e))
+			{
+				return false;
+			}
+
+			return IsRejectionAlert(e);
+		}
+
+		/// <summary>
+		/// True when <paramref name="e"/> or a cause is a TLS fatal alert / Schannel error that
+		/// means the peer rejected the client certificate or handshake.
+		/// </summary>
+		internal static bool IsRejectionAlert(Exception e)
+		{
+			for (Exception cur = e; cur != null; cur = cur.InnerException)
+			{
+				if (cur is Win32Exception win32 && RejectionNativeCodes.Contains(win32.NativeErrorCode))
+				{
+					return true;
+				}
+
+				if (IsRejectionAlertMessage(cur.Message))
+				{
+					return true;
+				}
+
+				// .NET sometimes wraps the alert only as AuthenticationException without the
+				// "TLS alert:" prefix (callback rejection path on the peer).
+				if (cur is AuthenticationException &&
+					cur.Message != null &&
+					cur.Message.IndexOf("certificate", StringComparison.OrdinalIgnoreCase) >= 0 &&
+					cur.Message.IndexOf("reject", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		private static bool IsRejectionAlertMessage(string message)
+		{
+			if (string.IsNullOrEmpty(message))
+			{
+				return false;
+			}
+
+			Match receivedFatal = ReceivedFatalAlert.Match(message);
+
+			if (receivedFatal.Success && IsRejectionAlertName(receivedFatal.Groups[1].Value))
+			{
+				return true;
+			}
+
+			Match dotnet = DotNetTlsAlert.Match(message);
+
+			if (dotnet.Success && IsRejectionAlertName(dotnet.Groups[1].Value))
+			{
+				return true;
+			}
+
+			// Windows SslStream often reports SEC_E_UNTRUSTED_ROOT only in the message text when
+			// the Win32Exception is not preserved through an AerospikeException wrapper.
+			if (message.IndexOf("authority that is not trusted", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				message.IndexOf("certificate is revoked", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				message.IndexOf("certificate has expired", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				return true;
+			}
+
+			return false;
+		}
+
+		/// <summary>
+		/// Normalize snake_case and PascalCase alert names to the rejection set.
+		/// </summary>
+		internal static bool IsRejectionAlertName(string alert)
+		{
+			if (string.IsNullOrEmpty(alert))
+			{
+				return false;
+			}
+
+			string normalized = NormalizeAlertName(alert);
+			return RejectionAlerts.Contains(normalized);
+		}
+
+		private static string NormalizeAlertName(string alert)
+		{
+			// HandshakeFailure -> handshake_failure; handshake_failure stays as-is.
+			StringBuilder sb = new(alert.Length + 4);
+
+			for (int i = 0; i < alert.Length; i++)
+			{
+				char c = alert[i];
+
+				if (c >= 'A' && c <= 'Z')
+				{
+					if (sb.Length > 0 && sb[sb.Length - 1] != '_')
+					{
+						sb.Append('_');
+					}
+
+					sb.Append((char)(c - 'A' + 'a'));
+				}
+				else if ((c >= 'a' && c <= 'z') || c == '_')
+				{
+					sb.Append(c);
+				}
+			}
+
+			return sb.ToString();
+		}
+
+		/// <summary>
+		/// Instance form of <see cref="IsTlsFirstReadConnectionFailure(bool, bool, Exception)"/>.
+		/// </summary>
+		internal bool IsTlsFirstReadConnectionFailure(Exception e)
+		{
+			return IsTlsFirstReadConnectionFailure(this is TlsConnection, everReceived, e);
+		}
+
+		/// <summary>
+		/// True when <paramref name="e"/> is a socket receive/connect timeout, including the
+		/// Linux IOException-wrapper form of <see cref="SocketError.TimedOut"/>.
+		/// Same detection as the former SyncCommand.IsSocketTimeout helper.
+		/// </summary>
+		internal static bool IsSocketTimeout(Exception e)
+		{
+			for (Exception cur = e; cur != null; cur = cur.InnerException)
+			{
+				if (cur is SocketException se && se.SocketErrorCode == SocketError.TimedOut)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		/// <summary>
+		/// True when <paramref name="e"/> is or wraps <see cref="ObjectDisposedException"/>
+		/// (async timeout thread closed the socket while a read was in flight).
+		/// </summary>
+		internal static bool IsObjectDisposed(Exception e)
+		{
+			for (Exception cur = e; cur != null; cur = cur.InnerException)
+			{
+				if (cur is ObjectDisposedException)
+				{
+					return true;
+				}
+			}
+
+			return false;
 		}
 
 		public int Read(byte[] buffer, int pos, int length)

@@ -430,6 +430,7 @@ namespace Aerospike.Client
 					throw new SocketException((int)SocketError.ConnectionReset);
 				}
 				received = true;
+				MarkEverReceived();
 				pos += count;
 			}
 		}
@@ -473,6 +474,7 @@ namespace Aerospike.Client
 					throw new SocketException((int)SocketError.ConnectionReset);
 				}
 				received = true;
+				MarkEverReceived();
 				pos += count;
 			}
 		}

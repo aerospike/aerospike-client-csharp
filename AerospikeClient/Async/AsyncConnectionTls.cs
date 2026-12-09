@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2022 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -225,6 +225,8 @@ namespace Aerospike.Client
 						return;
 					}
 
+					MarkEverReceived();
+
 					if (received < count)
 					{
 						offset += received;
@@ -253,6 +255,8 @@ namespace Aerospike.Client
 						command.OnError(new AerospikeException.Connection("Connection closed"));
 						return;
 					}
+
+					MarkEverReceived();
 
 					if (received < count)
 					{

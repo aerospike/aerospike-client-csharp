@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2022 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -32,6 +32,11 @@ namespace Aerospike.Client
 		protected readonly AsyncNode node;
 		protected IAsyncCommand command;
 		private DateTime lastUsed;
+		/// <summary>
+		/// True after this connection has successfully read at least one application-data byte
+		/// over its lifetime. Never cleared. See <see cref="Connection.everReceived"/>.
+		/// </summary>
+		internal bool everReceived;
 
 		public AsyncConnection(AsyncNode node, IAsyncCommand command)
 		{
@@ -125,6 +130,22 @@ namespace Aerospike.Client
 		public void UpdateLastUsed()
 		{
 			this.lastUsed = DateTime.UtcNow;
+		}
+
+		/// <summary>
+		/// Record that application data was read over the connection lifetime.
+		/// </summary>
+		protected internal void MarkEverReceived()
+		{
+			everReceived = true;
+		}
+
+		/// <summary>
+		/// See <see cref="Connection.IsTlsFirstReadConnectionFailure(bool, bool, Exception)"/>.
+		/// </summary>
+		internal bool IsTlsFirstReadConnectionFailure(Exception e)
+		{
+			return Connection.IsTlsFirstReadConnectionFailure(this is AsyncConnectionTls, everReceived, e);
 		}
 
 		public abstract void Reset();
