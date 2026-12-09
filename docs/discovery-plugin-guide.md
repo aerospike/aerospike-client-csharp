@@ -41,7 +41,7 @@ not fit a tend deadline must run in `THREAD` mode.
 
 | Method | Thread | When | What it may do |
 | --- | --- | --- | --- |
-| `Translate(advertised)` | The application thread that constructs the client, while it seeds the cluster; the tend thread afterwards | For each advertised address the client reads: when it validates a seed, and when it reads a node's peers list after the list changed | In-memory lookup only. No I/O of any kind, including DNS resolution. |
+| `Translate(advertised)` | The application thread that constructs the client, while it seeds the cluster; the tend thread afterwards | For each advertised address the client reads: when it validates a seed, and when it reads a node's peers list after the list changed | In-memory lookup only. No I/O of any kind, including DNS resolution. An exception skips that address only: it is logged at warning level and does not stop the tend. |
 | `OnClusterViewChanged(viewChange)` | The tend thread | When a peers refresh adds or removes a node or changes the address a node advertises; never for the view established at construction. Called only when the translator overrides it | In-memory only, for example dropping cached state. An exception is logged at warning level and does not stop the tend. |
 | `Close()` | The tend thread as it exits; the thread that calls `AerospikeClient.Close()` when no tend thread runs (`forceSingleNode`); the thread that constructs the client when construction fails | Once per client, after the tend has stopped and every other call to the translator has returned. Optional: the default does nothing. `AerospikeClient.Close()` does not wait for it | Release resources. An exception is logged at warning level and not thrown, and the rest of the shutdown continues. A translator shared by several clients is closed by each of them. |
 
@@ -150,13 +150,16 @@ passed to its constructor.
 
 `Translate(Endpoint advertised)` returns the host to connect to for an advertised endpoint:
 
-- Return `a non-null Host` for a hit, even when the host equals the advertised one.
+- Return a non-null `Host` for a hit, even when the host equals the advertised one.
 - Return `null` for a miss and let the client apply `translation.on_miss`
   (`ClientPolicy.translationOnMiss`): `pass_through` connects to the advertised endpoint
   unchanged; `strict` does not connect, fails the endpoint with `AerospikeException.TranslationMiss`
   (`TRANSLATION_MISS`, -25) and, for a peer, logs a warning and retries it on the next tend. Do not
   implement either behaviour in the translator.
-- Return null for a miss. Do not throw from `Translate` for an unmapped endpoint.
+- Do not throw from `Translate`. A throw fails that address only (`Address translator
+  <name> failed for <endpoint>: <error>`): the address is skipped and logged at warning level, a
+  peer is retried on the next tend, and the other addresses of the node are still tried. When every
+  address of a seed fails this way, that error is the seed's failure.
 - Return a port from 1 to 65535. A returned host with a port outside that range is a miss, and
   `translation.on_miss` applies.
 

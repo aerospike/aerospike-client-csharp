@@ -8,6 +8,7 @@ name: Discovery L3 kind (nlb-tls)
 
 permissions:
   contents: read
+  id-token: write
 
 on:
   pull_request:

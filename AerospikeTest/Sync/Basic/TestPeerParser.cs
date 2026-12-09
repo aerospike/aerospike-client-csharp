@@ -54,21 +54,45 @@ namespace Aerospike.Test
 			AssertHosts([new Host("192.168.1.2", 3000)], peers[2].hosts);
 		}
 
+		[TestMethod]
+		public void TranslatorFailureDropsOnlyFailedHost()
+		{
+			ClientPolicy policy = Policy();
+			// STRICT so a null return is skipped the same way as a throw.
+			policy.translationOnMiss = TranslationMissMode.STRICT;
+			policy.addressTranslator = new SelectiveFailingTranslator();
+
+			List<Peer> peers = Parse(policy);
+
+			Assert.AreEqual(3, peers.Count);
+			AssertHosts([new Host("192.168.1.1", 3001)], peers[0].hosts);
+			Assert.AreEqual(0, peers[1].hosts.Count);
+			AssertHosts([new Host("192.168.1.2", 3000)], peers[2].hosts);
+		}
+
 		private static List<Peer> Parse(TranslationMissMode mode)
 		{
-			Dictionary<string, string> ipMap = new Dictionary<string, string>
+			ClientPolicy policy = Policy();
+			policy.ipMap = new Dictionary<string, string>
 			{
 				["10.0.0.1"] = "192.168.1.1",
 				["10.0.0.2"] = "192.168.1.2"
 			};
-			ClientPolicy policy = new ClientPolicy
+			policy.translationOnMiss = mode;
+			return Parse(policy);
+		}
+
+		private static ClientPolicy Policy()
+		{
+			return new ClientPolicy
 			{
 				failIfNotConnected = false,
-				timeout = 100,
-				ipMap = ipMap,
-				translationOnMiss = mode
+				timeout = 100
 			};
+		}
 
+		private static List<Peer> Parse(ClientPolicy policy)
+		{
 			using TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
 			listener.Start();
 			int port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -90,6 +114,26 @@ namespace Aerospike.Test
 			}
 
 			return peers;
+		}
+
+		/// <summary>
+		/// Throws for 10.0.0.9, returns null for 10.0.0.3 (strict miss), maps other hosts.
+		/// Null is a miss in C# (not TranslatorFailure); both paths must skip only that address.
+		/// </summary>
+		private sealed class SelectiveFailingTranslator : IAddressTranslator
+		{
+			public Host Translate(Endpoint advertised)
+			{
+				switch (advertised.host)
+				{
+					case "10.0.0.9":
+						throw new InvalidOperationException("broken");
+					case "10.0.0.3":
+						return null;
+					default:
+						return new Host("192.168.1." + advertised.host.Substring(7), advertised.port);
+				}
+			}
 		}
 
 		private static void Reply(TcpListener listener)

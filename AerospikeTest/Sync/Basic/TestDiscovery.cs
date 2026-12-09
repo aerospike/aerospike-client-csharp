@@ -194,6 +194,39 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void TranslatorExceptionFailsNamingTranslator()
+		{
+			InvalidOperationException ise = new InvalidOperationException("broken");
+			IAddressTranslator translator = new ThrowingTranslator(ise);
+			Endpoint advertised = new Endpoint("N1", "tls", "adv", 3000, Endpoint.SourceList.STANDARD);
+
+			foreach (TranslationMissMode mode in Enum.GetValues<TranslationMissMode>())
+			{
+				Cluster.TranslatorFailure tf = Assert.Throws<Cluster.TranslatorFailure>(
+					() => Cluster.Translate(translator, mode, advertised));
+
+				Assert.AreSame(ise, tf.InnerException);
+				StringAssert.Contains(tf.Message, typeof(ThrowingTranslator).FullName);
+				StringAssert.Contains(tf.Message, "broken");
+			}
+		}
+
+		private sealed class ThrowingTranslator : IAddressTranslator
+		{
+			private readonly Exception exception;
+
+			internal ThrowingTranslator(Exception exception)
+			{
+				this.exception = exception;
+			}
+
+			public Host Translate(Endpoint advertised)
+			{
+				throw exception;
+			}
+		}
+
+		[TestMethod]
 		public void TranslatePreservesAdvertisedTlsName()
 		{
 			Dictionary<string, string> map = new Dictionary<string, string> { ["adv"] = "reachable" };
