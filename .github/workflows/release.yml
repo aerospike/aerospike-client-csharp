@@ -3,7 +3,12 @@ run-name: Tag release and generate API docs
 
 # Triggered when stage merges to master. Uses the version from .csproj on the
 # commit shared by master and stage, then tags that same commit. Release
-# artifacts are created by the stage build and are not recreated here.
+# artifacts are created by the stage RC build and are not recreated here.
+#
+# Order: release-candidate green and promoted in JFrog (DEV→TEST via CI;
+# higher envs via JFrog/devops) → merge stage→master → tag clean X.Y.Z →
+# then open a Bump version PR for the next clean cycle base.
+# Only clean X.Y.Z is tagged; -ci. and other SemVer previews are refused.
 permissions:
   contents: read
 
@@ -20,7 +25,7 @@ jobs:
       version: ${{ steps.get-version.outputs.version }}
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -51,6 +56,10 @@ jobs:
           exit 1
         }
         Write-Host "Release version: $version"
+        if ($version -notmatch '^\d+\.\d+\.\d+$') {
+          Write-Error "Refusing to tag non-GA version '$version'. Merge a clean X.Y.Z (SemVer previews are not tagged via this path), then bump the next cycle base after tagging."
+          exit 1
+        }
         "version=$version" >> $env:GITHUB_OUTPUT
 
   generate-api-docs:
@@ -58,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -66,7 +75,7 @@ jobs:
       with:
         ref: ${{ needs.resolve-release.outputs.target-sha }}
     - name: Setup .NET
-      uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
         dotnet-version: 8.0.x
     - name: Install DocFX
@@ -81,7 +90,7 @@ jobs:
     - name: Generate API documentation
       run: docfx docfx.json
     - name: Upload API docs artifact
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: api-docs-${{ needs.resolve-release.outputs.version }}
         path: _site
@@ -101,7 +110,7 @@ jobs:
       contents: write
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -121,6 +130,10 @@ jobs:
         git config user.email "github-actions[bot]@users.noreply.github.com"
         if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
           echo "::error::Tag ${tag} already exists. Did you forget to bump the version?"
+          exit 1
+        fi
+        if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::Refusing to create tag for non-GA version '${VERSION}'. Expected clean X.Y.Z."
           exit 1
         fi
         git tag -a "${tag}" -m "Release ${tag}" "${TARGET_SHA}"

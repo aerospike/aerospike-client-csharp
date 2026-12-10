@@ -1,8 +1,11 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
+    # "/" covers .github/workflows. Composite actions under .github/actions/*
+    # are not scanned unless listed explicitly (Dependabot limitation).
     directories:
       - /
+      - /.github/actions/*
     target-branch: stage
     schedule:
       interval: weekly
@@ -22,3 +25,11 @@ updates:
           patterns:
             - "*"
     open-pull-requests-limit: 5
+    # Hold Microsoft.Extensions.* majors until the client retargets beyond net8.
+    # Dependabot reads this file from the default branch (master), so these
+    # ignores take effect after the next release merge to master.
+    ignore:
+      - dependency-name: "Microsoft.Extensions.Configuration.Binder"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Microsoft.Extensions.Configuration.Json"
+        update-types: ["version-update:semver-major"]

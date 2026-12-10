@@ -7,23 +7,32 @@
     <AssemblyName>AerospikeTest</AssemblyName>
     <TestingExtensionsProfile>Default</TestingExtensionsProfile>
     <IsPackable>false</IsPackable>
-    <Version>8.5.0</Version>
+    <Version>8.6.0</Version>
     <Company>Aerospike</Company>
     <Authors>Aerospike</Authors>
     <Platforms>AnyCPU</Platforms>
     <IsTestProject>true</IsTestProject>
     <EnableMSTestRunner>true</EnableMSTestRunner>
+    <SignAssembly>True</SignAssembly>
+    <DelaySign>True</DelaySign>
+    <AssemblyOriginatorKeyFile>../AerospikePublicKey.snk</AssemblyOriginatorKeyFile>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="MSTest" Version="4.4.0" />
+    <PackageReference Include="MSTest" Version="4.5.3" />
+    <PackageReference Include="YamlDotNet" Version="18.1.1" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="LuaResources\average_example.lua" />
     <EmbeddedResource Include="LuaResources\filter_example.lua" />
     <EmbeddedResource Include="LuaResources\record_example.lua" />
     <EmbeddedResource Include="LuaResources\sum_example.lua" />
+    <EmbeddedResource Include="LuaResources\vector_stream_example.lua" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="conformance\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\AerospikeClient\AerospikeClient.csproj" />
+    <ProjectReference Include="..\AerospikeL5Driver\AerospikeL5Driver.csproj" />
   </ItemGroup>
 </Project>

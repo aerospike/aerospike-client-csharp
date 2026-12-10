@@ -140,6 +140,10 @@ namespace Aerospike.Client
 			if (configProvider != null)
 			{
 				policy = new AsyncClientPolicy(policy, configProvider);
+				// Keep the merged policy so the cluster's first UpdateClientPolicy() merges from it.
+				// It carries the registered seed provider and address translator built above, so
+				// their factories are not called again.
+				clientPolicy = policy;
 				MergeDefaultPoliciesWithConfig();
 			}
 
@@ -2724,6 +2728,8 @@ namespace Aerospike.Client
 				policy = new QueryPolicy(policy, configProvider);
 			}
 
+			RejectTopK(statement);
+
 			Node[] nodes = cluster.ValidateNodes();
 
 			if (cluster.hasPartitionQuery || statement.filter == null)
@@ -2773,6 +2779,8 @@ namespace Aerospike.Client
 			{
 				policy = new QueryPolicy(policy, configProvider);
 			}
+
+			RejectTopK(statement);
 
 			Node[] nodes = cluster.ValidateNodes();
 

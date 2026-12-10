@@ -1,0 +1,112 @@
+name: Discovery conformance
+
+# L0: server-free discovery unit tests (SPI, merge, tend, translators, YAML).
+# L1: aerospike-client-conformance fixture set through ConformanceTest.
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches:
+      - stage
+    types:
+      - opened
+      - reopened
+      - synchronize
+  push:
+    branches:
+      - stage
+  workflow_dispatch:
+
+jobs:
+  l0:
+    name: L0 discovery unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+
+      # global.json pins SDK 8.0.x so preinstalled .NET 10 does not take over (MTP exit 5).
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run discovery unit tests
+        env:
+          DISCOVERY_UNIT: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p TestResults
+          # Server-free discovery coverage. MSTest.Sdk needs the filter after -- as well.
+          # l0.runsettings also sets DISCOVERY_UNIT so AssemblyInit skips the suite client.
+          filter='FullyQualifiedName~TestDiscovery|FullyQualifiedName~TestFr46Collision|FullyQualifiedName~TestParallelConnect|FullyQualifiedName~TestSeedMergePolicy|FullyQualifiedName~TestSeedCandidateManager|FullyQualifiedName~TestDiscoverySpi|FullyQualifiedName~TestTranslateLatency|FullyQualifiedName~TestIdleReap|FullyQualifiedName~TestClusterViewChange|FullyQualifiedName~TestDiscoveryNaming|FullyQualifiedName~TestDnsSeedCandidateProvider|FullyQualifiedName~TestAwsEc2TagSeedCandidateProvider|FullyQualifiedName~TestAwsCredentialChain|FullyQualifiedName~TestAwsSigV4|FullyQualifiedName~TestDiscoveryYaml|FullyQualifiedName~TestPeerParser|FullyQualifiedName~TestZeroNodeReseed|FullyQualifiedName~TestAddressTranslatorNoIo'
+          dotnet test AerospikeTest/AerospikeTest.csproj \
+            -c Release \
+            --settings AerospikeTest/conformance/l0.runsettings \
+            --filter "${filter}" \
+            --logger "console;verbosity=normal" \
+            --results-directory TestResults \
+            -- \
+            --filter "${filter}"
+
+  l1:
+    name: L1 conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Checkout conformance fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aerospike/aerospike-client-conformance
+          ref: 723d82c72c729f6a936426c4c72f189e4849d7e6 # main, REPLACE empty publishes []
+          path: conformance-fixtures
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run conformance fixtures
+        env:
+          FIXTURES_DIRECTORY: ${{ github.workspace }}/conformance-fixtures
+          CONFORMANCE_REPORT: ${{ github.workspace }}/TestResults/conformance-report.json
+        run: |
+          set -euo pipefail
+          mkdir -p TestResults
+          # MSTest.Sdk / Microsoft.Testing.Platform: pass filter after -- as well.
+          filter='FullyQualifiedName~ConformanceTest'
+          dotnet test AerospikeTest/AerospikeTest.csproj \
+            -c Release \
+            --filter "${filter}" \
+            --logger "console;verbosity=normal" \
+            --results-directory TestResults \
+            -- \
+            --filter "${filter}"
+
+      - name: Upload conformance report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-report-csharp
+          path: TestResults/conformance-report.json
+
+      - name: Collect conformance report
+        if: ${{ always() }}
+        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@723d82c72c729f6a936426c4c72f189e4849d7e6 # main
+        with:
+          reports-directory: TestResults
+          fixtures-directory: ${{ github.workspace }}/conformance-fixtures
+          declarations-directory: AerospikeTest/conformance
