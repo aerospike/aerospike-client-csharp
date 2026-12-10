@@ -605,5 +605,105 @@ namespace Aerospike.Test
 				Close(client, path);
 			}
 		}
+
+		[TestMethod]
+		public void RegisteredFactoriesRunOnceAndEveryInstanceIsClosed()
+		{
+			AssertRegisteredFactoriesRunOnce(register =>
+			{
+				ClientPolicy policy = OfflinePolicy();
+				register(policy);
+				return new AerospikeClient(policy, new Host("127.0.0.1", 1));
+			});
+		}
+
+		[TestMethod]
+		public void RegisteredFactoriesRunOnceAndEveryInstanceIsClosedAsync()
+		{
+			AssertRegisteredFactoriesRunOnce(register =>
+			{
+				AsyncClientPolicy policy = new AsyncClientPolicy
+				{
+					failIfNotConnected = false,
+					timeout = 100
+				};
+				register(policy);
+				return new AsyncClient(policy, new Host("127.0.0.1", 1));
+			});
+		}
+
+		/// <summary>
+		/// Construct a client whose YAML selects a registered provider and translator, then check
+		/// that each factory ran once, the cluster uses that instance, and Close() closes it.
+		/// </summary>
+		private static void AssertRegisteredFactoriesRunOnce(Func<Action<ClientPolicy>, AerospikeClient> create)
+		{
+			List<ClosingSeedProvider> providers = new List<ClosingSeedProvider>();
+			List<ClosingTranslator> translators = new List<ClosingTranslator>();
+
+			const string yaml = """
+				version: 1.2.0
+				static:
+				  client:
+				    discovery:
+				      provider: counted-provider
+				    translation:
+				      provider: counted-translator
+				""";
+
+			string path = Path.Combine(Path.GetTempPath(), $"as-discovery-{Guid.NewGuid():N}.yaml");
+			File.WriteAllText(path, yaml);
+			Environment.SetEnvironmentVariable("AEROSPIKE_CLIENT_CONFIG_URL", new Uri(path).AbsoluteUri);
+
+			AerospikeClient client = create(policy =>
+			{
+				policy.RegisterSeedCandidateProvider("counted-provider", _ =>
+				{
+					ClosingSeedProvider provider = new ClosingSeedProvider();
+					providers.Add(provider);
+					return provider;
+				});
+				policy.RegisterAddressTranslator("counted-translator", _ =>
+				{
+					ClosingTranslator translator = new ClosingTranslator();
+					translators.Add(translator);
+					return translator;
+				});
+			});
+
+			ISeedCandidateProvider clusterProvider = client.cluster.seedCandidateProvider;
+			IAddressTranslator clusterTranslator = client.cluster.addressTranslator;
+			Close(client, path);
+
+			Assert.AreEqual(1, providers.Count, "seed candidate provider factory calls");
+			Assert.AreEqual(1, translators.Count, "address translator factory calls");
+			Assert.AreSame(providers[0], clusterProvider);
+			Assert.AreSame(translators[0], clusterTranslator);
+			Assert.AreEqual(1, providers[0].closeCount, "seed candidate provider Close calls");
+			Assert.AreEqual(1, translators[0].closeCount, "address translator Close calls");
+		}
+
+		private sealed class ClosingSeedProvider : ISeedCandidateProvider
+		{
+			public int closeCount;
+
+			public List<Host> RefreshSeedCandidates(SeedCandidateContext ctx) =>
+				new List<Host> { new Host("127.0.0.1", 1) };
+
+			public bool NeedsPeriodicRefresh() => false;
+
+			public bool SupportsDeadline() => true;
+
+			public void Close() => closeCount++;
+		}
+
+		private sealed class ClosingTranslator : IAddressTranslator
+		{
+			public int closeCount;
+
+			public Host Translate(Endpoint advertised) => null;
+
+			public void Close() => closeCount++;
+		}
 	}
 }
