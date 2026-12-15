@@ -1,0 +1,68 @@
+name: Generate API docs
+description: >
+  Builds AerospikeClient and generates the DocFX API reference into _site.
+  Fails when DocFX produces no API pages, so a broken metadata pass is caught
+  in CI instead of on release day.
+
+inputs:
+  docfx-version:
+    required: false
+    # 2.81.0 is the last DocFX release that runs on .NET 8. 2.82.0+ needs
+    # .NET 10. Bump on purpose, together with dotnet-version.
+    default: "2.81.0"
+    description: DocFX global tool version to install.
+  dotnet-version:
+    required: false
+    default: 8.0.x
+    description: .NET SDK used to run DocFX and build the client.
+  footer:
+    required: false
+    default: ""
+    description: Optional value for _appFooter in docfx.json. Empty keeps the committed footer.
+
+runs:
+  using: composite
+  steps:
+    - name: Setup .NET
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: ${{ inputs.dotnet-version }}
+
+    - name: Install DocFX
+      shell: bash
+      env:
+        DOCFX_VERSION: ${{ inputs.docfx-version }}
+      run: dotnet tool install -g docfx --version "$DOCFX_VERSION"
+
+    - name: Build project (for XML docs)
+      shell: bash
+      run: dotnet build AerospikeClient/AerospikeClient.csproj --configuration Release
+
+    - name: Set doc footer
+      if: ${{ inputs.footer != '' }}
+      shell: bash
+      env:
+        FOOTER: ${{ inputs.footer }}
+      run: |
+        set -euo pipefail
+        jq --arg footer "$FOOTER" '.build.globalMetadata._appFooter = $footer' docfx.json > docfx.tmp
+        mv docfx.tmp docfx.json
+
+    - name: Generate API documentation
+      shell: bash
+      run: |
+        set -euo pipefail
+        docfx docfx.json 2>&1 | tee docfx.log
+
+        # DocFX only warns when its own compile of the project fails, and then
+        # builds a site with no API pages. Treat that as a failure.
+        if grep -q "No .NET API detected" docfx.log; then
+          echo "::error::DocFX found no .NET API. Check the metadata compile errors above."
+          exit 1
+        fi
+        api_pages=$(find api -maxdepth 1 -name 'Aerospike.Client*.yml' 2>/dev/null | wc -l)
+        if [ "$api_pages" -eq 0 ]; then
+          echo "::error::DocFX generated no Aerospike.Client API pages under api/."
+          exit 1
+        fi
+        echo "Generated ${api_pages} API metadata files."

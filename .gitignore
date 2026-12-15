@@ -22,6 +22,7 @@ tools/
 # DocFX generated output
 _site/
 api/
+docfx.log
 
 # Metrics logs emitted by examples and tests
 metrics-*.log

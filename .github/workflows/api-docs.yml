@@ -1,0 +1,42 @@
+name: API docs
+run-name: "${{ github.event_name == 'pull_request' && format('API docs PR #{0}', github.event.pull_request.number) || format('API docs ({0})', github.ref_name) }}"
+
+# Builds the DocFX API reference on every PR into stage and every stage push,
+# so a DocFX, SDK or source change that breaks it shows up when it happens,
+# not on release day. Publishing stays release-only (release.yml).
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [stage]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [stage]
+  workflow_dispatch:
+
+# A new push to a PR cancels the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api-docs:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      with:
+        egress-policy: audit
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Generate API documentation
+      uses: ./.github/actions/api-docs
+
+    - name: Upload API docs preview
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: api-docs-preview
+        path: _site
+        retention-days: 7
