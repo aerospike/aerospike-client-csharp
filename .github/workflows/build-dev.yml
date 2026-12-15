@@ -17,7 +17,8 @@ permissions:
 #   push to stage     → prerelease: pack base-ci.N, sign/test, deploy to JFrog,
 #                       create release bundle, promote DEV then TEST
 #   workflow_dispatch → ad-hoc build; with release-candidate=true (from stage
-#                       only) packs the bare .csproj version and deploys
+#                       only) packs the bare .csproj version, deploys, and
+#                       promotes to TEST (DEV is skipped, see promote-dev)
 #
 # Cycle base in .csproj must stay clean X.Y.Z for automatic stage deploys.
 # CI appends -ci.{run_number} (and .{run_attempt} on re-runs). Do not hand-bump
@@ -26,6 +27,13 @@ permissions:
 #
 # release-candidate=true must be dispatched from the stage branch. Stage push
 # and RC deploys share a concurrency group so JFrog create/promote cannot race.
+#
+# Rebuilding a release candidate: each build gets its own release bundle
+# revision (<version>-<run_id>-<run_attempt>), but the artifact paths are the
+# same, so an earlier revision at TEST blocks the new one. Re-dispatch with
+# supersede-reason set to replace it. The promotion then waits for approval in
+# the jfrog-supersede environment. Versions already at PREVIEW, INTERNAL or
+# PROD cannot be superseded; ship a new version instead.
 on:
   pull_request:
     branches: [stage]
@@ -39,6 +47,11 @@ on:
         required: false
         default: false
         description: Pack .csproj Version as-is (GA or SemVer preview) and deploy to JFrog. Must run from stage. Do not use for ordinary builds.
+      supersede-reason:
+        type: string
+        required: false
+        default: ""
+        description: Release candidates only. Replace an earlier build of this version at TEST, for this reason. Needs approval in the jfrog-supersede environment.
       server-tag:
         type: string
         required: false
@@ -91,8 +104,19 @@ jobs:
         REF: ${{ github.ref }}
         RUN_NUMBER: ${{ github.run_number }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
+        SUPERSEDE_REASON: ${{ inputs.supersede-reason }}
       run: |
         $ErrorActionPreference = 'Stop'
+        if (-not [string]::IsNullOrWhiteSpace($env:SUPERSEDE_REASON)) {
+          if ($env:RELEASE_CANDIDATE -ne 'true') {
+            Write-Error "supersede-reason is only used with release-candidate=true."
+            exit 1
+          }
+          if ($env:SUPERSEDE_REASON -match '[\r\n]') {
+            Write-Error "supersede-reason must be a single line."
+            exit 1
+          }
+        }
         [xml]$xml = Get-Content -Path AerospikeClient\AerospikeClient.csproj
         $base = ($xml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
         if (-not $base) {
@@ -365,7 +389,7 @@ jobs:
 
   deploy:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
-    needs: [build, sign, test]
+    needs: [build, sign, test, prepare-release-bundle]
     uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       jf-project: database
@@ -424,9 +448,11 @@ jobs:
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
 
+  # Runs before deploy, so a release candidate that cannot be promoted fails
+  # before anything is uploaded.
   prepare-release-bundle:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
-    needs: [build, deploy]
+    needs: [build]
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
@@ -435,6 +461,7 @@ jobs:
         egress-policy: audit
 
     - name: Setup JFrog CLI
+      if: ${{ needs.build.outputs.is-ci-prerelease != 'true' }}
       uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
       env:
         JF_URL: https://artifact.aerospike.io
@@ -443,72 +470,86 @@ jobs:
         oidc-provider-name: gh-aerospike
         oidc-audience: aerospike
 
-    - name: Guard release bundle uniqueness
+    - name: Check earlier builds of this version
       env:
         BUNDLE_NAME: aerospike-client-csharp
         BUNDLE_VERSION: ${{ needs.build.outputs.version }}
         IS_CI_PRERELEASE: ${{ needs.build.outputs.is-ci-prerelease }}
         JF_PROJECT: database
+        SUPERSEDE_REASON: ${{ inputs.supersede-reason || '' }}
       run: |
         set -euo pipefail
 
-        # CI prereleases are unique per run (-ci.N). Skip the pre-create check.
-        # Clean/preview coordinates are immutable until INFRA-692 supersede:
-        # refuse to create if any completed promotion already exists for this version.
+        # CI prereleases are unique per run (-ci.N), so nothing earlier can collide.
         if [ "$IS_CI_PRERELEASE" = "true" ]; then
-          echo "CI prerelease ${BUNDLE_VERSION}: unique coordinate; skipping prior-bundle check."
+          echo "CI prerelease ${BUNDLE_VERSION}: unique coordinate; skipping check."
           exit 0
         fi
 
-        records_path="/lifecycle/api/v2/promotion/records/${BUNDLE_NAME}?project=${JF_PROJECT}&filter_by=${BUNDLE_VERSION}&order_by=created_millis&order_asc=true"
-        echo "Checking promotion records for ${BUNDLE_NAME}/${BUNDLE_VERSION}..."
-        records_json='{"promotions":[]}'
-        set +e
-        fetched_records=$(jf rt curl -X GET "$records_path" -H "Accept: application/json" 2>jfrog-error.log)
-        status=$?
-        set -e
-
-        if [ "$status" -ne 0 ]; then
-          error_text="$(<jfrog-error.log)"
-          if [[ "$error_text" == *"404"* || "$error_text" == *"not found"* || "$fetched_records" == *"404"* ]]; then
-            echo "No existing release bundle promotion records found."
-          else
-            echo "::error::Failed to fetch promotion records for ${BUNDLE_NAME}/${BUNDLE_VERSION}."
-            echo "$error_text"
-            exit "$status"
-          fi
-        else
-          records_json="$fetched_records"
-        fi
-
-        echo "$records_json" | jq '.'
-
-        if echo "$records_json" | jq -e '.errors? | length > 0' >/dev/null; then
-          if echo "$records_json" | jq -e '.errors[]? | (.status | tostring) == "404"' >/dev/null; then
-            echo "::warning::Promotion records endpoint returned 404; treating this as no existing promotion records."
-            records_json='{"promotions":[]}'
-          else
-            echo "::error::Failed to fetch promotion records for ${BUNDLE_NAME}/${BUNDLE_VERSION}."
-            exit 1
-          fi
-        fi
-
-        existing_envs=$(echo "$records_json" | jq -r --arg version "$BUNDLE_VERSION" '
-          [(.promotions // [])[]?
-            | select((.release_bundle_version // .releaseBundleVersion // .version // "") == $version)
-            | select((.status // "COMPLETED") == "COMPLETED")
-            | (.environment // .target_environment // .targetEnvironment // empty)]
-          | unique
-          | join(", ")
-        ')
-
-        if [ -n "$existing_envs" ]; then
-          echo "::error::Release bundle ${BUNDLE_NAME}/${BUNDLE_VERSION} already has completed promotions: ${existing_envs}."
-          echo "::error::Refusing to create a duplicate clean/preview coordinate. Escalate to devops until INFRA-692 supersede is available."
+        # jf rt curl is Artifactory-scoped and 404s on /lifecycle paths, so call
+        # the platform API with the CLI's OIDC token (same as shared-workflows).
+        config=$(jf config export | base64 -d)
+        base=$(jq -r '.url // empty' <<<"$config")
+        token=$(jq -r '.accessToken // empty' <<<"$config")
+        if [[ -z $base || -z $token ]]; then
+          echo "::error::The JFrog CLI has no platform URL and access token configured."
           exit 1
         fi
+        records_url="${base%/}/lifecycle/api/v2/promotion/records/${BUNDLE_NAME}?project=${JF_PROJECT}&limit=1000"
+        # -H would put the token in argv.
+        records=$(curl -sS --fail --connect-timeout 10 --max-time 60 --retry 3 \
+          --config - "$records_url" <<CURLRC
+        header = "Authorization: Bearer ${token}"
+        CURLRC
+        )
 
-        echo "No existing release bundle promotions for ${BUNDLE_VERSION}; safe to create."
+        # Earlier builds of this version: the bare version (bundles created
+        # before revisions were enabled) or <version>-<run_id>-<run_attempt>.
+        # Prints "<stage> <bundle version>" for each completed promotion.
+        held=$(jq -r --arg v "$BUNDLE_VERSION" '
+          if (.promotions | type) == "array" and .total == (.promotions | length) then
+            [ .promotions[]
+              | select(.status == "COMPLETED")
+              | .release_bundle_version as $b
+              | select($b == $v or (($b | startswith($v + "-")) and ($b | ltrimstr($v + "-") | test("^[0-9]+-[0-9]+$"))))
+              | "\(.environment) \($b)" ]
+            | unique | .[]
+          else error("unexpected or truncated promotion records") end
+        ' <<<"$records")
+
+        if [ -z "$held" ]; then
+          echo "No earlier build of ${BUNDLE_VERSION} is promoted anywhere."
+          if [ -n "$SUPERSEDE_REASON" ]; then
+            echo "::notice::supersede-reason is set, but there is nothing to supersede."
+          fi
+          exit 0
+        fi
+
+        echo "Earlier builds of ${BUNDLE_VERSION} (stage, bundle version):"
+        echo "$held"
+
+        released=$(awk '$1 == "PREVIEW" || $1 == "INTERNAL" || $1 == "PROD"' <<<"$held")
+        at_dev=$(awk '$1 == "DEV"' <<<"$held")
+        at_stage=$(awk '$1 == "STAGE"' <<<"$held")
+        at_test=$(awk '$1 == "TEST"' <<<"$held")
+
+        if [ -n "$released" ]; then
+          echo "::error::${BUNDLE_VERSION} is already released (${released//$'\n'/, }). Ship the fix as a new version."
+          exit 1
+        fi
+        if [ -n "$at_dev" ]; then
+          echo "::error::An earlier build is promoted to DEV (${at_dev//$'\n'/, }), which locks the dev-local paths this build deploys to."
+          echo "::error::Ask devops to delete that bundle version, or ship a new version."
+          exit 1
+        fi
+        if [ -n "$at_test" ] && [ -z "$SUPERSEDE_REASON" ]; then
+          echo "::error::An earlier build is at TEST (${at_test//$'\n'/, }). Re-run with supersede-reason to replace it."
+          exit 1
+        fi
+        if [ -n "$at_stage" ]; then
+          echo "::warning::An earlier build is at STAGE (${at_stage//$'\n'/, }). This run supersedes at TEST only; ask devops to promote this build to STAGE with supersede."
+        fi
+        echo "Earlier builds will be superseded at TEST: ${SUPERSEDE_REASON}"
 
   create-release-bundle:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
@@ -519,52 +560,54 @@ jobs:
       jf-build-names: "aerospike-client-csharp:${{ github.run_id }}-${{ github.run_attempt }}"
       jf-bundle-name: aerospike-client-csharp
       version: ${{ needs.build.outputs.version }}
+      # Bundle version <version>-<run_id>-<run_attempt>, so a rebuild of a
+      # release candidate gets its own bundle. Promote the bundle-version
+      # output, not version.
+      jf-bundle-revision: auto
       gh-workflows-ref: v5.2.0
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
 
-  promote-release-bundle:
-    if: ${{ needs.build.outputs.should-deploy == 'true' }}
+  # The reusable workflow checks the stage order, runs one promotion per
+  # bundle and stage at a time, and can supersede an earlier build.
+  #
+  # Only CI prereleases go to DEV. A DEV promotion locks the dev-local paths,
+  # so a rebuild of a release candidate could not deploy again.
+  promote-dev:
+    if: ${{ needs.build.outputs.is-ci-prerelease == 'true' }}
     needs: [build, create-release-bundle]
-    runs-on: ubuntu-latest
-    steps:
-    - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-      with:
-        egress-policy: audit
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+    with:
+      jf-project: database
+      jf-bundle-name: aerospike-client-csharp
+      version: ${{ needs.create-release-bundle.outputs.bundle-version }}
+      target-stage: DEV
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
 
-    - name: Setup JFrog CLI
-      uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
-      env:
-        JF_URL: https://artifact.aerospike.io
-        JF_PROJECT: database
-      with:
-        oidc-provider-name: gh-aerospike
-        oidc-audience: aerospike
-
-    - name: Promote release bundle to DEV
-      uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
-      with:
-        bundle-name: aerospike-client-csharp
-        version: ${{ needs.build.outputs.version }}
-        environment: DEV
-        jf-project: database
-
-    - name: Promote release bundle to TEST
-      uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
-      with:
-        bundle-name: aerospike-client-csharp
-        version: ${{ needs.build.outputs.version }}
-        environment: TEST
-        jf-project: database
-
-    - name: Summary
-      run: |
-        echo "## Release Bundle Promoted" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "- **Bundle:** aerospike-client-csharp" >> $GITHUB_STEP_SUMMARY
-        echo "- **Version:** ${{ needs.build.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-        echo "- **Environments:** DEV → TEST" >> $GITHUB_STEP_SUMMARY
-        if [ "${{ needs.build.outputs.is-ci-prerelease }}" = "true" ]; then
-          echo "- **Note:** CI prerelease — do not promote above TEST" >> $GITHUB_STEP_SUMMARY
-        fi
+  # promote-dev is skipped for release candidates. A skipped promote-dev must
+  # not skip this job, but a failed one must. CI prereleases: do not promote
+  # above TEST.
+  promote-test:
+    if: ${{ !cancelled() && !failure() && needs.build.outputs.should-deploy == 'true' }}
+    needs: [build, create-release-bundle, promote-dev]
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+    with:
+      jf-project: database
+      jf-bundle-name: aerospike-client-csharp
+      version: ${{ needs.create-release-bundle.outputs.bundle-version }}
+      target-stage: TEST
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
+      supersede: ${{ github.event_name == 'workflow_dispatch' && inputs.supersede-reason != '' }}
+      supersede-reason: ${{ inputs.supersede-reason || '' }}
+      # Supersede requires an environment with required reviewers.
+      gh-environment: ${{ github.event_name == 'workflow_dispatch' && inputs.supersede-reason != '' && 'jfrog-supersede' || '' }}
