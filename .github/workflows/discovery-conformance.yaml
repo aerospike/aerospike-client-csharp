@@ -105,7 +105,7 @@ jobs:
 
       - name: Collect conformance report
         if: ${{ always() }}
-        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@723d82c72c729f6a936426c4c72f189e4849d7e6 # main
+        uses: aerospike/aerospike-client-conformance/.github/actions/collect-conformance-report@64965257a0170345f405c2f3377ea816248d19f6 # main
         with:
           reports-directory: TestResults
           fixtures-directory: ${{ github.workspace }}/conformance-fixtures
