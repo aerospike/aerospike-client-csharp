@@ -46,6 +46,14 @@ namespace Aerospike.Test
 			Role.WriteMasked
 		};
 
+		// Present only when the server is started with "--preview backup-restore" (8.2.1+)
+		// or when the feature is GA in a later release.
+		private static readonly List<string> BackupRestoreRoles = new()
+		{
+			Role.BackupAdmin,
+			Role.RestoreAdmin
+		};
+
 		[ClassInitialize]
 		public static void Setup(TestContext testContext)
 		{
@@ -82,7 +90,8 @@ namespace Aerospike.Test
 			{
 				if (e.Result == ResultCode.SECURITY_NOT_ENABLED ||
 					e.Result == ResultCode.SECURITY_NOT_SUPPORTED ||
-					e.Result == ResultCode.NOT_AUTHENTICATED)
+					e.Result == ResultCode.NOT_AUTHENTICATED ||
+					e.Result == ResultCode.ROLE_VIOLATION)
 				{
 					securityEnabled = false;
 				}
@@ -93,18 +102,26 @@ namespace Aerospike.Test
 			}
 		}
 
-		[TestMethod]
-		public void TestQueryRolesAll()
+		private static void RequireSecurityAdmin()
 		{
 			if (!credentialsProvided)
 			{
 				Assert.Inconclusive("Skipping test: Credentials not provided");
 			}
 
+			// Cloud omits sys-admin / user-admin (or returns ROLE_VIOLATION for QueryRoles).
+			Suite.RequireFullSecurityAdmin();
+
 			if (!securityEnabled)
 			{
 				Assert.Inconclusive("Skipping test: Security is not enabled on the server");
 			}
+		}
+
+		[TestMethod]
+		public void TestQueryRolesAll()
+		{
+			RequireSecurityAdmin();
 
 			AdminPolicy policy = new();
 			List<Role> roles = client.QueryRoles(policy);
@@ -114,15 +131,7 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void TestPreVersion8_1_1_Roles()
 		{
-			if (!credentialsProvided)
-			{
-				Assert.Inconclusive("Skipping test: Credentials not provided");
-			}
-
-			if (!securityEnabled)
-			{
-				Assert.Inconclusive("Skipping test: Security is not enabled on the server");
-			}
+			RequireSecurityAdmin();
 
 			if (serverVersion == null || serverVersion >= Node.SERVER_VERSION_8_1_1)
 			{
@@ -158,15 +167,7 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void TestVersion8_1_1_AndAbove_Roles()
 		{
-			if (!credentialsProvided)
-			{
-				Assert.Inconclusive("Skipping test: Credentials not provided");
-			}
-
-			if (!securityEnabled)
-			{
-				Assert.Inconclusive("Skipping test: Security is not enabled on the server");
-			}
+			RequireSecurityAdmin();
 
 			if (serverVersion == null || serverVersion < Node.SERVER_VERSION_8_1_1)
 			{
@@ -201,15 +202,7 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void TestRolesByServerVersion()
 		{
-			if (!credentialsProvided)
-			{
-				Assert.Inconclusive("Skipping test: Credentials not provided");
-			}
-
-			if (!securityEnabled)
-			{
-				Assert.Inconclusive("Skipping test: Security is not enabled on the server");
-			}
+			RequireSecurityAdmin();
 
 			AdminPolicy policy = new();
 			List<Role> roles = client.QueryRoles(policy);
@@ -252,15 +245,7 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void TestPredefinedRoles()
 		{
-			if (!credentialsProvided)
-			{
-				Assert.Inconclusive("Skipping test: Credentials not provided");
-			}
-
-			if (!securityEnabled)
-			{
-				Assert.Inconclusive("Skipping test: Security is not enabled on the server");
-			}
+			RequireSecurityAdmin();
 
 			AdminPolicy policy = new();
 			List<Role> roles = client.QueryRoles(policy);
@@ -269,7 +254,8 @@ namespace Aerospike.Test
 			// Verify predefined roles are marked as predefined
 			foreach (Role role in roles)
 			{
-				if (BaseRoles.Contains(role.name) || MaskingRoles.Contains(role.name))
+				if (BaseRoles.Contains(role.name) || MaskingRoles.Contains(role.name)
+					|| BackupRestoreRoles.Contains(role.name))
 				{
 					Assert.IsTrue(role.isPredefined(),
 						$"Role '{role.name}' should be marked as predefined");

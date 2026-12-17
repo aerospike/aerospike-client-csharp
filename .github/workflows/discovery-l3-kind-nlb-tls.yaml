@@ -1,0 +1,39 @@
+name: Discovery L3 kind (nlb-tls)
+
+# Runs the nlb-tls profile of l3-kind in aerospike-client-conformance against this
+# commit through the L5 driver. Each l3-kind profile has its own workflow
+# because l3-kind.yaml names its results artifact after the run alone. The
+# job needs the Enterprise feature key (AES_FEATURES_CONF), so it skips on fork
+# and Dependabot pull requests.
+
+permissions:
+  contents: read
+  id-token: write
+
+on:
+  pull_request:
+    branches:
+      - stage
+    types:
+      - opened
+      - reopened
+      - synchronize
+  push:
+    branches:
+      - stage
+  workflow_dispatch:
+
+jobs:
+  l3-kind:
+    name: L3 kind (nlb-tls)
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@723d82c72c729f6a936426c4c72f189e4849d7e6 # main
+    with:
+      client-repository: ${{ github.repository }}
+      commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      manifest: AerospikeTest/discovery/l5-aws.manifest
+      profile: nlb-tls
+      ako-version: 4.8.0-dev1
+      conformance-ref: 723d82c72c729f6a936426c4c72f189e4849d7e6
+    secrets:
+      FEATURES_CONF: ${{ secrets.AES_FEATURES_CONF }}

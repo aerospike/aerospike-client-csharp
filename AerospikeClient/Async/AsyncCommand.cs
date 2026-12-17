@@ -47,6 +47,11 @@ namespace Aerospike.Client
 		protected internal int dataLength;
 		private int iteration;
 		protected internal int commandSentCounter;
+		/// <summary>
+		/// Value of <see cref="commandSentCounter"/> immediately before the last
+		/// <see cref="SendComplete"/> increment. Used to rewind in-doubt like SyncCommand.
+		/// </summary>
+		private int commandSentCounterBeforeSend;
 		private volatile int state;
 		private volatile bool eventReceived;
 		private bool compressed;
@@ -87,6 +92,7 @@ namespace Aerospike.Client
 			this.ns = ns;
 			this.collectCommandMetrics = collectCommandMetrics;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			this.vectorSupported = cluster.hasVector;
 		}
 
 		/// <summary>
@@ -101,6 +107,7 @@ namespace Aerospike.Client
 			this.ns = ns;
 			this.collectCommandMetrics = true;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			this.vectorSupported = cluster.hasVector;
 		}
 
 		/// <summary>
@@ -125,6 +132,9 @@ namespace Aerospike.Client
 			this.collectCommandMetrics = other.collectCommandMetrics;
 			this.apiMetricsContext = other.apiMetricsContext;
 			this.metricsNamespaces = other.metricsNamespaces;
+			// Match counter so a pre-send ConnectionFailed on the retry cannot rewind prior sends.
+			this.commandSentCounterBeforeSend = other.commandSentCounter;
+			this.vectorSupported = other.vectorSupported;
 		}
 
 		internal void SetApiMetricsContext(MetricsCallContext context)
@@ -471,6 +481,7 @@ namespace Aerospike.Client
 
 		public void SendComplete()
 		{
+			commandSentCounterBeforeSend = commandSentCounter;
 			commandSentCounter++;
 
 			if (socketTimeout > 0)
@@ -725,6 +736,10 @@ namespace Aerospike.Client
 
 		private void ConnectionFailed(AerospikeException ae)
 		{
+			// TLS 1.3 client-cert rejection surfaces as a first-read failure after send on a
+			// brand-new connection. That write never reached the server — omit it from in-doubt.
+			OmitTlsFirstReadSendFromInDoubt(ae);
+
 			if (ShouldRetry())
 			{
 				int status = Interlocked.CompareExchange(ref state, RETRY, IN_PROGRESS);
@@ -760,6 +775,19 @@ namespace Aerospike.Client
 				{
 					AlreadyCompleted(status);
 				}
+			}
+		}
+
+		/// <summary>
+		/// If the current connection is TLS and has never received application data, the last
+		/// send did not reach the server (e.g. TLS 1.3 certificate alert). Rewind
+		/// <see cref="commandSentCounter"/> to its pre-send value so in-doubt stays clear.
+		/// </summary>
+		private void OmitTlsFirstReadSendFromInDoubt(Exception e)
+		{
+			if (conn != null && conn.IsTlsFirstReadConnectionFailure(e))
+			{
+				commandSentCounter = commandSentCounterBeforeSend;
 			}
 		}
 

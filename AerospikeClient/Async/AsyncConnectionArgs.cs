@@ -179,6 +179,8 @@ namespace Aerospike.Client
 					progress.OnBytesReceived(received);
 				}
 
+				MarkEverReceived();
+
 				if (received < args.Count)
 				{
 					args.SetBuffer(args.Offset + received, args.Count - received);

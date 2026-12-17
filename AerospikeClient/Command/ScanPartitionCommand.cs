@@ -56,7 +56,7 @@ namespace Aerospike.Client
 			}
 			catch (AerospikeException ae)
 			{
-				if (!tracker.ShouldRetry(nodePartitions, ae))
+				if (!tracker.ShouldRetry(nodePartitions, ae, commandSentCounter))
 				{
 					throw;
 				}

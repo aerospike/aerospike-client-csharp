@@ -65,7 +65,7 @@ public sealed class Connect : SyncExample
 		// TlsPolicy also accepts its settings as strings, which suits configuration
 		// files. This overload loads the certificate file without a password.
 		TlsPolicy configuredTlsPolicy = new(
-			protocolString: "Tls12",
+			protocolString: "Tls12,Tls13",
 			revokeString: null,
 			clientCertificateFile: null,
 			forLoginOnly: false);

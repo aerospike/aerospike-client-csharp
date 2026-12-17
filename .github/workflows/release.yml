@@ -9,6 +9,17 @@ run-name: Tag release and generate API docs
 # higher envs via JFrog/devops) → merge stage→master → tag clean X.Y.Z →
 # then open a Bump version PR for the next clean cycle base.
 # Only clean X.Y.Z is tagged; -ci. and other SemVer previews are refused.
+#
+# Re-running after a failure:
+# - "Re-run failed jobs" uses the workflow file from the original run, so a
+#   fix to this file does not apply to it.
+# - workflow_dispatch (from master) runs the latest workflow file and re-runs
+#   every job. The tag job skips when the tag already points at the release
+#   target, so this is safe after a tag has been pushed. It still fails if the
+#   tag points at a different commit, unless retag is set.
+# - retag (workflow_dispatch only) moves an existing tag to the release target.
+#   Use it only when that version never shipped (for example, it never reached
+#   NuGet) and the release was re-cut from a later commit.
 permissions:
   contents: read
 
@@ -16,6 +27,12 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      retag:
+        type: boolean
+        required: false
+        default: false
+        description: Move an existing vX.Y.Z tag to the release target. Only for a version that never shipped.
 
 jobs:
   resolve-release:
@@ -25,7 +42,7 @@ jobs:
       version: ${{ steps.get-version.outputs.version }}
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -67,30 +84,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ needs.resolve-release.outputs.target-sha }}
-    - name: Setup .NET
-      uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-      with:
-        dotnet-version: 8.0.x
-    - name: Install DocFX
-      run: dotnet tool install -g docfx
-    - name: Build project (for XML docs)
-      run: dotnet build AerospikeClient/AerospikeClient.csproj --configuration Release
-    - name: Set doc footer with version and commit
-      run: |
-        VERSION=$(echo "${{ needs.resolve-release.outputs.version }}" | sed 's/-[0-9]*$//')
-        FOOTER="Aerospike C# Client v${VERSION} &#8226; ${{ needs.resolve-release.outputs.target-sha }} &#8226; Copyright 2012-2026 Aerospike, Inc."
-        jq --arg footer "$FOOTER" '.build.globalMetadata._appFooter = $footer' docfx.json > docfx.tmp && mv docfx.tmp docfx.json
     - name: Generate API documentation
-      run: docfx docfx.json
+      uses: ./.github/actions/api-docs
+      with:
+        footer: "Aerospike C# Client v${{ needs.resolve-release.outputs.version }} &#8226; ${{ needs.resolve-release.outputs.target-sha }} &#8226; Copyright 2012-2026 Aerospike, Inc."
     - name: Upload API docs artifact
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: api-docs-${{ needs.resolve-release.outputs.version }}
         path: _site
@@ -110,7 +116,7 @@ jobs:
       contents: write
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -123,21 +129,31 @@ jobs:
       env:
         VERSION: ${{ needs.resolve-release.outputs.version }}
         TARGET_SHA: ${{ needs.resolve-release.outputs.target-sha }}
+        RETAG: ${{ github.event_name == 'workflow_dispatch' && inputs.retag }}
       run: |
         set -euo pipefail
         tag="v${VERSION}"
+        force=()
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
-        if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-          echo "::error::Tag ${tag} already exists. Did you forget to bump the version?"
-          exit 1
-        fi
         if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
           echo "::error::Refusing to create tag for non-GA version '${VERSION}'. Expected clean X.Y.Z."
           exit 1
         fi
-        git tag -a "${tag}" -m "Release ${tag}" "${TARGET_SHA}"
-        git push origin "${tag}"
+        if existing=$(git rev-parse -q --verify "refs/tags/${tag}^{commit}"); then
+          if [ "$existing" = "$TARGET_SHA" ]; then
+            echo "::notice::Tag ${tag} already points at ${TARGET_SHA}. Nothing to do."
+            exit 0
+          fi
+          if [ "$RETAG" != "true" ]; then
+            echo "::error::Tag ${tag} already exists at ${existing}, not ${TARGET_SHA}. Did you forget to bump the version? To move it (only if ${VERSION} never shipped), run this workflow from master with retag."
+            exit 1
+          fi
+          echo "::warning::Moving tag ${tag} from ${existing} to ${TARGET_SHA}."
+          force=(--force)
+        fi
+        git tag -a "${force[@]}" "${tag}" -m "Release ${tag}" "${TARGET_SHA}"
+        git push "${force[@]}" origin "refs/tags/${tag}"
         echo "Tagged ${TARGET_SHA} as ${tag}"
 
     - name: Summary

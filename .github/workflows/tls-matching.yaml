@@ -1,0 +1,79 @@
+name: TLS certificate matching
+
+on:
+  workflow_call:
+    inputs:
+      server-container-repo:
+        description: Aerospike Enterprise image repository path
+        type: string
+        required: true
+      server-tag:
+        description: Aerospike Enterprise image tag
+        type: string
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  tls-matching:
+    name: cases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Checkout conformance fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aerospike/aerospike-client-conformance
+          ref: f66304f36d1cded608e4d6c199622266e2db1dc3 # main, fixture set 1.1.0
+          path: conformance-fixtures
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML for fixture loading
+        run: pip install --quiet pyyaml
+
+      # Match discovery-l2: hard-coded OIDC provider/audience (JFROG_OIDC_* secrets are unset here).
+      - name: Set up JFrog CLI
+        id: jf
+        uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
+        env:
+          JF_URL: https://aerospike.jfrog.io
+        with:
+          oidc-provider-name: gh-aerospike
+          oidc-audience: aerospike
+
+      - name: Docker login
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: aerospike.jfrog.io
+          username: ${{ steps.jf.outputs.oidc-user }}
+          password: ${{ steps.jf.outputs.oidc-token }}
+
+      - name: Run TLS certificate matching
+        env:
+          AEROSPIKE_IMAGE: aerospike.jfrog.io/${{ inputs.server-container-repo }}:${{ inputs.server-tag }}
+          AEROSPIKE_FEATURES_CONTENT: ${{ secrets.AES_FEATURES_CONF }}
+          FIXTURES_DIRECTORY: ${{ github.workspace }}/conformance-fixtures
+          DECLARATIONS_FILE: AerospikeTest/conformance/csharp-declared.yaml
+        run: |
+          set -euo pipefail
+          if [[ -z "${AEROSPIKE_FEATURES_CONTENT}" ]]; then
+            echo "::error::AES_FEATURES_CONF is required to run TLS certificate matching."
+            exit 1
+          fi
+          docker pull "${AEROSPIKE_IMAGE}"
+          bash AerospikeTest/tls/run_tls_matching.sh

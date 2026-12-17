@@ -9,6 +9,8 @@ project.lock.json
 *.suo
 *.nupkg
 TestResults/
+conformance-fixtures/
+_conformance_tmp/
 .vscode
 coverage/
 .config
@@ -20,6 +22,7 @@ tools/
 # DocFX generated output
 _site/
 api/
+docfx.log
 
 # Metrics logs emitted by examples and tests
 metrics-*.log

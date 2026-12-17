@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2024 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -32,11 +32,13 @@ namespace Aerospike.Client
 		/// Multiple protocols can be specified.  Example:
 		/// <code>
 		/// TlsPolicy policy = new TlsPolicy();
-		/// policy.protocols = SslProtocols.Tls | SslProtocols.Tls11 | SslProtocols.Tls12;
+		/// policy.protocols = SslProtocols.Tls12 | SslProtocols.Tls13;
 		/// </code>
-		/// Default: SslProtocols.Tls12 
+		/// Default: <see cref="SslProtocols.Tls12"/> | <see cref="SslProtocols.Tls13"/>.
+		/// Each connection uses the highest version both sides allow. Platforms without TLS 1.3
+		/// (macOS; Windows before Windows 11 / Server 2022) still connect over TLS 1.2.
 		/// </summary>
-		public SslProtocols protocols = SslProtocols.Tls12;
+		public SslProtocols protocols = SslProtocols.Tls12 | SslProtocols.Tls13;
 
 		/// <summary>
 		/// Reject server certificates whose serial numbers match a serial number in this array.
@@ -61,6 +63,15 @@ namespace Aerospike.Client
 		public bool forLoginOnly;
 
 		/// <summary>
+		/// Optional certificate chain policy for SslStream authentication (for example
+		/// <see cref="X509ChainTrustMode.CustomRootTrust"/> with a private CA). When set, used as
+		/// <c>SslClientAuthenticationOptions.CertificateChainPolicy</c>. Same role as Java
+		/// <c>TlsPolicy.context</c> with a custom TrustManager.
+		/// <para>Default: null (operating system trust store)</para>
+		/// </summary>
+		public X509ChainPolicy certificateChainPolicy;
+
+		/// <summary>
 		/// Default constructor.
 		/// </summary>
 		public TlsPolicy()
@@ -76,6 +87,7 @@ namespace Aerospike.Client
 			this.revokeCertificates = other.revokeCertificates;
 			this.clientCertificates = other.clientCertificates;
 			this.forLoginOnly = other.forLoginOnly;
+			this.certificateChainPolicy = other.certificateChainPolicy;
 		}
 
 		/// <summary>

@@ -22,6 +22,30 @@ namespace Aerospike.Client
 	public sealed class ResultCode
 	{
 		/// <summary>
+		/// A node has no alternate-access-address while <c>useServicesAlternate</c> is true.
+		/// Value: -28
+		/// </summary>
+		public const int ALTERNATE_ADDRESS_MISSING = -28;
+
+		/// <summary>
+		/// Seed candidate provider failed at client initialization and no seed host is left to try.
+		/// Value: -27
+		/// </summary>
+		public const int SEED_DISCOVERY_FAILED = -27;
+
+		/// <summary>
+		/// Address translator translated two nodes to the same host and port.
+		/// Value: -26
+		/// </summary>
+		public const int TRANSLATION_COLLISION = -26;
+
+		/// <summary>
+		/// Address translator has no mapping for a server advertised address and the miss mode is strict.
+		/// Value: -25
+		/// </summary>
+		public const int TRANSLATION_MISS = -25;
+
+		/// <summary>
 		/// Transaction commit called, but the transaction was already aborted.
 		/// Value: -19
 		/// </summary>
@@ -106,7 +130,9 @@ namespace Aerospike.Client
 		public const int INVALID_NODE_ERROR = -3;
 
 		/// <summary>
-		/// Client parse error.
+		/// Invalid client API parameter or client parse error.
+		/// Used for Top-K / vector checks made before anything is sent;
+		/// server rejections keep <see cref="PARAMETER_ERROR"/> (4).
 		/// Value: -2
 		/// </summary>
 		public const int PARSE_ERROR = -2;
@@ -254,6 +280,11 @@ namespace Aerospike.Client
 		/// <summary>
 		/// Operation not allowed at this time.
 		/// Value: 22
+		/// <para>
+		/// Also returned when a Top-K / order-by query is refused because the node is at
+		/// <c>order-by-jobs-limit</c>. The client does not retry that refusal; the
+		/// application may retry later.
+		/// </para>
 		/// </summary>
 		public const int FAIL_FORBIDDEN = 22;
 
@@ -581,8 +612,14 @@ namespace Aerospike.Client
 		public const int QUERY_QUEUEFULL = 211;
 
 		/// <summary>
-		/// Secondary index query timed out on server.
+		/// Query timed out on the server.
 		/// Value: 212
+		/// <para>
+		/// Used by query-run-time guardrails (<c>query-max-run-time-ms</c>) for Top-K and
+		/// long queries. Partition trackers do not retry this code (unlike
+		/// <see cref="TIMEOUT"/> on non–Top-K queries), so the error reaches the application
+		/// without re-scanning timed-out nodes.
+		/// </para>
 		/// </summary>
 		public const int QUERY_TIMEOUT = 212;
 
@@ -623,6 +660,18 @@ namespace Aerospike.Client
 		{
 			switch (resultCode)
 			{
+				case ALTERNATE_ADDRESS_MISSING:
+					return "Alternate address missing";
+
+				case SEED_DISCOVERY_FAILED:
+					return "Seed discovery failed";
+
+				case TRANSLATION_COLLISION:
+					return "Address translation collision";
+
+				case TRANSLATION_MISS:
+					return "Address translation miss";
+
 				case TXN_ALREADY_ABORTED:
 					return "Transaction already aborted";
 

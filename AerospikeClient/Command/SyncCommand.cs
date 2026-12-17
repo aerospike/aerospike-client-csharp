@@ -59,6 +59,7 @@ namespace Aerospike.Client
 			this.ns = ns;
 			this.collectCommandMetrics = collectCommandMetrics;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			this.vectorSupported = cluster.hasVector;
 		}
 
 		/// <summary>
@@ -73,6 +74,7 @@ namespace Aerospike.Client
 			this.ns = ns;
 			this.collectCommandMetrics = true;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			this.vectorSupported = cluster.hasVector;
 		}
 
 		internal void SetApiMetricsContext(MetricsCallContext context)
@@ -121,18 +123,29 @@ namespace Aerospike.Client
 			bool metricsEnabled = cluster.MetricsOperationalEnabled;
 			LatencyType latencyType = metricsEnabled ? GetLatencyType() : LatencyType.NONE;
 			bool isClientTimeout;
+			bool staleRetry = false;
+			long attemptBytesOut = 0;
+			long staleBytesOut = 0;
 
 			// Execute command until successful, timed out or maximum iterations have been reached.
 			while (true)
 			{
 				commandMetricsClientTimeout = false;
 				commandMetricsAttempt = null;
+				attemptBytesOut = 0;
 
 				try
 				{
 					node = GetNode();
 					commandMetricsNode = node;
 					commandMetricsAttempt = commandMetrics.BeginAttempt();
+
+					if (staleBytesOut > 0)
+					{
+						// A stale-connection retry is not a new attempt. Keep the bytes of the dropped send.
+						commandMetricsAttempt?.AddBytes(0, staleBytesOut);
+						staleBytesOut = 0;
+					}
 				}
 				catch (AerospikeException ae)
 				{
@@ -145,10 +158,10 @@ namespace Aerospike.Client
 				try
 				{
 					node.ValidateErrorCount();
-					Connection conn = node.GetConnection(
-						socketTimeout,
-						policy.TimeoutDelay,
-						ns);
+					Connection conn = staleRetry ?
+						node.GetNewConnection(socketTimeout, policy.TimeoutDelay, ns) :
+						node.GetConnection(socketTimeout, policy.TimeoutDelay, ns);
+					int sentCounter = commandSentCounter;
 
 					try
 					{
@@ -160,6 +173,7 @@ namespace Aerospike.Client
 						commandSentCounter++;
 
 						commandMetricsAttempt?.AddBytes(0, dataOffset);
+						attemptBytesOut = dataOffset;
 
 						// Parse results.
 						ParseResult(node, conn);
@@ -225,7 +239,8 @@ namespace Aerospike.Client
 						else
 						{
 							cluster.RecordImmediateTimeout();
-							node.CloseConnection(conn);
+							// Match Java closeConnection: count toward maxErrorRate (CloseConnection alone does not).
+							node.CloseConnectionOnError(conn);
 						}
 						exception = new AerospikeException.Timeout(policy, true);
 						isClientTimeout = true;
@@ -233,6 +248,23 @@ namespace Aerospike.Client
 					}
 					catch (SocketException se)
 					{
+						if (!staleRetry && IsStaleConnection(se, commandSentCounter != sentCounter) &&
+							node.CloseStaleConnection(conn))
+						{
+							// Pooled socket was already closed by the peer. Same attempt on a new connection.
+							staleRetry = true;
+							staleBytesOut += attemptBytesOut;
+							continue;
+						}
+
+						// TLS 1.3 can reject a client cert with an alert on the first read of a new
+						// connection after the handshake already succeeded. That send never reached
+						// the server — do not count it toward in-doubt.
+						if (conn.IsTlsFirstReadConnectionFailure(se))
+						{
+							commandSentCounter = sentCounter;
+						}
+
 						// Socket errors are considered temporary anomalies.
 						// Retry after closing connection.
 						node.CloseConnectionOnError(conn);
@@ -252,12 +284,38 @@ namespace Aerospike.Client
 					}
 					catch (IOException ioe)
 					{
-						// IO errors are considered temporary anomalies.  Retry.
-						// Log.info("IOException: " + tranId + ',' + node + ',' + sequence + ',' + iteration);
-						node.CloseConnection(conn);
-						exception = new AerospikeException.Connection(ioe);
-						isClientTimeout = false;
-						commandMetricsClientTimeout = false;
+						if (!staleRetry && IsStaleConnection(ioe, commandSentCounter != sentCounter) &&
+							node.CloseStaleConnection(conn))
+						{
+							staleRetry = true;
+							staleBytesOut += attemptBytesOut;
+							continue;
+						}
+
+						if (conn.IsTlsFirstReadConnectionFailure(ioe))
+						{
+							commandSentCounter = sentCounter;
+						}
+
+						// On Linux, a receive timeout is often IOException wrapping SocketException
+						// TimedOut (Windows raises SocketException directly). Treat that as a client
+						// timeout so retries, error-rate, and the thrown exception match SocketException.
+						if (Connection.IsSocketTimeout(ioe))
+						{
+							node.CloseConnectionOnError(conn);
+							exception = new AerospikeException.Timeout(policy, true);
+							isClientTimeout = true;
+							commandMetricsClientTimeout = true;
+						}
+						else
+						{
+							// IO errors are considered temporary anomalies.  Retry.
+							// Log.info("IOException: " + tranId + ',' + node + ',' + sequence + ',' + iteration);
+							node.CloseConnection(conn);
+							exception = new AerospikeException.Connection(ioe);
+							isClientTimeout = false;
+							commandMetricsClientTimeout = false;
+						}
 					}
 					catch (Exception)
 					{
@@ -290,11 +348,21 @@ namespace Aerospike.Client
 				}
 				catch (IOException ioe)
 				{
-					// IO errors are considered temporary anomalies.  Retry.
-					// Log.info("IOException: " + tranId + ',' + node + ',' + sequence + ',' + iteration);
-					exception = new AerospikeException.Connection(ioe);
-					isClientTimeout = false;
-					commandMetricsClientTimeout = false;
+					// Same Linux receive-timeout shape as the inner IOException handler.
+					if (Connection.IsSocketTimeout(ioe))
+					{
+						exception = new AerospikeException.Timeout(policy, true);
+						isClientTimeout = true;
+						commandMetricsClientTimeout = true;
+					}
+					else
+					{
+						// IO errors are considered temporary anomalies.  Retry.
+						// Log.info("IOException: " + tranId + ',' + node + ',' + sequence + ',' + iteration);
+						exception = new AerospikeException.Connection(ioe);
+						isClientTimeout = false;
+						commandMetricsClientTimeout = false;
+					}
 				}
 				catch (Connection.ReadTimeout)
 				{
@@ -374,6 +442,7 @@ namespace Aerospike.Client
 				}
 
 				iteration++;
+				staleRetry = false;
 
 				if (!PrepareRetry(isClientTimeout || exception.Result != ResultCode.SERVER_NOT_AVAILABLE))
 				{
@@ -626,6 +695,53 @@ namespace Aerospike.Client
 		protected internal virtual bool IsWrite()
 		{
 			return false;
+		}
+
+		/// <summary>
+		/// True when a pooled connection failed before any response was read (or a write failed to
+		/// send), so the same attempt can run on a fresh connection without consuming a retry.
+		/// </summary>
+		private bool IsStaleConnection(Exception e, bool sent)
+		{
+			if (sent && (IsWrite() || !IsConnectionReset(e)))
+			{
+				return false;
+			}
+
+			if (totalTimeout > 0)
+			{
+				long remaining = (long)deadline.Subtract(DateTime.UtcNow).TotalMilliseconds;
+
+				if (remaining <= 0)
+				{
+					return false;
+				}
+
+				if (remaining < totalTimeout)
+				{
+					totalTimeout = (int)remaining;
+
+					if (socketTimeout > totalTimeout)
+					{
+						socketTimeout = totalTimeout;
+					}
+				}
+			}
+
+			return true;
+		}
+
+		private static bool IsConnectionReset(Exception e)
+		{
+			if (e is SocketException se)
+			{
+				return se.SocketErrorCode == SocketError.ConnectionReset ||
+					se.SocketErrorCode == SocketError.ConnectionAborted ||
+					se.SocketErrorCode == SocketError.Shutdown;
+			}
+
+			string message = e.Message;
+			return message != null && message.Contains("reset", StringComparison.OrdinalIgnoreCase);
 		}
 
 		protected virtual bool IsSingle()

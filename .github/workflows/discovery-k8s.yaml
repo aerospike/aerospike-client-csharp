@@ -1,0 +1,131 @@
+name: Discovery L3 K8s run
+
+# Kind plus AKO takes several minutes, so L3 runs as its own workflow. The job
+# needs the Enterprise feature key (AES_FEATURES_CONF). Fork and Dependabot pull
+# requests do not receive those secrets, so those jobs are skipped.
+#
+# setup-kind-ako writes the endpoint hostname into the runner hosts file, aimed
+# at the kind node. Tests run on the runner with dotnet, like the Java client.
+#
+# The l3-tls job builds the same cluster at two pods and runs enable-l3-tls.sh,
+# which serves TLS from a secret with a certificate for the cluster tls-name,
+# before TestK8sTlsName.
+
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+
+on:
+  pull_request:
+    branches:
+      - stage
+    types:
+      - opened
+      - reopened
+      - synchronize
+  push:
+    branches:
+      - stage
+  workflow_dispatch:
+
+jobs:
+  l3:
+    name: L3 discovery (k8s)
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Require the Enterprise feature key
+        env:
+          FEATURES: ${{ secrets.AES_FEATURES_CONF }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${FEATURES}" ]]; then
+            echo "::error::AES_FEATURES_CONF is required to start the Enterprise cluster. L3 does not run on fork or Dependabot pull requests."
+            exit 1
+          fi
+
+      - name: Setup kind and AKO
+        id: kind-ako
+        uses: aerospike/shared-workflows/.github/actions/setup-kind-ako@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+        with:
+          features-content: ${{ secrets.AES_FEATURES_CONF }}
+
+      - name: Run L3 discovery suite
+        env:
+          DISCOVERY_ENDPOINT_HOSTNAME: ${{ steps.kind-ako.outputs.endpoint-hostname }}
+          DISCOVERY_INGRESS_PORTS: ${{ steps.kind-ako.outputs.ingress-ports }}
+          DISCOVERY_SERVICE_NODE_PORTS: ${{ steps.kind-ako.outputs.service-node-ports }}
+          DISCOVERY_KUBECONFIG: ${{ steps.kind-ako.outputs.kubeconfig }}
+          AEROSPIKE_ADMIN_PASSWORD: ${{ steps.kind-ako.outputs.admin-password }}
+        run: bash .github/discovery/run-l3-suite.sh
+
+      - name: Publish Test Results
+        if: ${{ always() && hashFiles('**/TestResults/**/*.trx') != '' }}
+        uses: EnricoMi/publish-unit-test-result-action@d0a4676d0e0b938bc201470d88276b7c74c712b3 # v2.24.0
+        with:
+          files: "**/TestResults/**/*.trx"
+          check_name: "L3 discovery (k8s)"
+
+  l3-tls:
+    name: L3 discovery (k8s, TLS)
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Require the Enterprise feature key
+        env:
+          FEATURES: ${{ secrets.AES_FEATURES_CONF }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${FEATURES}" ]]; then
+            echo "::error::AES_FEATURES_CONF is required to start the Enterprise cluster. L3 does not run on fork or Dependabot pull requests."
+            exit 1
+          fi
+
+      - name: Setup kind and AKO
+        id: kind-ako
+        uses: aerospike/shared-workflows/.github/actions/setup-kind-ako@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+        with:
+          features-content: ${{ secrets.AES_FEATURES_CONF }}
+          cluster-size: "2"
+
+      - name: Serve TLS on the AerospikeCluster
+        id: tls
+        env:
+          KUBECONFIG: ${{ steps.kind-ako.outputs.kubeconfig }}
+        run: bash .github/discovery/enable-l3-tls.sh
+
+      - name: Run L3 TLS suite
+        env:
+          DISCOVERY_ENDPOINT_HOSTNAME: ${{ steps.kind-ako.outputs.endpoint-hostname }}
+          DISCOVERY_INGRESS_PORTS: ${{ steps.kind-ako.outputs.ingress-ports }}
+          DISCOVERY_SERVICE_NODE_PORTS: ${{ steps.kind-ako.outputs.service-node-ports }}
+          DISCOVERY_KUBECONFIG: ${{ steps.kind-ako.outputs.kubeconfig }}
+          DISCOVERY_TLS_CA_FILE: ${{ steps.tls.outputs.ca-file }}
+          DISCOVERY_TLS_NAME: ${{ steps.tls.outputs.tls-name }}
+          L3_SUITE: FullyQualifiedName~TestK8sTlsName
+          AEROSPIKE_ADMIN_PASSWORD: ${{ steps.kind-ako.outputs.admin-password }}
+        run: bash .github/discovery/run-l3-suite.sh
+
+      - name: Publish Test Results
+        if: ${{ always() && hashFiles('**/TestResults/**/*.trx') != '' }}
+        uses: EnricoMi/publish-unit-test-result-action@d0a4676d0e0b938bc201470d88276b7c74c712b3 # v2.24.0
+        with:
+          files: "**/TestResults/**/*.trx"
+          check_name: "L3 discovery (k8s, TLS)"

@@ -1,5 +1,5 @@
 name: Build and test
-run-name: "${{ github.event_name == 'pull_request' && format('PR #{0}', github.event.pull_request.number) || (github.event_name == 'workflow_dispatch' && inputs.release-candidate && 'Release candidate') || (github.event_name == 'push' && 'Stage') || 'Dev' }} build (${{ inputs.server-tag || 'latest' }}, ${{ (inputs.server-type || 'aerospike-server-enterprise') == 'aerospike-server-enterprise' && 'enterprise' || 'community' }}, ${{ (inputs.server-type || 'aerospike-server-enterprise') == 'aerospike-server-enterprise' && (format('{0}', inputs.strong-consistency) == 'false' && 'AP' || 'SC') || 'AP' }}${{ (inputs.server-type || 'aerospike-server-enterprise') == 'aerospike-server-enterprise' && inputs.enable-tls && ', TLS' || '' }})"
+run-name: "${{ github.event_name == 'pull_request' && format('PR #{0}', github.event.pull_request.number) || (github.event_name == 'workflow_dispatch' && inputs.release-candidate && 'Release candidate') || (github.event_name == 'push' && 'Stage') || 'Dev' }} build (${{ inputs.server-tag || 'server matrix' }}${{ inputs.server-tag && format(', {0}', (inputs.server-type || 'aerospike-server-enterprise') == 'aerospike-server-enterprise' && 'enterprise' || 'community') || '' }})"
 
 permissions:
   # Required for OIDC token requests (used by JFrog/sign jobs)
@@ -17,7 +17,8 @@ permissions:
 #   push to stage     → prerelease: pack base-ci.N, sign/test, deploy to JFrog,
 #                       create release bundle, promote DEV then TEST
 #   workflow_dispatch → ad-hoc build; with release-candidate=true (from stage
-#                       only) packs the bare .csproj version and deploys
+#                       only) packs the bare .csproj version, deploys, and
+#                       promotes to TEST (DEV is skipped, see promote-dev)
 #
 # Cycle base in .csproj must stay clean X.Y.Z for automatic stage deploys.
 # CI appends -ci.{run_number} (and .{run_attempt} on re-runs). Do not hand-bump
@@ -26,6 +27,13 @@ permissions:
 #
 # release-candidate=true must be dispatched from the stage branch. Stage push
 # and RC deploys share a concurrency group so JFrog create/promote cannot race.
+#
+# Rebuilding a release candidate: each build gets its own release bundle
+# revision (<version>-<run_id>-<run_attempt>), but the artifact paths are the
+# same, so an earlier revision at TEST blocks the new one. Re-dispatch with
+# supersede-reason set to replace it. The promotion then waits for approval in
+# the jfrog-supersede environment. Versions already at PREVIEW, INTERNAL or
+# PROD cannot be superseded; ship a new version instead.
 on:
   pull_request:
     branches: [stage]
@@ -39,25 +47,31 @@ on:
         required: false
         default: false
         description: Pack .csproj Version as-is (GA or SemVer preview) and deploy to JFrog. Must run from stage. Do not use for ordinary builds.
+      supersede-reason:
+        type: string
+        required: false
+        default: ""
+        description: Release candidates only. Replace an earlier build of this version at TEST, for this reason. Needs approval in the jfrog-supersede environment.
       server-tag:
         type: string
         required: false
-        default: latest
-        description: Server docker image tag
+        default: ""
+        description: Optional override. Leave empty to use .github/test_servers.json matrix.
       server-type:
         type: string
         required: false
         default: aerospike-server-enterprise
+        description: Used only when server-tag override is set.
       strong-consistency:
         type: boolean
         required: false
         default: true
-        description: Enable strong consistency. Enterprise edition required.
+        description: Used only when server-tag override is set. Enterprise edition required.
       enable-tls:
         type: boolean
         required: false
         default: false
-        description: Enable TLS for server and test connections. Enterprise edition required.
+        description: Used only when server-tag override is set. Enterprise edition required.
 
 # Queue stage push + RC deploys so JFrog bundle create/promote cannot overlap.
 # PR and ad-hoc (non-RC) runs use a unique group and do not block each other.
@@ -75,7 +89,7 @@ jobs:
       package-version: ${{ steps.resolve-version.outputs.package-version }}
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
@@ -90,8 +104,19 @@ jobs:
         REF: ${{ github.ref }}
         RUN_NUMBER: ${{ github.run_number }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
+        SUPERSEDE_REASON: ${{ inputs.supersede-reason }}
       run: |
         $ErrorActionPreference = 'Stop'
+        if (-not [string]::IsNullOrWhiteSpace($env:SUPERSEDE_REASON)) {
+          if ($env:RELEASE_CANDIDATE -ne 'true') {
+            Write-Error "supersede-reason is only used with release-candidate=true."
+            exit 1
+          }
+          if ($env:SUPERSEDE_REASON -match '[\r\n]') {
+            Write-Error "supersede-reason must be a single line."
+            exit 1
+          }
+        }
         [xml]$xml = Get-Content -Path AerospikeClient\AerospikeClient.csproj
         $base = ($xml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
         if (-not $base) {
@@ -170,7 +195,7 @@ jobs:
         "is-ci-prerelease=$isCiPrerelease" >> $env:GITHUB_OUTPUT
 
     - name: Setup .NET
-      uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
         dotnet-version: 8.0.x
 
@@ -204,10 +229,10 @@ jobs:
   sign:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
     needs: build
-    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-artifacts.yaml@0d843cff870d70ac527048ab0d006c7c301fbb2f # v4.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-artifacts.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       gh-unsigned-artifacts: AerospikeClient-${{ github.run_id }}
-      gh-workflows-ref: v4.1.0
+      gh-workflows-ref: v5.2.0
     secrets:
       gpg-private-key: ${{ secrets.GPG_SECRET_KEY }}
       gpg-public-key: ${{ secrets.GPG_PUBLIC_KEY }}
@@ -217,27 +242,23 @@ jobs:
       credential_id: ${{ secrets.CREDENTIAL_ID }}
       es-totp_secret: ${{ secrets.ES_TOTP_SECRET }}
 
-  test:
-    needs: build
+  # Load pinned GA tags from .github/test_servers.json
+  # workflow_dispatch can override with a single server-tag. Untrusted PRs
+  # (Dependabot/forks) are forced to community so they do not need EE secrets.
+  load-test-matrix:
     runs-on: ubuntu-latest
+    outputs:
+      servers: ${{ steps.servers.outputs.servers }}
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    # Resolve test inputs once so trusted PR/push runs (which have no `inputs.*`)
-    # behave the same as a workflow_dispatch run that accepts all defaults.
-    # Notes on the tricky cases:
-    #   • `format('{0}', inputs.X)` coerces null → '' for safe string compare,
-    #     avoiding GitHub's loose equality where `null == false` is true.
-    #   • Untrusted PRs (Dependabot/forks) use the community server so they do
-    #     not need enterprise features.conf secrets.
-    #   • Community server runs are always AP and non-TLS.
-    - name: Resolve test inputs
-      id: cfg
+    - name: Load PR/stage server matrix
+      id: servers
       shell: bash
       env:
         IN_SERVER_TAG: ${{ inputs.server-tag }}
@@ -246,65 +267,130 @@ jobs:
         IN_STRONG_CONSISTENCY: ${{ format('{0}', inputs.strong-consistency) }}
         IN_TRUSTED_SECRETS: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
       run: |
-        SERVER_TAG="${IN_SERVER_TAG:-latest}"
-        if [ "$IN_TRUSTED_SECRETS" = "true" ]; then
+        set -euo pipefail
+        if [ -n "${IN_SERVER_TAG:-}" ]; then
           SERVER_TYPE="${IN_SERVER_TYPE:-aerospike-server-enterprise}"
+          ENABLE_TLS="${IN_ENABLE_TLS:-false}"
+          if [ "$IN_STRONG_CONSISTENCY" = "false" ]; then SC=false; else SC=true; fi
+          if [ "$ENABLE_TLS" = "true" ]; then ENABLE_TLS=true; else ENABLE_TLS=false; fi
+          if [ "$SERVER_TYPE" != "aerospike-server-enterprise" ]; then
+            ENABLE_TLS=false
+            SC=false
+            REPO="database-docker-virtual/aerospike-server"
+          else
+            REPO="database-docker-virtual/aerospike-server-enterprise"
+          fi
+          servers=$(jq -cn \
+            --arg tag "$IN_SERVER_TAG" \
+            --arg type "$SERVER_TYPE" \
+            --arg repo "$REPO" \
+            --argjson tls "$ENABLE_TLS" \
+            --argjson sc "$SC" \
+            '[{
+              "server-tag": $tag,
+              "server-type": $type,
+              "server-container-repo": $repo,
+              "tls": $tls,
+              "security": false,
+              "strong-consistency": $sc
+            }]')
+        elif [ "$IN_TRUSTED_SECRETS" != "true" ]; then
+          # Fork/Dependabot: community only, reuse tags from the PR matrix file.
+          servers=$(jq -c '
+            [ .[]
+              | .["server-type"] = "aerospike-server"
+              | .["server-container-repo"] = "database-docker-virtual/aerospike-server"
+              | .tls = false
+              | .security = false
+              | .["strong-consistency"] = false
+            ]
+            | unique_by(.["server-tag"])
+          ' .github/test_servers.json)
         else
-          SERVER_TYPE="${IN_SERVER_TYPE:-aerospike-server}"
+          servers=$(jq -c '
+            [ .[]
+              | .["strong-consistency"] = (.["server-type"] == "aerospike-server-enterprise")
+            ]
+          ' .github/test_servers.json)
         fi
-        ENABLE_TLS="${IN_ENABLE_TLS:-false}"
-        # Default SC to '1' (enabled). Only flip to '0' when the dispatch input
-        # is explicitly false; null/empty (PR/push) keeps the default.
-        if [ "$IN_STRONG_CONSISTENCY" = "false" ]; then
-          SC="0"
-        else
-          SC="1"
+        if [ "$servers" = "[]" ] || [ -z "$servers" ]; then
+          echo "No PR/stage test servers configured" >&2
+          exit 1
         fi
-        if [ "$ENABLE_TLS" = "true" ]; then ENABLE_TLS="true"; else ENABLE_TLS="false"; fi
-        if [ "$SERVER_TYPE" != "aerospike-server-enterprise" ]; then
-          ENABLE_TLS="false"
-          SC="0"
-        fi
-        {
-          echo "server-tag=$SERVER_TAG"
-          echo "server-type=$SERVER_TYPE"
-          echo "enable-tls=$ENABLE_TLS"
-          echo "strong-consistency=$SC"
-          echo "is-enterprise=$([ "$SERVER_TYPE" = "aerospike-server-enterprise" ] && echo true || echo false)"
-        } >> "$GITHUB_OUTPUT"
+        echo "servers=$servers" >> "$GITHUB_OUTPUT"
+        echo "Server matrix: $servers"
+
+  test:
+    needs: [build, load-test-matrix]
+    strategy:
+      fail-fast: false
+      matrix:
+        server: ${{ fromJson(needs.load-test-matrix.outputs.servers) }}
+    name: test-${{ matrix.server.server-tag }}-${{ matrix.server.server-type }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      with:
+        egress-policy: audit
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Test
       uses: ./.github/actions/test
       with:
-        server-tag: ${{ steps.cfg.outputs.server-tag }}
-        server-type: ${{ steps.cfg.outputs.server-type }}
-        enable-tls: ${{ steps.cfg.outputs.enable-tls }}
-        strong-consistency: ${{ steps.cfg.outputs.strong-consistency }}
-        features-content: ${{ steps.cfg.outputs.is-enterprise == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) && secrets.AES_FEATURES_CONF || '' }}
+        server-tag: ${{ matrix.server.server-tag }}
+        server-type: ${{ matrix.server.server-type }}
+        server-container-repo: ${{ matrix.server.server-container-repo }}
+        enable-tls: ${{ matrix.server.tls }}
+        enable-security: ${{ matrix.server.security == true && 'true' || 'false' }}
+        strong-consistency: ${{ matrix.server.strong-consistency == true && '1' || '0' }}
+        features-content: ${{ matrix.server.server-type == 'aerospike-server-enterprise' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) && secrets.AES_FEATURES_CONF || '' }}
         oidc-provider: gh-aerospike
         oidc-audience: aerospike
+        artifact-suffix: ${{ matrix.server.server-tag }}-${{ matrix.server.server-type }}
 
     # Trusted PR-only: surface test results as a check + comment on the pull request.
     # Dependabot/fork PR tokens cannot write checks/comments.
     - name: Publish test results
       if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
-      uses: step-security/publish-unit-test-result-action@681100d67b09305624c089873f12c545ee7cbc24 # v2.23.0
+      uses: step-security/publish-unit-test-result-action@8cf946dca1a299ebf36dff640273fda13717050a # v2.24.0
       with:
         files: test-results/**/*.trx
-        check_name: "Test Results (${{ steps.cfg.outputs.server-tag }})"
+        check_name: "Test Results (${{ matrix.server.server-tag }})"
 
     # Trusted PR-only: publish example smoke tests as their own result check.
     - name: Publish example run results
       if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && hashFiles('example-results/**/*.trx') != '' }}
-      uses: step-security/publish-unit-test-result-action@681100d67b09305624c089873f12c545ee7cbc24 # v2.23.0
+      uses: step-security/publish-unit-test-result-action@8cf946dca1a299ebf36dff640273fda13717050a # v2.24.0
       with:
         files: example-results/**/*.trx
-        check_name: "Example Run (${{ steps.cfg.outputs.server-tag }})"
+        check_name: "Example Run (${{ matrix.server.server-tag }})"
+
+  # Stable check name for branch protection. Matrix job display names include
+  # server tags that drift; the stage ruleset requires a check named "test".
+  test-gate:
+    name: test
+    needs: test
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      with:
+        egress-policy: audit
+
+    - name: All matrix shards passed
+      run: |
+        if [ "${{ needs.test.result }}" != "success" ]; then
+          echo "Matrix result: ${{ needs.test.result }}"
+          exit 1
+        fi
 
   deploy:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
-    needs: [build, sign, test]
-    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@0d843cff870d70ac527048ab0d006c7c301fbb2f # v4.1.0
+    needs: [build, sign, test, prepare-release-bundle]
+    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       jf-project: database
       jf-build-name: aerospike-client-csharp
@@ -312,7 +398,7 @@ jobs:
       jf-metadata-build-id: ${{ github.run_id }}-${{ github.run_attempt }}-metadata
       version: ${{ needs.build.outputs.version }}
       gh-artifact-name: signed-artifacts
-      gh-workflows-ref: v4.1.0
+      gh-workflows-ref: v5.2.0
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
 
@@ -322,12 +408,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
     - name: Setup JFrog CLI
-      uses: step-security/setup-jfrog-cli@53aeacb709fce45d0baf69a13ec3342f7e2d71a9 # v5.1.0
+      uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
       env:
         JF_URL: https://artifact.aerospike.io
         JF_PROJECT: database
@@ -350,7 +436,7 @@ jobs:
   deploy-test:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
     needs: [build, test, prepare-test-artifacts]
-    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@0d843cff870d70ac527048ab0d006c7c301fbb2f # v4.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       jf-project: database
       jf-build-name: aerospike-client-csharp-tests
@@ -358,22 +444,25 @@ jobs:
       jf-metadata-build-id: ${{ github.run_id }}-${{ github.run_attempt }}-tests-metadata
       version: ${{ needs.build.outputs.version }}
       gh-artifact-name: AerospikeTest-${{ github.run_id }}
-      gh-workflows-ref: v4.1.0
+      gh-workflows-ref: v5.2.0
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
 
+  # Runs before deploy, so a release candidate that cannot be promoted fails
+  # before anything is uploaded.
   prepare-release-bundle:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
-    needs: [build, deploy]
+    needs: [build]
     runs-on: ubuntu-latest
     steps:
     - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
       with:
         egress-policy: audit
 
     - name: Setup JFrog CLI
-      uses: step-security/setup-jfrog-cli@53aeacb709fce45d0baf69a13ec3342f7e2d71a9 # v5.1.0
+      if: ${{ needs.build.outputs.is-ci-prerelease != 'true' }}
+      uses: step-security/setup-jfrog-cli@453e4a43a6e023dbc5733d425c652429c529bcd4 # v5.3.5
       env:
         JF_URL: https://artifact.aerospike.io
         JF_PROJECT: database
@@ -381,128 +470,144 @@ jobs:
         oidc-provider-name: gh-aerospike
         oidc-audience: aerospike
 
-    - name: Guard release bundle uniqueness
+    - name: Check earlier builds of this version
       env:
         BUNDLE_NAME: aerospike-client-csharp
         BUNDLE_VERSION: ${{ needs.build.outputs.version }}
         IS_CI_PRERELEASE: ${{ needs.build.outputs.is-ci-prerelease }}
         JF_PROJECT: database
+        SUPERSEDE_REASON: ${{ inputs.supersede-reason || '' }}
       run: |
         set -euo pipefail
 
-        # CI prereleases are unique per run (-ci.N). Skip the pre-create check.
-        # Clean/preview coordinates are immutable until INFRA-692 supersede:
-        # refuse to create if any completed promotion already exists for this version.
+        # CI prereleases are unique per run (-ci.N), so nothing earlier can collide.
         if [ "$IS_CI_PRERELEASE" = "true" ]; then
-          echo "CI prerelease ${BUNDLE_VERSION}: unique coordinate; skipping prior-bundle check."
+          echo "CI prerelease ${BUNDLE_VERSION}: unique coordinate; skipping check."
           exit 0
         fi
 
-        records_path="/lifecycle/api/v2/promotion/records/${BUNDLE_NAME}?project=${JF_PROJECT}&filter_by=${BUNDLE_VERSION}&order_by=created_millis&order_asc=true"
-        echo "Checking promotion records for ${BUNDLE_NAME}/${BUNDLE_VERSION}..."
-        records_json='{"promotions":[]}'
-        set +e
-        fetched_records=$(jf rt curl -X GET "$records_path" -H "Accept: application/json" 2>jfrog-error.log)
-        status=$?
-        set -e
-
-        if [ "$status" -ne 0 ]; then
-          error_text="$(<jfrog-error.log)"
-          if [[ "$error_text" == *"404"* || "$error_text" == *"not found"* || "$fetched_records" == *"404"* ]]; then
-            echo "No existing release bundle promotion records found."
-          else
-            echo "::error::Failed to fetch promotion records for ${BUNDLE_NAME}/${BUNDLE_VERSION}."
-            echo "$error_text"
-            exit "$status"
-          fi
-        else
-          records_json="$fetched_records"
-        fi
-
-        echo "$records_json" | jq '.'
-
-        if echo "$records_json" | jq -e '.errors? | length > 0' >/dev/null; then
-          if echo "$records_json" | jq -e '.errors[]? | (.status | tostring) == "404"' >/dev/null; then
-            echo "::warning::Promotion records endpoint returned 404; treating this as no existing promotion records."
-            records_json='{"promotions":[]}'
-          else
-            echo "::error::Failed to fetch promotion records for ${BUNDLE_NAME}/${BUNDLE_VERSION}."
-            exit 1
-          fi
-        fi
-
-        existing_envs=$(echo "$records_json" | jq -r --arg version "$BUNDLE_VERSION" '
-          [(.promotions // [])[]?
-            | select((.release_bundle_version // .releaseBundleVersion // .version // "") == $version)
-            | select((.status // "COMPLETED") == "COMPLETED")
-            | (.environment // .target_environment // .targetEnvironment // empty)]
-          | unique
-          | join(", ")
-        ')
-
-        if [ -n "$existing_envs" ]; then
-          echo "::error::Release bundle ${BUNDLE_NAME}/${BUNDLE_VERSION} already has completed promotions: ${existing_envs}."
-          echo "::error::Refusing to create a duplicate clean/preview coordinate. Escalate to devops until INFRA-692 supersede is available."
+        # jf rt curl is Artifactory-scoped and 404s on /lifecycle paths, so call
+        # the platform API with the CLI's OIDC token (same as shared-workflows).
+        config=$(jf config export | base64 -d)
+        base=$(jq -r '.url // empty' <<<"$config")
+        token=$(jq -r '.accessToken // empty' <<<"$config")
+        if [[ -z $base || -z $token ]]; then
+          echo "::error::The JFrog CLI has no platform URL and access token configured."
           exit 1
         fi
+        records_url="${base%/}/lifecycle/api/v2/promotion/records/${BUNDLE_NAME}?project=${JF_PROJECT}&limit=1000"
+        # -H would put the token in argv.
+        records=$(curl -sS --fail --connect-timeout 10 --max-time 60 --retry 3 \
+          --config - "$records_url" <<CURLRC
+        header = "Authorization: Bearer ${token}"
+        CURLRC
+        )
 
-        echo "No existing release bundle promotions for ${BUNDLE_VERSION}; safe to create."
+        # Earlier builds of this version: the bare version (bundles created
+        # before revisions were enabled) or <version>-<run_id>-<run_attempt>.
+        # Prints "<stage> <bundle version>" for each completed promotion.
+        held=$(jq -r --arg v "$BUNDLE_VERSION" '
+          if (.promotions | type) == "array" and .total == (.promotions | length) then
+            [ .promotions[]
+              | select(.status == "COMPLETED")
+              | .release_bundle_version as $b
+              | select($b == $v or (($b | startswith($v + "-")) and ($b | ltrimstr($v + "-") | test("^[0-9]+-[0-9]+$"))))
+              | "\(.environment) \($b)" ]
+            | unique | .[]
+          else error("unexpected or truncated promotion records") end
+        ' <<<"$records")
+
+        if [ -z "$held" ]; then
+          echo "No earlier build of ${BUNDLE_VERSION} is promoted anywhere."
+          if [ -n "$SUPERSEDE_REASON" ]; then
+            echo "::notice::supersede-reason is set, but there is nothing to supersede."
+          fi
+          exit 0
+        fi
+
+        echo "Earlier builds of ${BUNDLE_VERSION} (stage, bundle version):"
+        echo "$held"
+
+        released=$(awk '$1 == "PREVIEW" || $1 == "INTERNAL" || $1 == "PROD"' <<<"$held")
+        at_dev=$(awk '$1 == "DEV"' <<<"$held")
+        at_stage=$(awk '$1 == "STAGE"' <<<"$held")
+        at_test=$(awk '$1 == "TEST"' <<<"$held")
+
+        if [ -n "$released" ]; then
+          echo "::error::${BUNDLE_VERSION} is already released (${released//$'\n'/, }). Ship the fix as a new version."
+          exit 1
+        fi
+        if [ -n "$at_dev" ]; then
+          echo "::error::An earlier build is promoted to DEV (${at_dev//$'\n'/, }), which locks the dev-local paths this build deploys to."
+          echo "::error::Ask devops to delete that bundle version, or ship a new version."
+          exit 1
+        fi
+        if [ -n "$at_test" ] && [ -z "$SUPERSEDE_REASON" ]; then
+          echo "::error::An earlier build is at TEST (${at_test//$'\n'/, }). Re-run with supersede-reason to replace it."
+          exit 1
+        fi
+        if [ -n "$at_stage" ]; then
+          echo "::warning::An earlier build is at STAGE (${at_stage//$'\n'/, }). This run supersedes at TEST only; ask devops to promote this build to STAGE with supersede."
+        fi
+        echo "Earlier builds will be superseded at TEST: ${SUPERSEDE_REASON}"
 
   create-release-bundle:
     if: ${{ needs.build.outputs.should-deploy == 'true' }}
     needs: [build, deploy, prepare-release-bundle]
-    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@0d843cff870d70ac527048ab0d006c7c301fbb2f # v4.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
     with:
       jf-project: database
       jf-build-names: "aerospike-client-csharp:${{ github.run_id }}-${{ github.run_attempt }}"
       jf-bundle-name: aerospike-client-csharp
       version: ${{ needs.build.outputs.version }}
-      gh-workflows-ref: v4.1.0
+      # Bundle version <version>-<run_id>-<run_attempt>, so a rebuild of a
+      # release candidate gets its own bundle. Promote the bundle-version
+      # output, not version.
+      jf-bundle-revision: auto
+      gh-workflows-ref: v5.2.0
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
 
-  promote-release-bundle:
-    if: ${{ needs.build.outputs.should-deploy == 'true' }}
+  # The reusable workflow checks the stage order, runs one promotion per
+  # bundle and stage at a time, and can supersede an earlier build.
+  #
+  # Only CI prereleases go to DEV. A DEV promotion locks the dev-local paths,
+  # so a rebuild of a release candidate could not deploy again.
+  promote-dev:
+    if: ${{ needs.build.outputs.is-ci-prerelease == 'true' }}
     needs: [build, create-release-bundle]
-    runs-on: ubuntu-latest
-    steps:
-    - name: Harden the runner (Audit all outbound calls)
-      uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
-      with:
-        egress-policy: audit
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+    with:
+      jf-project: database
+      jf-bundle-name: aerospike-client-csharp
+      version: ${{ needs.create-release-bundle.outputs.bundle-version }}
+      target-stage: DEV
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
 
-    - name: Setup JFrog CLI
-      uses: step-security/setup-jfrog-cli@53aeacb709fce45d0baf69a13ec3342f7e2d71a9 # v5.1.0
-      env:
-        JF_URL: https://artifact.aerospike.io
-        JF_PROJECT: database
-      with:
-        oidc-provider-name: gh-aerospike
-        oidc-audience: aerospike
-
-    - name: Promote release bundle to DEV
-      uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@0d843cff870d70ac527048ab0d006c7c301fbb2f # v4.1.0
-      with:
-        bundle-name: aerospike-client-csharp
-        version: ${{ needs.build.outputs.version }}
-        environment: DEV
-        jf-project: database
-
-    - name: Promote release bundle to TEST
-      uses: aerospike/shared-workflows/.github/actions/promote-release-bundle@0d843cff870d70ac527048ab0d006c7c301fbb2f # v4.1.0
-      with:
-        bundle-name: aerospike-client-csharp
-        version: ${{ needs.build.outputs.version }}
-        environment: TEST
-        jf-project: database
-
-    - name: Summary
-      run: |
-        echo "## Release Bundle Promoted" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "- **Bundle:** aerospike-client-csharp" >> $GITHUB_STEP_SUMMARY
-        echo "- **Version:** ${{ needs.build.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-        echo "- **Environments:** DEV → TEST" >> $GITHUB_STEP_SUMMARY
-        if [ "${{ needs.build.outputs.is-ci-prerelease }}" = "true" ]; then
-          echo "- **Note:** CI prerelease — do not promote above TEST" >> $GITHUB_STEP_SUMMARY
-        fi
+  # promote-dev is skipped for release candidates. A skipped promote-dev must
+  # not skip this job, but a failed one must. CI prereleases: do not promote
+  # above TEST.
+  promote-test:
+    if: ${{ !cancelled() && !failure() && needs.build.outputs.should-deploy == 'true' }}
+    needs: [build, create-release-bundle, promote-dev]
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+    with:
+      jf-project: database
+      jf-bundle-name: aerospike-client-csharp
+      version: ${{ needs.create-release-bundle.outputs.bundle-version }}
+      target-stage: TEST
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
+      supersede: ${{ github.event_name == 'workflow_dispatch' && inputs.supersede-reason != '' }}
+      supersede-reason: ${{ inputs.supersede-reason || '' }}
+      # Supersede requires an environment with required reviewers.
+      gh-environment: ${{ github.event_name == 'workflow_dispatch' && inputs.supersede-reason != '' && 'jfrog-supersede' || '' }}

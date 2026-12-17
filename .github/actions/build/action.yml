@@ -79,14 +79,14 @@ runs:
       run: 7z a -tzip AerospikeTest.zip publish
 
     - name: Upload client artifacts
-      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: AerospikeClient-${{ github.run_id }}
         path: AerospikeClient\bin\Release\Aerospike.Client.*nupkg
         retention-days: 1
 
     - name: Upload test artifacts
-      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: AerospikeTest-${{ github.run_id }}
         path: AerospikeTest\bin\Release\net8.0\linux-x64\AerospikeTest.zip
@@ -103,7 +103,7 @@ runs:
       run: 7z a -tzip AerospikeExample-${{ github.run_number }}.zip publish
 
     - name: Upload example artifacts
-      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: AerospikeExample-${{ github.run_number }}
         path: AerospikeExample\bin\Release\net8.0\linux-x64\AerospikeExample-*

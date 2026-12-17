@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2022 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -102,10 +102,11 @@ namespace Aerospike.Client
 			{
 				if (args.SocketError == SocketError.Success)
 				{
-					sslStream = new SslStream(new NetworkStream(socket, true), false, ValidateServerCertificate);
-					TlsPolicy policy = node.cluster.tlsPolicy;
+					sslStream = new SslStream(new NetworkStream(socket, true), false);
+					SslClientAuthenticationOptions options = TlsConnection.ClientOptions(
+						node.cluster, node.host.tlsName, ValidateServerCertificate);
 					Volatile.Write(ref handshakeStarted, 1);
-					sslStream.BeginAuthenticateAsClient(node.host.tlsName, policy.clientCertificates, policy.protocols, false, HandshakeEvent, null);
+					sslStream.AuthenticateAsClientAsync(options).ContinueWith(HandshakeComplete);
 				}
 				else
 				{
@@ -129,11 +130,22 @@ namespace Aerospike.Client
 			return TlsConnection.ValidateCertificate(node.cluster, node.host.tlsName, cert, sslPolicyErrors);
 		}
 
-		private void HandshakeEvent(IAsyncResult result)
+		private void HandshakeComplete(Task task)
 		{
 			try
 			{
-				sslStream.EndAuthenticateAsClient(result);
+				if (task.IsFaulted)
+				{
+					command.OnError(task.Exception?.InnerException ?? task.Exception);
+					return;
+				}
+
+				if (task.IsCanceled)
+				{
+					command.OnError(new OperationCanceledException("TLS handshake canceled"));
+					return;
+				}
+
 				command.OnConnected();
 			}
 			catch (Exception e)
@@ -228,6 +240,8 @@ namespace Aerospike.Client
 						progress.OnBytesReceived(received);
 					}
 
+					MarkEverReceived();
+
 					if (received < count)
 					{
 						offset += received;
@@ -260,6 +274,8 @@ namespace Aerospike.Client
 					{
 						progress.OnBytesReceived(received);
 					}
+
+					MarkEverReceived();
 
 					if (received < count)
 					{
