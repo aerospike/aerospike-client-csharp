@@ -2299,6 +2299,78 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void NodeCountersCountFatalSyncExceptionOnce()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateRecordClient(server, ResultCode.OK);
+			Node node = scripted.Cluster.Nodes[0];
+			FatalWriteCommand command = new(
+				scripted.Cluster,
+				new WritePolicy { maxRetries = 0, socketTimeout = 3_000, totalTimeout = 3_000 },
+				new Key(SuiteHelpers.ns, SuiteHelpers.set, "node-fatal-sync"));
+
+			AssertThrows<InvalidOperationException>(() => command.Execute());
+
+			// The server request count is not asserted: the command closes the connection
+			// before the server counts the request.
+			// Close of the connection after a fatal exception adds one to the circuit-breaker
+			// count (Node.CloseConnectionOnError). The fix does not change it.
+			Assert.AreEqual(1, node.GetErrorRate());
+			Assert.AreEqual(0L, node.GetTimeoutCount());
+			Assert.AreEqual(0L, node.GetKeyBusyCount());
+			Assert.AreEqual(1L, node.GetErrorCount());
+			Assert.AreEqual(1L, node.GetErrorCountByNS(SuiteHelpers.ns));
+		}
+
+		[TestMethod]
+		public void NodeErrorRateAndRetryableCountsAreUnchangedByErrorFix()
+		{
+			// The circuit-breaker count (IncrErrorRate) counts only retryable server results.
+			// A non-retryable result does not change it. The fix removes only an AddError call.
+			foreach ((int resultCode, int errorRate, long errors, long timeouts, long keyBusy) in
+				new[]
+				{
+					(ResultCode.GENERATION_ERROR, 0, 1L, 0L, 0L),
+					(ResultCode.DEVICE_OVERLOAD, 1, 1L, 0L, 0L),
+					(ResultCode.TIMEOUT, 1, 0L, 1L, 0L),
+					(ResultCode.KEY_BUSY, 1, 0L, 0L, 1L)
+				})
+			{
+				using MetricsInfoTestServer server =
+					new(ScriptedInfo("metrics-expected-cluster"));
+				using AerospikeClient scripted = CreateRecordClient(server, resultCode);
+				Node node = scripted.Cluster.Nodes[0];
+
+				FailScriptedWrite(scripted, "node-error-rate-" + resultCode);
+
+				string label = "result " + resultCode;
+				Assert.AreEqual(errorRate, node.GetErrorRate(), label);
+				Assert.AreEqual(timeouts, node.GetTimeoutCount(), label);
+				Assert.AreEqual(keyBusy, node.GetKeyBusyCount(), label);
+				Assert.AreEqual(errors, node.GetErrorCount(), label);
+			}
+		}
+
+		private sealed class FatalWriteCommand : SyncWriteCommand
+		{
+			internal FatalWriteCommand(Cluster cluster, WritePolicy policy, Key key)
+				: base(cluster, policy, key)
+			{
+			}
+
+			protected internal override void WriteBuffer()
+			{
+				SetWrite(writePolicy, Operation.Type.WRITE, key, [new Bin("b", 1)]);
+			}
+
+			protected internal override void ParseResult(Node node, Connection conn)
+			{
+				throw new InvalidOperationException("Fatal test exception");
+			}
+		}
+
+		[TestMethod]
 		public void NodeKeyBusyCountsMatchStageForSync()
 		{
 			using MetricsInfoTestServer server =
@@ -2427,10 +2499,11 @@ namespace Aerospike.Test
 		}
 
 		/// <summary>
-		/// The released sync code counts a rethrown server result twice: once in the inner
-		/// catch and once in the outer catch of <c>SyncCommand.ExecuteCommand</c>.
+		/// A non-retryable server result adds one error. The released sync code added two
+		/// (inner and outer catch of <c>SyncCommand.ExecuteCommand</c>); 2D-fix counts one,
+		/// as the async path does.
 		/// </summary>
-		private const long SyncServerResultErrors = 2;
+		private const long SyncServerResultErrors = 1;
 
 		private static long SumNodeErrors(IAerospikeClient target)
 		{

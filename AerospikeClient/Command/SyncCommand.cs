@@ -228,7 +228,7 @@ namespace Aerospike.Client
 						}
 						else
 						{
-							node.AddError(ns);
+							// The outer catch adds the node error count. Count it once.
 							commandMetricsAttempt?.TryFail(node, ae, false);
 							throw;
 						}
@@ -331,7 +331,7 @@ namespace Aerospike.Client
 						// All other exceptions are considered fatal.  Do not retry.
 						// Close socket to flush out possible garbage.  Do not put back in pool.
 						node.CloseConnectionOnError(conn);
-						node.AddError(ns);
+						// The outer catch adds the node error count. Count it once.
 						commandMetricsAttempt?.TryFail(
 							node,
 							new AerospikeException("Command failed"),
