@@ -1408,7 +1408,7 @@ namespace Aerospike.Test
 				});
 
 				// No snapshot has been taken since the cutover.
-				MetricsHistogramShape shape = store.RuntimeConfig.Shape;
+				MetricsHistogramShape shape = store.Settings.Shape;
 				Assert.AreEqual(5, shape.Columns);
 				MetricsTestState.AssertShape(store, shape);
 				Assert.AreSame(metrics, node.GetMetrics());
@@ -1477,7 +1477,7 @@ namespace Aerospike.Test
 				"metrics-yaml-reshape",
 				Latency.LatencyType.READ,
 				1_000_000);
-			MetricsHistogramShape previous = store.RuntimeConfig.Shape;
+			MetricsHistogramShape previous = store.Settings.Shape;
 
 			scope.RewriteYaml("""
 				version: 1.2.0
@@ -1493,7 +1493,7 @@ namespace Aerospike.Test
 				        enabled: true
 				""");
 
-			MetricsHistogramShape shape = store.RuntimeConfig.Shape;
+			MetricsHistogramShape shape = store.Settings.Shape;
 			Assert.AreNotEqual(previous, shape);
 			Assert.AreEqual(5, shape.Columns);
 			MetricsTestState.AssertShape(store, shape);
@@ -1549,7 +1549,7 @@ namespace Aerospike.Test
 				Histograms histograms = metrics.Histograms;
 				metrics.BytesInCounter.Increment(SuiteHelpers.ns, 31);
 				MetricsPolicy policy = cluster.MetricsPolicy;
-				MetricsPublication publication = manager.Publication;
+				MetricsSettings settings = store.Settings;
 				MetricsReporter reporter = manager.Reporter;
 				MetricsWriter writer = manager.FileWriter;
 				IReadOnlyList<object> identities = MetricsTestState.Identities(store);
@@ -1558,13 +1558,13 @@ namespace Aerospike.Test
 				{
 					Assert.IsTrue(cluster.MetricsEnabled);
 					Assert.AreSame(policy, cluster.MetricsPolicy);
-					Assert.AreSame(publication, manager.Publication);
+					Assert.AreSame(settings, store.Settings);
 					Assert.AreSame(reporter, manager.Reporter);
 					Assert.AreSame(writer, manager.FileWriter);
 					MetricsTestState.AssertSameIdentities(
 						identities,
 						MetricsTestState.Identities(store));
-					Assert.AreEqual(3, store.RuntimeConfig.Shape.Columns);
+					Assert.AreEqual(3, store.Settings.Shape.Columns);
 					Assert.AreSame(metrics, node.GetMetrics());
 					Assert.AreSame(histograms, metrics.Histograms);
 					Assert.AreEqual(
@@ -1649,8 +1649,7 @@ namespace Aerospike.Test
 				Histograms histograms = metrics.Histograms;
 				metrics.BytesInCounter.Increment(SuiteHelpers.ns, 41);
 				MetricsPolicy previousPolicy = cluster.MetricsPolicy;
-				MetricsPublication previousPublication = manager.Publication;
-				MetricsRuntimeConfig previousConfig = store.RuntimeConfig;
+				MetricsSettings previousConfig = store.Settings;
 				MetricsReporter reporter = manager.Reporter;
 				Assert.IsNotNull(reporter);
 				MetricsStoreSnapshot before = cluster.ReadMetrics();
@@ -1658,55 +1657,36 @@ namespace Aerospike.Test
 				{
 					LatencyColumns = 5
 				};
-				candidate.restartRequired = true;
-				// Reporter.Reconfigure(null) throws before the memory commit.
-				MetricsManager.DeliveryCandidate failing = new(
-					reporter,
-					manager.FileWriter,
-					reporter,
-					manager.FileWriter,
-					null,
-					previousPolicy.Exporters,
-					true,
-					false,
-					false);
+				candidate.AddExporter(new CountingExporter());
+				// A null ReporterStarter makes the reporter start fail before the memory commit.
+				FieldInfo starter = typeof(MetricsManager).GetField(
+					"ReporterStarter",
+					BindingFlags.Instance | BindingFlags.NonPublic);
+				object originalStarter = starter.GetValue(manager);
+				starter.SetValue(manager, null);
 
-				lock (manager.LifecycleLock)
+				try
 				{
-					lock (cluster.metricsLock)
-					{
-						AssertThrows<NullReferenceException>(() =>
-							manager.ApplyConfiguration(
-								cluster,
-								candidate,
-								previousPolicy,
-								true,
-								failing,
-								"metrics-rolled-back-app"));
-					}
+					AssertThrows<NullReferenceException>(() =>
+						client.EnableMetrics(candidate));
+				}
+				finally
+				{
+					starter.SetValue(manager, originalStarter);
 				}
 
-				MetricsRuntimeConfig restored = store.RuntimeConfig;
+				MetricsSettings restored = store.Settings;
 				Assert.AreSame(previousConfig, restored);
 				Assert.IsTrue(cluster.MetricsEnabled);
 				Assert.AreSame(previousPolicy, cluster.MetricsPolicy);
-				Assert.AreSame(reporter, manager.Reporter);
+				// The previous reporter is stopped and started again as a new instance.
+				Assert.IsNotNull(manager.Reporter);
 				MetricsTestState.AssertShape(store, restored.Shape);
 				Assert.AreSame(metrics, node.GetMetrics());
 				Assert.AreSame(histograms, metrics.Histograms);
 				Assert.AreEqual(
 					41L,
 					metrics.BytesInCounter.GetCountByNS(SuiteHelpers.ns));
-
-				MetricsPublication publication = manager.Publication;
-				Assert.AreSame(previousPublication, publication);
-				Assert.AreSame(store, publication.Store);
-				Assert.AreSame(restored, publication.Config);
-				Assert.AreEqual(previousPublication.AppId, publication.AppId);
-				Assert.AreEqual(
-					previousPublication.FileAppId,
-					publication.FileAppId);
-				Assert.AreSame(previousPublication.Labels, publication.Labels);
 
 				MetricsStoreSnapshot after = cluster.ReadMetrics();
 				CollectionAssert.AreEqual(
@@ -1891,75 +1871,62 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void MetricsReporterUsesDeterministicFixedDelayScheduling()
 		{
-			ManualMetricsScheduler scheduler = new();
+			ManualMetricsClock clock = new();
 			DeterministicExporter first = new();
 			DeterministicExporter current = first;
 			MetricsReporter reporter = new(
-				new MetricsReporterConfig(TimeSpan.FromMilliseconds(100)),
+				TimeSpan.FromMilliseconds(100),
 				() =>
 				{
 					current.Export(client.GetMetricsSnapshot());
 					current.Acknowledged++;
 				},
-				snapshot =>
-				{
-					current.Export(snapshot);
-					current.Acknowledged++;
-					return true;
-				},
-				scheduler);
+				clock);
 
 			reporter.Start();
 			try
 			{
-				reporter.Resume();
-				int waitVersion = scheduler.WaitFor(100, 0);
+				int waitVersion = clock.WaitFor(100, 0);
 
-				scheduler.Advance(99);
-				waitVersion = scheduler.WaitFor(1, waitVersion);
+				clock.Advance(99);
+				waitVersion = clock.WaitFor(1, waitVersion);
 				Assert.AreEqual(0, first.Count);
 
-				scheduler.Advance(1);
+				clock.Advance(1);
 				first.WaitForCount(1);
-				waitVersion = scheduler.WaitFor(100, waitVersion);
+				waitVersion = clock.WaitFor(100, waitVersion);
 				Assert.AreEqual(1, first.Acknowledged);
 
-				scheduler.Advance(350);
+				clock.Advance(350);
 				first.WaitForCount(2);
-				waitVersion = scheduler.WaitFor(100, waitVersion);
+				waitVersion = clock.WaitFor(100, waitVersion);
 				Assert.AreEqual(
 					2,
 					first.Count,
 					"Missed ticks must coalesce into one export.");
 
-				first.OnExport = () => scheduler.Elapse(40);
-				scheduler.Advance(100);
+				first.OnExport = () => clock.Elapse(40);
+				clock.Advance(100);
 				first.WaitForCount(3);
-				waitVersion = scheduler.WaitFor(100, waitVersion);
+				waitVersion = clock.WaitFor(100, waitVersion);
 				first.OnExport = null;
 
-				reporter.Reconfigure(new MetricsReporterConfig(
-					TimeSpan.FromMilliseconds(200)));
-				waitVersion = scheduler.WaitFor(200, waitVersion);
+				reporter.SetInterval(TimeSpan.FromMilliseconds(200));
+				waitVersion = clock.WaitFor(200, waitVersion);
 
 				DeterministicExporter second = new();
 				current = second;
-				reporter.Reconfigure(new MetricsReporterConfig(
-					TimeSpan.FromMilliseconds(200)));
-				scheduler.Advance(200);
+				reporter.SetInterval(TimeSpan.FromMilliseconds(200));
+				clock.Advance(200);
 				second.WaitForCount(1);
-				waitVersion = scheduler.WaitFor(200, waitVersion);
+				waitVersion = clock.WaitFor(200, waitVersion);
 				Assert.AreEqual(3, first.Count);
 
-				reporter.Quiesce();
-				scheduler.Advance(500);
-				Assert.AreEqual(1, second.Count);
-				reporter.Resume();
+				clock.Advance(500);
 				second.WaitForCount(2);
 
-				reporter.Reconfigure(new MetricsReporterConfig(
-					TimeSpan.FromDays(100)));
-				scheduler.WaitFor(int.MaxValue, waitVersion);
+				reporter.SetInterval(TimeSpan.FromDays(100));
+				clock.WaitFor(int.MaxValue, waitVersion);
 				Assert.AreEqual(1, second.MaximumConcurrent);
 			}
 			finally
@@ -1968,53 +1935,6 @@ namespace Aerospike.Test
 			}
 		}
 
-		[TestMethod]
-		public void MetricsReporterInvokesManagerOwnedFinalCallback()
-		{
-			ManualMetricsScheduler scheduler = new();
-			DeterministicExporter exporter = new();
-			int acknowledged = 0;
-			MetricsReporter reporter = new(
-				new MetricsReporterConfig(TimeSpan.FromMilliseconds(10)),
-				() =>
-				{
-					exporter.Export(client.GetMetricsSnapshot());
-					acknowledged++;
-				},
-				snapshot =>
-				{
-					exporter.Export(snapshot);
-					acknowledged++;
-					return true;
-				},
-				scheduler);
-
-			reporter.Start();
-			try
-			{
-				reporter.Resume();
-				int waitVersion = scheduler.WaitFor(10, 0);
-				scheduler.Advance(10);
-				exporter.WaitForCount(1);
-				waitVersion = scheduler.WaitFor(10, waitVersion);
-
-				Assert.IsTrue(
-					reporter.ExportFinal(client.GetMetricsSnapshot()));
-				Assert.AreEqual(2, exporter.Count);
-				Assert.AreEqual(2, acknowledged);
-				waitVersion = scheduler.WaitFor(10, waitVersion);
-
-				scheduler.Advance(10);
-				exporter.WaitForCount(3);
-				waitVersion = scheduler.WaitFor(10, waitVersion);
-				Assert.AreEqual(3, acknowledged);
-				Assert.AreEqual(1, exporter.MaximumConcurrent);
-			}
-			finally
-			{
-				reporter.Stop();
-			}
-		}
 
 		[TestMethod]
 		public void MetricsReporterRetainsSuspensionAcrossModeChanges()
@@ -2104,19 +2024,19 @@ namespace Aerospike.Test
 			try
 			{
 				Monitor.TryEnter(
-					client.Cluster.metricsLock,
+					client.Cluster.listenerLock,
 					TimeSpan.FromSeconds(1),
 					ref lockTaken);
 				Assert.IsTrue(
 					lockTaken,
-					"Exporter callback must not execute while metricsLock is held.");
+					"Exporter callback must not execute while listenerLock is held.");
 				Assert.IsTrue(client.GetMetricsSnapshot().MetricsEnabled);
 			}
 			finally
 			{
 				if (lockTaken)
 				{
-					Monitor.Exit(client.Cluster.metricsLock);
+					Monitor.Exit(client.Cluster.listenerLock);
 				}
 				exporter.Release.Set();
 			}
@@ -2245,14 +2165,14 @@ namespace Aerospike.Test
 				metrics => metrics.AddOpened(),
 				MetricsNodeFile.Empty);
 
-			MetricsDepartureCapture first = store.CaptureDepartures(store.RuntimeConfig);
+			MetricsDepartureCapture first = store.CaptureDepartures(store.Settings);
 			Assert.AreEqual(1, first.Nodes.Count);
 			Assert.AreEqual(1L, first.Nodes[0].View.Opened);
 
-			store.AcknowledgeDepartures(first.Token);
+			store.AcknowledgeDepartures(first);
 			Assert.AreEqual(
 				0,
-				store.CaptureDepartures(store.RuntimeConfig).Nodes.Count,
+				store.CaptureDepartures(store.Settings).Nodes.Count,
 				"An exported departure is not exported again.");
 
 			// The final copy stays as the seed of a rejoin (Q3).
@@ -2279,12 +2199,12 @@ namespace Aerospike.Test
 					MetricsNodeFile.Empty);
 			}
 
-			MetricsDepartureCapture capture = store.CaptureDepartures(store.RuntimeConfig);
+			MetricsDepartureCapture capture = store.CaptureDepartures(store.Settings);
 			Assert.AreEqual(256, capture.Nodes.Count);
 			Assert.IsTrue(capture.PossiblyTruncated);
 
-			store.AcknowledgeDepartures(capture.Token);
-			MetricsDepartureCapture after = store.CaptureDepartures(store.RuntimeConfig);
+			store.AcknowledgeDepartures(capture);
+			MetricsDepartureCapture after = store.CaptureDepartures(store.Settings);
 			Assert.IsFalse(after.PossiblyTruncated);
 
 			AddDeparture(
@@ -2296,7 +2216,7 @@ namespace Aerospike.Test
 				metrics => metrics.AddOpened(),
 				MetricsNodeFile.Empty);
 			MetricsDepartureCapture recovered =
-				store.CaptureDepartures(store.RuntimeConfig);
+				store.CaptureDepartures(store.Settings);
 			Assert.IsTrue(recovered.Nodes.Any(node => node.Name == "N257"));
 
 			// An exported entry stays as a seed until the map needs the space. The newest
@@ -2323,13 +2243,13 @@ namespace Aerospike.Test
 					MetricsNodeFile.Empty);
 			}
 
-			MetricsDepartureCapture capture = store.CaptureDepartures(store.RuntimeConfig);
+			MetricsDepartureCapture capture = store.CaptureDepartures(store.Settings);
 			Assert.AreEqual(1, capture.Nodes.Count);
 			Assert.AreEqual(257L, capture.Nodes.Single().View.Opened);
 			Assert.IsFalse(capture.PossiblyTruncated);
 
-			store.AcknowledgeDepartures(capture.Token);
-			MetricsDepartureCapture after = store.CaptureDepartures(store.RuntimeConfig);
+			store.AcknowledgeDepartures(capture);
+			MetricsDepartureCapture after = store.CaptureDepartures(store.Settings);
 			Assert.AreEqual(0, after.Nodes.Count);
 			Assert.IsFalse(after.PossiblyTruncated);
 		}
@@ -2348,23 +2268,23 @@ namespace Aerospike.Test
 				metrics => metrics.AddOpened(),
 				MetricsNodeFile.Empty);
 			MetricsDepartureCapture departed =
-				store.CaptureDepartures(store.RuntimeConfig);
+				store.CaptureDepartures(store.Settings);
 
 			NodeMetrics second = store.GetOrAddNode("N1");
 			second.AddOpened();
-			store.AcknowledgeDepartures(departed.Token);
+			store.AcknowledgeDepartures(departed);
 
 			Assert.AreEqual(
 				0,
-				store.CaptureDepartures(store.RuntimeConfig).Nodes.Count,
+				store.CaptureDepartures(store.Settings).Nodes.Count,
 				"An active node of the same name hides the departed output.");
 			Assert.AreEqual(2L, store.Read().Nodes["N1"].Opened);
 
 			store.RetireNode("N1", "127.0.0.2", 3000, 0, MetricsNodeFile.Empty);
-			store.AcknowledgeDepartures(departed.Token);
+			store.AcknowledgeDepartures(departed);
 
 			MetricsDepartureCapture repeated =
-				store.CaptureDepartures(store.RuntimeConfig);
+				store.CaptureDepartures(store.Settings);
 			Assert.AreEqual(1, repeated.Nodes.Count);
 			Assert.AreEqual(2L, repeated.Nodes.Single().View.Opened);
 		}
@@ -2403,8 +2323,8 @@ namespace Aerospike.Test
 			};
 			MetricsDepartureCapture capture =
 				store.CaptureDepartures(
-					new MetricsRuntimeConfig(replacementPolicy));
-			MetricsDepartedNodeCapture departed = capture.Nodes.Single();
+					new MetricsSettings(replacementPolicy));
+			DepartedEntry departed = capture.Nodes.Single();
 			MetricsNamespaceView canonical =
 				departed.View.Namespaces["test"];
 
@@ -2438,8 +2358,8 @@ namespace Aerospike.Test
 
 			// The always-on node counters restart when a node rejoins (7.6 rule 6), so the
 			// file fields are those of the latest node. The store counts continue.
-			MetricsDepartedNodeCapture departed =
-				store.CaptureDepartures(store.RuntimeConfig).Nodes.Single();
+			DepartedEntry departed =
+				store.CaptureDepartures(store.Settings).Nodes.Single();
 			Assert.AreEqual(3L, departed.File.Namespaces["test"].Errors);
 			Assert.AreEqual(2, departed.File.SyncConnections.opened);
 			Assert.AreEqual(2L, departed.View.Opened);
@@ -3012,69 +2932,53 @@ namespace Aerospike.Test
 			}
 		}
 
-		private sealed class ManualMetricsScheduler
-			: IMetricsReporterScheduler
+		private sealed class ManualMetricsClock : IMetricsClock
 		{
 			private readonly object sync = new();
+			private readonly AutoResetEvent advanced = new(false);
 			private readonly ManualResetEventSlim waitChanged = new(false);
-			private long timestamp;
-			private bool signaled;
-			private bool disposed;
+			private long milliseconds;
 			private int waitVersion;
 			private int lastWait;
 
-			public long Frequency => 1000;
-			public long Timestamp
-			{
-				get
-				{
-					lock (sync)
-					{
-						return timestamp;
-					}
-				}
-			}
-
-			public void Set()
+			public long GetTimestamp()
 			{
 				lock (sync)
 				{
-					signaled = true;
-					Monitor.PulseAll(sync);
+					return milliseconds;
 				}
 			}
 
-			public void Wait(int milliseconds)
+			public long GetElapsedNanoseconds(long startTimestamp)
 			{
 				lock (sync)
 				{
-					lastWait = milliseconds;
+					return (milliseconds - startTimestamp) * 1_000_000;
+				}
+			}
+
+			public void Wait(AutoResetEvent wake, int waitMilliseconds)
+			{
+				lock (sync)
+				{
+					lastWait = waitMilliseconds;
 					waitVersion++;
-					waitChanged.Set();
-
-					while (!signaled && !disposed)
-					{
-						Monitor.Wait(sync);
-					}
-					signaled = false;
 				}
+				waitChanged.Set();
+				WaitHandle.WaitAny(new WaitHandle[] { wake, advanced });
 			}
 
-			internal void Advance(int milliseconds)
+			internal void Advance(int elapsed)
+			{
+				Elapse(elapsed);
+				advanced.Set();
+			}
+
+			internal void Elapse(int elapsed)
 			{
 				lock (sync)
 				{
-					timestamp += milliseconds;
-					signaled = true;
-					Monitor.PulseAll(sync);
-				}
-			}
-
-			internal void Elapse(int milliseconds)
-			{
-				lock (sync)
-				{
-					timestamp += milliseconds;
+					milliseconds += elapsed;
 				}
 			}
 
@@ -3099,20 +3003,10 @@ namespace Aerospike.Test
 						!waitChanged.Wait(remaining))
 					{
 						Assert.Fail(
-							$"Expected scheduler wait {expected} after version {afterVersion}.");
+							$"Expected clock wait {expected} after version {afterVersion}.");
 					}
 					waitChanged.Reset();
 				}
-			}
-
-			public void Dispose()
-			{
-				lock (sync)
-				{
-					disposed = true;
-					Monitor.PulseAll(sync);
-				}
-				waitChanged.Dispose();
 			}
 		}
 

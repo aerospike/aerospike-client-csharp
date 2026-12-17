@@ -49,7 +49,7 @@ namespace Aerospike.Test
 		{
 			List<object> result = new()
 			{
-				store.RuntimeConfig,
+				store.Settings,
 				CallLatency(store),
 				Tend(store)
 			};
@@ -82,7 +82,7 @@ namespace Aerospike.Test
 			MetricsStore store,
 			MetricsHistogramShape shape)
 		{
-			Assert.AreEqual(shape, store.RuntimeConfig.Shape);
+			Assert.AreEqual(shape, store.Settings.Shape);
 			Assert.IsTrue(CallLatency(store).All(buckets => buckets.Matches(shape)));
 			Assert.IsTrue(Tend(store).Matches(shape));
 

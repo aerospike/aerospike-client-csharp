@@ -366,14 +366,7 @@ namespace Aerospike.Client
 						"YAML configuration changed while it was being applied.");
 				}
 
-				ConfigurationData = candidate.Data;
-				schemaVersion = candidate.Version;
-				Interval = candidate.Interval;
-
-				if (candidate.Initial && candidate.Data != null)
-				{
-					committedStatic = candidate.Data.staticConfig;
-				}
+				Publish(candidate);
 				modified = false;
 			}
 
@@ -387,6 +380,21 @@ namespace Aerospike.Client
 			}
 		}
 
+		/// <summary>
+		/// Make a candidate the current configuration. The caller holds <c>revisionLock</c>.
+		/// </summary>
+		private void Publish(StagedConfig candidate)
+		{
+			ConfigurationData = candidate.Data;
+			schemaVersion = candidate.Version;
+			Interval = candidate.Interval;
+
+			if (candidate.Initial && candidate.Data != null)
+			{
+				committedStatic = candidate.Data.staticConfig;
+			}
+		}
+
 		internal void CommitApplied(StagedConfig candidate)
 		{
 			if (candidate == null)
@@ -396,14 +404,7 @@ namespace Aerospike.Client
 
 			lock (revisionLock)
 			{
-				ConfigurationData = candidate.Data;
-				schemaVersion = candidate.Version;
-				Interval = candidate.Interval;
-
-				if (candidate.Initial && candidate.Data != null)
-				{
-					committedStatic = candidate.Data.staticConfig;
-				}
+				Publish(candidate);
 
 				// A newer file revision may arrive while listener callbacks are running.
 				// Keep that revision pending instead of throwing after the candidate has
@@ -900,22 +901,19 @@ namespace Aerospike.Client
 
 			if (client.cluster != null)
 			{
-				lock (client.cluster.metricsLock)
+				if (client.cluster.MetricsPolicy != null)
 				{
-					if (client.cluster.MetricsPolicy != null)
-					{
-						metricsPolicy = client.cluster.MetricsPolicy;
-					}
-
-					IConfigProvider.LogBoolChange(dynamicMetrics.enable, client.cluster.MetricsEnabled,
-						dynamicMetricsName, "enabled");
-					IConfigProvider.LogIntChange(dynamicMetrics.latency_shift, metricsPolicy.LatencyShift,
-						dynamicMetricsName, "latency_shift");
-					IConfigProvider.LogIntChange(dynamicMetrics.latency_columns, metricsPolicy.LatencyColumns,
-						dynamicMetricsName, "latency_columns");
-					IConfigProvider.LogStringDictionaryChange(dynamicMetrics.labels, metricsPolicy.labels,
-						dynamicMetricsName, "labels");
+					metricsPolicy = client.cluster.MetricsPolicy;
 				}
+
+				IConfigProvider.LogBoolChange(dynamicMetrics.enable, client.cluster.MetricsEnabled,
+					dynamicMetricsName, "enabled");
+				IConfigProvider.LogIntChange(dynamicMetrics.latency_shift, metricsPolicy.LatencyShift,
+					dynamicMetricsName, "latency_shift");
+				IConfigProvider.LogIntChange(dynamicMetrics.latency_columns, metricsPolicy.LatencyColumns,
+					dynamicMetricsName, "latency_columns");
+				IConfigProvider.LogStringDictionaryChange(dynamicMetrics.labels, metricsPolicy.labels,
+					dynamicMetricsName, "labels");
 			}
 			else
 			{

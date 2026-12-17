@@ -126,7 +126,7 @@ namespace Aerospike.Client
 		/// </summary>
 		internal IReadOnlyList<NodeMetricsSnapshot> FileNodes { get; }
 
-		internal MetricsDepartureToken DepartureToken { get; }
+		internal MetricsDepartureCapture Departures { get; }
 
 		internal MetricsSnapshot(
 			DateTimeOffset timestamp,
@@ -148,7 +148,7 @@ namespace Aerospike.Client
 			bool nodesDepartedPossiblyTruncated,
 			MetricsFileFields file = null,
 			IEnumerable<NodeMetricsSnapshot> fileNodes = null,
-			MetricsDepartureToken departureToken = null)
+			MetricsDepartureCapture departures = null)
 		{
 			Timestamp = timestamp;
 			MetricsEnabled = metricsEnabled;
@@ -169,7 +169,7 @@ namespace Aerospike.Client
 			NodesDepartedPossiblyTruncated = nodesDepartedPossiblyTruncated;
 			File = file ?? MetricsFileFields.Empty;
 			FileNodes = fileNodes == null ? Nodes : SnapshotCollections.Copy(fileNodes);
-			DepartureToken = departureToken;
+			Departures = departures;
 		}
 	}
 

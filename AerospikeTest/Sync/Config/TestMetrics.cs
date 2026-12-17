@@ -270,12 +270,12 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				Latency.LatencyType.READ,
 				1_000_000);
-			MetricsHistogramShape before = store.RuntimeConfig.Shape;
+			MetricsHistogramShape before = store.Settings.Shape;
 			MetricsTestState.AssertShape(store, before);
 
 			store.ApplyPolicy(new MetricsPolicy(policy) { LatencyColumns = 5 });
 
-			MetricsHistogramShape after = store.RuntimeConfig.Shape;
+			MetricsHistogramShape after = store.Settings.Shape;
 			Assert.AreNotEqual(before, after);
 			Assert.AreEqual(5, after.Columns);
 			Assert.AreEqual(1, MetricsTestState.NodeEntries(store).Count);
@@ -306,11 +306,11 @@ namespace Aerospike.Test
 				Latency.LatencyType.WRITE,
 				1_000_000);
 			IReadOnlyList<object> identities = MetricsTestState.Identities(store);
-			MetricsHistogramShape shape = store.RuntimeConfig.Shape;
+			MetricsHistogramShape shape = store.Settings.Shape;
 
 			MetricsStoreSnapshot first = store.Read();
-			MetricsStoreSnapshot second = store.Read(store.RuntimeConfig);
-			store.CaptureDepartures(store.RuntimeConfig);
+			MetricsStoreSnapshot second = store.Read(store.Settings);
+			store.CaptureDepartures(store.Settings);
 			MetricsStoreSnapshot third = store.Read();
 
 			MetricsTestState.AssertSameIdentities(
@@ -335,8 +335,8 @@ namespace Aerospike.Test
 		{
 			MetricsPolicy firstPolicy = CreateInternalPolicy();
 			firstPolicy.LatencyColumns = 4;
-			MetricsRuntimeConfig first = new(firstPolicy);
-			MetricsRuntimeConfig second = new(
+			MetricsSettings first = new(firstPolicy);
+			MetricsSettings second = new(
 				new MetricsPolicy(firstPolicy) { LatencyColumns = 6 },
 				2,
 				first.Shape);
@@ -512,7 +512,7 @@ namespace Aerospike.Test
 				false);
 			new ConnectionOpen(
 				store,
-				store.RuntimeConfig,
+				store.Settings,
 				store.StartConnection(),
 				node).Succeed(node);
 			store.CompleteTend(store.StartTend(), 1);
@@ -570,7 +570,7 @@ namespace Aerospike.Test
 			MetricsAttempt attempt = BeginReadAttempt(call);
 			Assert.IsTrue(store.TryStartConnection(
 				out long connectionStart,
-				out MetricsRuntimeConfig connectionConfig));
+				out MetricsSettings connectionConfig));
 			ConnectionOpen connection = new(
 				store,
 				connectionConfig,
@@ -579,7 +579,7 @@ namespace Aerospike.Test
 			long tendStart = store.StartTend();
 
 			store.ApplyPolicy(new MetricsPolicy(policy) { LatencyColumns = 5 });
-			MetricsHistogramShape shape = store.RuntimeConfig.Shape;
+			MetricsHistogramShape shape = store.Settings.Shape;
 
 			attempt.AddBytes(3, 4);
 			Assert.IsTrue(attempt.TrySucceed(node));
@@ -645,14 +645,14 @@ namespace Aerospike.Test
 
 			ConnectionOpen nodeFailure = new(
 				store,
-				store.RuntimeConfig,
+				store.Settings,
 				store.StartConnection(),
 				node);
 			nodeFailure.Fail(ConnectionFailurePhase.Tls);
 
 			ConnectionOpen nodeSuccess = new(
 				store,
-				store.RuntimeConfig,
+				store.Settings,
 				store.StartConnection(),
 				node);
 			nodeSuccess.Succeed(node);
@@ -873,6 +873,181 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsDisableStopsReporterBeforeFinalSnapshot()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			Cluster cluster = scripted.Cluster;
+			Node node = cluster.Nodes[0];
+			GatedExporter exporter = new(node.Name);
+			scripted.EnableMetrics(GatedPolicy(TimeSpan.FromHours(1), exporter));
+			RemoveClusterNode(cluster, node);
+			MetricsManager manager = GetManager(cluster);
+			FieldInfo frozenField = typeof(MetricsManager).GetField(
+				"frozenSnapshot",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+
+			try
+			{
+				// The same delivery with a short interval wakes the running reporter. Its
+				// first periodic export holds the pending departed line and blocks.
+				scripted.EnableMetrics(GatedPolicy(TimeSpan.FromMilliseconds(20), exporter));
+				Assert.IsTrue(exporter.Entered.Wait(TimeSpan.FromSeconds(5)));
+				Task disable = Task.Run(scripted.DisableMetrics);
+
+				// If disable builds its final snapshot while the periodic export is in
+				// flight, the frozen snapshot appears here. Disable that stops the reporter
+				// first stays in the join, so the wait ends by the timeout.
+				SpinWait.SpinUntil(
+					() => frozenField.GetValue(manager) != null,
+					TimeSpan.FromMilliseconds(500));
+				exporter.Release.Set();
+				Assert.IsTrue(disable.Wait(TimeSpan.FromSeconds(10)));
+
+				(bool OnReporter, bool HasDeparted)[] exports = exporter.Exports;
+				Assert.AreEqual(
+					1,
+					exports.Count(item => item.HasDeparted),
+					"The departed line goes to the exporter once.");
+				Assert.IsFalse(
+					exports[^1].OnReporter,
+					"The final export is the last export.");
+			}
+			finally
+			{
+				exporter.Release.Set();
+			}
+		}
+
+		[TestMethod]
+		public void MetricsReconfigureDoesNotJoinReporterUnderListenerLock()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			Cluster cluster = scripted.Cluster;
+			MetricsManager manager = GetManager(cluster);
+			GatedExporter exporter = new();
+			GatedExporter added = new();
+			added.Release.Set();
+			scripted.EnableMetrics(GatedPolicy(TimeSpan.FromMilliseconds(20), exporter));
+			MetricsReporter old = manager.Reporter;
+			FieldInfo stopping = typeof(MetricsReporter).GetField(
+				"stopping",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			Task reconfigure = null;
+			bool lockTaken = false;
+
+			try
+			{
+				Assert.IsTrue(exporter.Entered.Wait(TimeSpan.FromSeconds(5)));
+				MetricsPolicy changed = GatedPolicy(TimeSpan.FromMilliseconds(20), exporter);
+				changed.AddExporter(added);
+				reconfigure = Task.Run(() => scripted.EnableMetrics(changed));
+				Assert.IsTrue(SpinWait.SpinUntil(
+					() => (bool)stopping.GetValue(old),
+					TimeSpan.FromSeconds(5)));
+
+				// The old reporter waits for the blocked export. The tend thread must not wait
+				// on the listener lock while it does.
+				Monitor.TryEnter(
+					cluster.listenerLock,
+					TimeSpan.FromSeconds(1),
+					ref lockTaken);
+				Assert.IsTrue(
+					lockTaken,
+					"The reporter join must not run while listenerLock is held.");
+				Assert.IsFalse(reconfigure.IsCompleted);
+			}
+			finally
+			{
+				if (lockTaken)
+				{
+					Monitor.Exit(cluster.listenerLock);
+				}
+				exporter.Release.Set();
+			}
+
+			Assert.IsTrue(reconfigure.Wait(TimeSpan.FromSeconds(10)));
+			Assert.AreNotSame(old, manager.Reporter);
+		}
+
+		[TestMethod]
+		public void MetricsReconfigureListenerFailureKeepsReporterRunning()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			Cluster cluster = scripted.Cluster;
+			MetricsManager manager = GetManager(cluster);
+			GatedExporter exporter = new();
+			exporter.Release.Set();
+			scripted.EnableMetrics(GatedPolicy(TimeSpan.FromMilliseconds(20), exporter));
+			Assert.IsTrue(exporter.Entered.Wait(TimeSpan.FromSeconds(5)));
+			MetricsPolicy changed = GatedPolicy(TimeSpan.FromMilliseconds(20), exporter);
+			changed.AddExporter(new GatedExporter());
+			changed.Listener = new FailingMetricsListener();
+
+			AssertThrows<InvalidOperationException>(() => scripted.EnableMetrics(changed));
+
+			Assert.IsNotNull(manager.Reporter);
+			int count = exporter.Count;
+			Assert.IsTrue(SpinWait.SpinUntil(
+				() => exporter.Count >= count + 2,
+				TimeSpan.FromSeconds(5)));
+		}
+
+		[TestMethod]
+		public void MetricsExplicitEnableDropsSlotsOfExportersLeftThePolicy()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			MetricsManager manager = GetManager(scripted.Cluster);
+			Dictionary<IMetricsExporter, MetricsManager.ExporterSlot> slots =
+				(Dictionary<IMetricsExporter, MetricsManager.ExporterSlot>)
+				typeof(MetricsManager).GetField(
+					"slotsByExporter",
+					BindingFlags.Instance | BindingFlags.NonPublic).GetValue(manager);
+			GatedExporter first = new();
+			GatedExporter second = new();
+			first.Release.Set();
+			second.Release.Set();
+
+			scripted.EnableMetrics(GatedPolicy(TimeSpan.FromHours(1), first));
+			Assert.IsTrue(slots.ContainsKey(first));
+
+			scripted.EnableMetrics(GatedPolicy(TimeSpan.FromHours(1), second));
+
+			Assert.IsFalse(slots.ContainsKey(first));
+			Assert.IsTrue(slots.ContainsKey(second));
+			Assert.AreEqual(1, slots.Count);
+		}
+
+		private static MetricsPolicy GatedPolicy(
+			TimeSpan interval,
+			IMetricsExporter exporter)
+		{
+			MetricsPolicy policy = new()
+			{
+				Exporter = MetricsExporterMode.Custom,
+				ExportInterval = interval,
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(1)
+			};
+			policy.AddExporter(exporter);
+			return policy;
+		}
+
+		private static MetricsManager GetManager(Cluster cluster)
+		{
+			return (MetricsManager)typeof(Cluster)
+				.GetField("metricsManager", BindingFlags.Instance | BindingFlags.NonPublic)
+				.GetValue(cluster);
+		}
+
+		[TestMethod]
 		public void MetricsRetiredNodeMetricsIgnoresWritesAndKeepsFinalCopy()
 		{
 			MetricsStore store = new(CreateInternalPolicy());
@@ -889,8 +1064,8 @@ namespace Aerospike.Test
 			metrics.AddFailure("ns", MetricsFailure.Error);
 
 			Assert.IsTrue(metrics.Retired);
-			MetricsDepartedNodeCapture departed =
-				store.CaptureDepartures(store.RuntimeConfig).Nodes.Single();
+			DepartedEntry departed =
+				store.CaptureDepartures(store.Settings).Nodes.Single();
 			Assert.AreEqual(1L, departed.View.Opened);
 			Assert.AreEqual(5L, departed.View.Namespaces["ns"].BytesIn);
 			Assert.AreEqual(6L, departed.View.Namespaces["ns"].BytesOut);
@@ -1526,7 +1701,7 @@ namespace Aerospike.Test
 				new TestMetricsRandom());
 			Assert.IsTrue(session.TryStartConnection(
 				out long successStart,
-				out MetricsRuntimeConfig successConfig));
+				out MetricsSettings successConfig));
 			ConnectionOpen success = new(
 				session,
 				successConfig,
@@ -1534,7 +1709,7 @@ namespace Aerospike.Test
 				null);
 			Assert.IsTrue(session.TryStartConnection(
 				out long failureStart,
-				out MetricsRuntimeConfig failureConfig));
+				out MetricsSettings failureConfig));
 			ConnectionOpen failure = new(
 				session,
 				failureConfig,
@@ -1615,8 +1790,8 @@ namespace Aerospike.Test
 
 			MetricsStoreSnapshot view = session.Read();
 			Assert.AreEqual(0, view.Nodes.Count);
-			MetricsDepartedNodeCapture departed =
-				session.CaptureDepartures(session.RuntimeConfig).Nodes.Single();
+			DepartedEntry departed =
+				session.CaptureDepartures(session.Settings).Nodes.Single();
 			Assert.AreEqual(node.Name, departed.Name);
 			Assert.AreEqual(1L, departed.View.Opened);
 		}
@@ -1642,7 +1817,7 @@ namespace Aerospike.Test
 
 			store.RetireNode("N1", "127.0.0.1", 3000, 0, null);
 			MetricsNodeView departed =
-				store.CaptureDepartures(store.RuntimeConfig).Nodes.Single().View;
+				store.CaptureDepartures(store.Settings).Nodes.Single().View;
 			Assert.AreEqual(2L, departed.Opened);
 			Assert.AreEqual(0L, departed.Closed);
 		}
@@ -2714,7 +2889,7 @@ namespace Aerospike.Test
 		{
 			return new ConnectionOpen(
 				store,
-				store.RuntimeConfig,
+				store.Settings,
 				store.StartConnection(),
 				null);
 		}
@@ -3016,7 +3191,7 @@ namespace Aerospike.Test
 			Assert.IsNotNull(validator.connectionMetrics);
 			validator.connectionMetrics.Succeed(node);
 
-			LatencyBuckets expected = store.RuntimeConfig.Shape.CreateBuckets();
+			LatencyBuckets expected = store.Settings.Shape.CreateBuckets();
 			expected.AddNanoseconds(80_000_000);
 			long[] actual = store.Read().Nodes[node.Name].ConnectionLatency.ToArray();
 
@@ -3812,6 +3987,55 @@ namespace Aerospike.Test
 			public void Export(MetricsSnapshot snapshot)
 			{
 				Snapshot = snapshot;
+			}
+		}
+
+		/// <summary>
+		/// The first export blocks until released. Every export records the thread kind and
+		/// whether the snapshot holds a departed line of the tracked node.
+		/// </summary>
+		private sealed class GatedExporter : IMetricsExporter
+		{
+			private readonly string trackedName;
+			private readonly object sync = new();
+			private readonly List<(bool OnReporter, bool HasDeparted)> exports = new();
+			private int calls;
+			internal readonly ManualResetEventSlim Entered = new(false);
+			internal readonly ManualResetEventSlim Release = new(false);
+
+			internal GatedExporter(string trackedName = null)
+			{
+				this.trackedName = trackedName;
+			}
+
+			internal int Count => Volatile.Read(ref calls);
+
+			internal (bool OnReporter, bool HasDeparted)[] Exports
+			{
+				get
+				{
+					lock (sync)
+					{
+						return exports.ToArray();
+					}
+				}
+			}
+
+			public void Export(MetricsSnapshot snapshot)
+			{
+				lock (sync)
+				{
+					exports.Add((
+						Thread.CurrentThread.Name == "metrics-reporter",
+						trackedName != null &&
+							snapshot.NodesDeparted.Any(item => item.Name == trackedName)));
+				}
+
+				if (Interlocked.Increment(ref calls) == 1)
+				{
+					Entered.Set();
+					Release.Wait();
+				}
 			}
 		}
 

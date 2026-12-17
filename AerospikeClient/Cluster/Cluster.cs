@@ -196,23 +196,16 @@ namespace Aerospike.Client
 			MetricsEnabled && MetricsPolicy?.OperationalEnabled == true;
 		private MetricsPolicy metricsPolicyBase = new();
 		internal volatile IMetricsListener metricsListener;
-		private readonly MetricsManager metricsManager = new();
-		private MetricsStore metricsStore
-		{
-			get => metricsManager.Store;
-			set => metricsManager.Store = value;
-		}
-		internal MetricsStore MetricsStore => metricsStore;
-		private MetricsPublication metricsPublication
-		{
-			get => metricsManager.Publication;
-			set => metricsManager.Publication = value;
-		}
-		internal bool metricsStopping;
+		private readonly MetricsManager metricsManager;
+		internal MetricsStore MetricsStore => metricsManager.Store;
+		private MetricsStore metricsStore => metricsManager.Store;
+		internal volatile bool metricsStopping;
 		[ThreadStatic]
 		private static MetricsScope apiMetricsScope;
 		private object metricsLifecycleLock => metricsManager.LifecycleLock;
-		internal readonly object metricsLock = new();
+		// Serializes the calls of the metrics listener (tend thread and lifecycle). Lock order:
+		// the manager LifecycleLock, then this lock.
+		internal readonly object listenerLock = new();
 		private volatile int retryCount;
 		private volatile int commandCount;
 		private volatile int delayQueueTimeoutCount;
@@ -229,6 +222,7 @@ namespace Aerospike.Client
 			}
 			*/
 
+			metricsManager = new MetricsManager(this);
 			this.client = client;
 			this.configPath = configPath;
 			this.clusterName = (policy.clusterName != null) ? policy.clusterName : "";
@@ -338,14 +332,6 @@ namespace Aerospike.Client
 				cancelToken = cancel.Token;
 
 				configInterval = client.configProvider != null ? client.configProvider.Interval : IConfigProvider.DEFAULT_CONFIG_INTERVAL;
-				MetricsPolicy initialMetricsPolicy = new()
-				{
-					OperationalEnabled = false,
-					UsageEnabled = false
-				};
-				metricsStore = metricsManager.CreateStore(
-					initialMetricsPolicy,
-					false);
 			}
 			catch
 			{
@@ -479,10 +465,7 @@ namespace Aerospike.Client
 
 			if (configData.GetMetricsEnabled() == true)
 			{
-				lock (metricsLock)
-				{
-					metricsManager.EnableConfigured(this, MetricsPolicy);
-				}
+				metricsManager.EnableConfigured(MetricsPolicy);
 			}
 
 			// Run cluster tend thread.
@@ -914,7 +897,7 @@ namespace Aerospike.Client
 			}
 
 			// Perform metrics snapshot
-			lock (metricsLock)
+			lock (listenerLock)
 			{
 				if (MetricsEnabled &&
 					!metricsStopping &&
@@ -1273,7 +1256,7 @@ namespace Aerospike.Client
 			IEnumerable<Node> addedNodes,
 			HashSet<Node> removedNodes = null)
 		{
-			lock (metricsLock)
+			lock (metricsLifecycleLock)
 			{
 				if (removedNodes != null)
 				{
@@ -1283,7 +1266,7 @@ namespace Aerospike.Client
 					}
 				}
 				nodes = nodeArray;
-				metricsManager.OnNodesAdded(this, addedNodes);
+				metricsManager.OnNodesAdded(addedNodes);
 			}
 		}
 
@@ -1345,7 +1328,7 @@ namespace Aerospike.Client
 					nodesMap.Remove(node.Name);
 				}
 
-				lock (metricsLock)
+				lock (listenerLock)
 				{
 					if (MetricsEnabled &&
 						!metricsStopping &&
@@ -1613,39 +1596,18 @@ namespace Aerospike.Client
 			AerospikeClient.MergedPolicyBundle candidatePolicies =
 				client.CreateMergedPolicies(candidateProvider);
 
-			lock (metricsLock)
+			// The apply lock. A file change on the watcher thread bumps the revision at any time,
+			// so the staged revision is checked again here, and a newer revision stays pending.
+			lock (metricsLifecycleLock)
 			{
-				MetricsPolicy previousMetricsPolicy = MetricsPolicy;
-
 				if (stagedConfig != null && !yamlProvider.IsCurrent(stagedConfig))
 				{
 					return;
 				}
 
-				candidatePolicy.restartRequired = MetricsPolicy != null &&
-					(candidatePolicy.LatencyColumns != MetricsPolicy.LatencyColumns ||
-					candidatePolicy.LatencyShift != MetricsPolicy.LatencyShift ||
-					candidatePolicy.LatencyUnit != MetricsPolicy.LatencyUnit);
-				bool desiredMetricsEnabled = MetricsEnabled;
-
-				if (candidateConfig != null && candidateConfig.HasMetrics())
-				{
-					desiredMetricsEnabled =
-						candidateConfig.GetMetricsEnabled().Value;
-				}
-				MetricsManager.DeliveryCandidate deliveryCandidate =
-					desiredMetricsEnabled
-						? metricsManager.PrepareDelivery(
-							this,
-							candidatePolicy,
-							previousMetricsPolicy)
-						: null;
 				metricsManager.ApplyConfiguration(
-					this,
 					candidatePolicy,
-					previousMetricsPolicy,
-					desiredMetricsEnabled,
-					deliveryCandidate,
+					candidateConfig,
 					candidateClientPolicy.AppId);
 
 				if (stagedConfig != null)
@@ -1694,7 +1656,7 @@ namespace Aerospike.Client
 		/// <param name="policy"></param>
 		public void EnableMetrics(MetricsPolicy policy)
 		{
-			metricsManager.Enable(this, policy);
+			metricsManager.Enable(policy);
 		}
 
 		internal bool AllowExplicitMetricsEnable()
@@ -1712,7 +1674,7 @@ namespace Aerospike.Client
 
 		public void DisableMetrics()
 		{
-			metricsManager.Disable(this);
+			metricsManager.Disable();
 		}
 
 		internal bool AllowExplicitMetricsDisable()
@@ -1725,63 +1687,6 @@ namespace Aerospike.Client
 				return false;
 			}
 			return true;
-		}
-
-		internal void PublishMetrics(
-			MetricsStore store,
-			MetricsPolicy policy,
-			string publicationAppId = null,
-			bool overridePublicationAppId = false)
-		{
-			if (store == null)
-			{
-				return;
-			}
-
-			metricsPublication = CreateMetricsPublication(
-				store,
-				store.RuntimeConfig,
-				policy,
-				publicationAppId,
-				overridePublicationAppId);
-		}
-
-		internal MetricsPublication CreateMetricsPublication(
-			MetricsStore store,
-			MetricsRuntimeConfig config,
-			MetricsPolicy policy,
-			string publicationAppId = null,
-			bool overridePublicationAppId = false)
-		{
-			Dictionary<string, string> labels = policy?.labels == null
-				? new Dictionary<string, string>()
-				: new Dictionary<string, string>(policy.labels);
-			string fileAppId = overridePublicationAppId
-				? publicationAppId
-				: appId;
-
-			if (string.IsNullOrEmpty(fileAppId) && user?.Length > 0)
-			{
-				fileAppId =
-					ByteUtil.Utf8ToString(user, 0, user.Length);
-			}
-			string metricsAppId = fileAppId;
-			if (string.IsNullOrEmpty(metricsAppId))
-			{
-				metricsAppId = "not-set";
-			}
-
-			return new MetricsPublication(
-				store,
-				config,
-				new ReadOnlyDictionary<string, string>(labels),
-				metricsAppId,
-				fileAppId ?? string.Empty);
-		}
-
-		private void RejectMetricsLifecycleFromExporter()
-		{
-			metricsManager.RejectLifecycleFromExporter();
 		}
 
 		protected virtual AerospikeClient GetAerospikeClient()
@@ -2265,7 +2170,7 @@ namespace Aerospike.Client
 				return default;
 			}
 
-			MetricsCall owned = metricsManager.BeginCall(this, operation, mode);
+			MetricsCall owned = metricsManager.BeginCall(operation, mode);
 			apiMetricsScope = owned == null
 				? default
 				: new MetricsScope(this, owned, false);
@@ -2303,18 +2208,13 @@ namespace Aerospike.Client
 		/// </summary>
 		public MetricsSnapshot GetMetricsSnapshot()
 		{
-			return metricsManager.BuildSnapshot(this);
+			return metricsManager.BuildSnapshot();
 		}
 
 		internal MetricsStoreSnapshot ReadMetrics(
 			MetricsProcessSampler processSampler = null)
 		{
-			lock (metricsLock)
-			{
-				return metricsManager.ReadStoreSnapshot(
-					this,
-					processSampler);
-			}
+			return metricsManager.ReadStoreSnapshot(processSampler);
 		}
 
 		/// <summary>
@@ -2330,7 +2230,7 @@ namespace Aerospike.Client
 			if (store != null &&
 				store.TryStartConnection(
 					out long now,
-					out MetricsRuntimeConfig runtimeConfig))
+					out MetricsSettings runtimeConfig))
 			{
 				return new ConnectionOpen(
 					store,
@@ -2490,7 +2390,7 @@ namespace Aerospike.Client
 
 		public void Close()
 		{
-			RejectMetricsLifecycleFromExporter();
+			metricsManager.RejectLifecycleFromExporter();
 
 			if (Log.DebugEnabled())
 			{
@@ -2545,31 +2445,9 @@ namespace Aerospike.Client
 				tendThread.Join();
 			}
 
-			lock (metricsLifecycleLock)
-			{
-				lock (metricsLock)
-				{
-					try
-					{
-						metricsManager.RetireInactiveNodes(this);
-
-						if (MetricsEnabled)
-						{
-							metricsManager.DisableForClose(this);
-						}
-					}
-					catch (Exception e)
-					{
-						Log.Warn("DisableMetrics failed: " + Util.GetErrorMessage(e));
-						metricsManager.FailClosed(this, metricsStore);
-					}
-
-					metricsManager.StopDelivery(this);
-					metricsListener = null;
-					metricsPolicyBase = new MetricsPolicy();
-					MetricsPolicy = new MetricsPolicy();
-				}
-			}
+			metricsManager.Close();
+			metricsPolicyBase = new MetricsPolicy();
+			MetricsPolicy = new MetricsPolicy();
 
 			// Must copy array reference for copy on write semantics to work.
 			Node[] nodeArray = nodes;

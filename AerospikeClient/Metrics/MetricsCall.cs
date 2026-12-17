@@ -497,14 +497,14 @@ namespace Aerospike.Client
 		private const int AuthRecorded = 8;
 
 		private readonly MetricsStore store;
-		private readonly MetricsRuntimeConfig runtimeConfig;
+		private readonly MetricsSettings runtimeConfig;
 		private readonly long startTimestamp;
 		private readonly Node node;
 		private int state;
 
 		internal ConnectionOpen(
 			MetricsStore store,
-			MetricsRuntimeConfig runtimeConfig,
+			MetricsSettings runtimeConfig,
 			long startTimestamp,
 			Node node)
 		{

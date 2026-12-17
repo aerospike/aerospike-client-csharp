@@ -27,6 +27,15 @@ namespace Aerospike.Client
 		long GetTimestamp();
 
 		long GetElapsedNanoseconds(long startTimestamp);
+
+		/// <summary>
+		/// Block for at most the given time or until the event is set. The reporter thread waits
+		/// here, so a test clock can control its schedule.
+		/// </summary>
+		void Wait(AutoResetEvent wake, int milliseconds)
+		{
+			wake.WaitOne(milliseconds);
+		}
 	}
 
 	internal sealed class SystemMetricsClock : IMetricsClock
@@ -127,36 +136,6 @@ namespace Aerospike.Client
 			Span<byte> bytes = stackalloc byte[sizeof(ulong)];
 			Random.Shared.NextBytes(bytes);
 			return BitConverter.ToUInt64(bytes);
-		}
-	}
-
-	internal sealed class MetricsRuntimeConfig
-	{
-		internal readonly long PolicyGeneration;
-		internal readonly bool OperationalEnabled;
-		internal readonly bool UsageEnabled;
-		internal readonly ulong SampleRange;
-		internal readonly ulong SampleThreshold;
-		internal readonly MetricsHistogramShape Shape;
-
-		internal MetricsRuntimeConfig(
-			MetricsPolicy policy,
-			long policyGeneration = 1,
-			MetricsHistogramShape previousShape = null)
-		{
-			policy.Validate();
-
-			PolicyGeneration = policyGeneration;
-			OperationalEnabled = policy.OperationalEnabled;
-			UsageEnabled = policy.UsageEnabled;
-			SampleRange = policy.Sampler.Range;
-			SampleThreshold = policy.Sampler.Threshold;
-			Shape = previousShape?.Matches(policy) == true
-				? previousShape
-				: new MetricsHistogramShape(
-					policy.LatencyUnit,
-					policy.LatencyColumns,
-					policy.LatencyShift);
 		}
 	}
 }

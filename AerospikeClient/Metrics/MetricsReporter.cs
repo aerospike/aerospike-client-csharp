@@ -15,94 +15,33 @@
  * the License.
  */
 
-using System.Diagnostics;
-
 namespace Aerospike.Client
 {
-	internal interface IMetricsReporterScheduler : IDisposable
-	{
-		long Frequency { get; }
-		long Timestamp { get; }
-		void Set();
-		void Wait(int milliseconds);
-	}
-
-	internal sealed class MetricsReporterScheduler
-		: IMetricsReporterScheduler
-	{
-		private readonly AutoResetEvent wake = new(false);
-
-		public long Frequency => Stopwatch.Frequency;
-		public long Timestamp => Stopwatch.GetTimestamp();
-
-		public void Set()
-		{
-			wake.Set();
-		}
-
-		public void Wait(int milliseconds)
-		{
-			wake.WaitOne(milliseconds);
-		}
-
-		public void Dispose()
-		{
-			wake.Dispose();
-		}
-	}
-
-	internal sealed class MetricsReporterConfig
-	{
-		internal readonly TimeSpan Interval;
-
-		internal MetricsReporterConfig(TimeSpan interval)
-		{
-			Interval = interval;
-		}
-	}
-
+	/// <summary>
+	/// The timer thread of the exporters. One cycle runs every interval, measured from the end of
+	/// the previous cycle, so missed ticks coalesce into one export. The thread holds no store:
+	/// the cycle action reads what it needs from the manager.
+	/// </summary>
 	internal sealed class MetricsReporter
 	{
-		[ThreadStatic]
-		private static MetricsReporter callbackReporter;
-
-		private sealed class FinalRequest
-		{
-			internal readonly MetricsSnapshot Snapshot;
-			internal readonly ManualResetEventSlim Completed = new(false);
-			internal bool AllSucceeded;
-
-			internal FinalRequest(MetricsSnapshot snapshot)
-			{
-				Snapshot = snapshot;
-			}
-		}
-
 		private readonly object sync = new();
-		private readonly ManualResetEventSlim idle = new(true);
+		private readonly AutoResetEvent wake = new(false);
 		private readonly Action exportCycle;
-		private readonly Func<MetricsSnapshot, bool> finalExport;
-		private readonly IMetricsReporterScheduler scheduler;
+		private readonly IMetricsClock clock;
 		private readonly Thread thread;
-		private MetricsReporterConfig config;
-		private long configGeneration;
-		private bool quiesced = true;
+		private TimeSpan interval;
+		private long intervalGeneration;
+		private bool started;
 		private bool stopping;
-		private FinalRequest finalRequest;
-
-		internal bool InCallback => ReferenceEquals(callbackReporter, this);
 
 		internal MetricsReporter(
-			MetricsReporterConfig config,
+			TimeSpan interval,
 			Action exportCycle,
-			Func<MetricsSnapshot, bool> finalExport,
-			IMetricsReporterScheduler scheduler = null)
+			IMetricsClock clock = null)
 		{
-			this.config = config;
+			this.interval = interval;
 			this.exportCycle = exportCycle;
-			this.finalExport = finalExport;
-			this.scheduler =
-				scheduler ?? new MetricsReporterScheduler();
+			this.clock = clock ?? SystemMetricsClock.Instance;
 			thread = new Thread(Run)
 			{
 				IsBackground = true,
@@ -113,68 +52,34 @@ namespace Aerospike.Client
 		internal void Start()
 		{
 			thread.Start();
+			started = true;
 		}
 
-		internal void DisposeNotStarted()
+		/// <summary>
+		/// A changed interval restarts the wait of the running thread.
+		/// </summary>
+		internal void SetInterval(TimeSpan replacement)
 		{
-			scheduler.Dispose();
-			idle.Dispose();
-		}
-
-		internal void Reconfigure(MetricsReporterConfig replacement)
-		{
-			lock (sync)
-			{
-				bool intervalChanged = config.Interval != replacement.Interval;
-				config = replacement;
-				if (intervalChanged)
-				{
-					configGeneration++;
-				}
-			}
-			scheduler.Set();
-		}
-
-		internal void Quiesce()
-		{
-			lock (sync)
-			{
-				quiesced = true;
-			}
-			scheduler.Set();
-			idle.Wait();
-		}
-
-		internal void Resume()
-		{
-			lock (sync)
-			{
-				if (stopping || !quiesced)
-				{
-					return;
-				}
-				quiesced = false;
-			}
-			scheduler.Set();
-		}
-
-		internal bool ExportFinal(MetricsSnapshot snapshot)
-		{
-			FinalRequest request = new(snapshot);
-
 			lock (sync)
 			{
 				if (stopping)
 				{
-					return false;
+					return;
 				}
-				finalRequest = request;
+
+				if (interval != replacement)
+				{
+					interval = replacement;
+					intervalGeneration++;
+				}
+				wake.Set();
 			}
-			scheduler.Set();
-			request.Completed.Wait();
-			return request.AllSucceeded;
 		}
 
+		/// <summary>
+		/// Stop the thread and wait for the cycle in flight. A reporter that never started only
+		/// releases its event.
+		/// </summary>
 		internal void Stop()
 		{
 			lock (sync)
@@ -185,23 +90,23 @@ namespace Aerospike.Client
 				}
 				stopping = true;
 			}
-			scheduler.Set();
-			thread.Join();
-			scheduler.Dispose();
-			idle.Dispose();
+			wake.Set();
+
+			if (started)
+			{
+				thread.Join();
+			}
+			wake.Dispose();
 		}
 
 		private void Run()
 		{
 			long observedGeneration = -1;
-			long nextDeadline = 0;
+			long periodStart = 0;
 
 			while (true)
 			{
-				MetricsReporterConfig current;
-				FinalRequest final;
-				bool runRegular = false;
-				int waitMilliseconds = Timeout.Infinite;
+				TimeSpan current;
 
 				lock (sync)
 				{
@@ -209,132 +114,53 @@ namespace Aerospike.Client
 					{
 						return;
 					}
+					current = interval;
 
-					current = config;
-					final = finalRequest;
-
-					if (final != null)
+					if (observedGeneration != intervalGeneration)
 					{
-						finalRequest = null;
-						BeginCallback();
-					}
-					else if (!quiesced)
-					{
-						long now = scheduler.Timestamp;
-
-						if (observedGeneration != configGeneration)
-						{
-							observedGeneration = configGeneration;
-							nextDeadline = Add(
-								now,
-								current.Interval,
-								scheduler.Frequency);
-						}
-
-						if (now >= nextDeadline)
-						{
-							BeginCallback();
-							runRegular = true;
-						}
-						else
-						{
-							waitMilliseconds = GetWaitMilliseconds(
-								now,
-								nextDeadline,
-								scheduler.Frequency);
-						}
+						observedGeneration = intervalGeneration;
+						periodStart = clock.GetTimestamp();
 					}
 				}
 
-				if (final != null)
+				long intervalNanoseconds = ToNanoseconds(current);
+				long elapsed = clock.GetElapsedNanoseconds(periodStart);
+
+				if (elapsed < intervalNanoseconds)
 				{
-					try
-					{
-						callbackReporter = this;
-						final.AllSucceeded = finalExport(final.Snapshot);
-					}
-					finally
-					{
-						callbackReporter = null;
-						EndCallback();
-						final.Completed.Set();
-					}
+					clock.Wait(wake, GetWaitMilliseconds(intervalNanoseconds - elapsed));
 					continue;
 				}
 
-				if (runRegular)
+				try
 				{
-					try
-					{
-						callbackReporter = this;
-						exportCycle();
-					}
-					catch (Exception e)
-					{
-						Log.Warn("Metrics reporter snapshot failed: " +
-							Util.GetErrorMessage(e));
-					}
-					finally
-					{
-						callbackReporter = null;
-						EndCallback();
-
-						lock (sync)
-						{
-							observedGeneration = configGeneration;
-							nextDeadline = Add(
-								scheduler.Timestamp,
-								config.Interval,
-								scheduler.Frequency);
-						}
-					}
-					continue;
+					exportCycle();
+				}
+				catch (Exception e)
+				{
+					Log.Warn("Metrics reporter snapshot failed: " + Util.GetErrorMessage(e));
 				}
 
-				scheduler.Wait(waitMilliseconds);
+				lock (sync)
+				{
+					observedGeneration = intervalGeneration;
+					periodStart = clock.GetTimestamp();
+				}
 			}
 		}
 
-		private void BeginCallback()
+		private static long ToNanoseconds(TimeSpan span)
 		{
-			idle.Reset();
+			double nanoseconds = span.TotalMilliseconds * 1_000_000d;
+			return nanoseconds >= long.MaxValue ? long.MaxValue : (long)Math.Ceiling(nanoseconds);
 		}
 
-		private void EndCallback()
+		private static int GetWaitMilliseconds(long nanoseconds)
 		{
-			lock (sync)
-			{
-				idle.Set();
-			}
-		}
-
-		private static long Add(
-			long timestamp,
-			TimeSpan interval,
-			long frequency)
-		{
-			double ticks = interval.TotalSeconds * frequency;
-
-			if (ticks >= long.MaxValue - timestamp)
-			{
-				return long.MaxValue;
-			}
-			return timestamp + (long)Math.Ceiling(ticks);
-		}
-
-		private static int GetWaitMilliseconds(
-			long now,
-			long deadline,
-			long frequency)
-		{
-			double milliseconds =
-				(deadline - now) * 1000.0 / frequency;
-
-			if (milliseconds >= int.MaxValue)
-			{
-				return int.MaxValue;
-			}
-			return Math.Max(1, (int)Math.Ceiling(milliseconds));
+			double milliseconds = nanoseconds / 1_000_000d;
+			return milliseconds >= int.MaxValue
+				? int.MaxValue
+				: Math.Max(1, (int)Math.Ceiling(milliseconds));
 		}
 	}
 }
