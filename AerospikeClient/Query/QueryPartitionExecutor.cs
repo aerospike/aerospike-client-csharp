@@ -59,7 +59,7 @@ namespace Aerospike.Client
 			this.tracker = tracker;
 			this.recordSet = new RecordSet(this, policy.recordQueueSize, cancel.Token);
 			this.apiMetricsContext = cluster.CaptureApiMetricsContext();
-			this.apiMetricsContext.TransferToIterator();
+			this.apiMetricsContext.DeferCompletionToIterator();
 			this.queryMetrics = cluster.BeginQueryMetrics(apiMetricsContext);
 			this.reducer = statement.ResolveReduce();
 			cluster.AddCommandCount();

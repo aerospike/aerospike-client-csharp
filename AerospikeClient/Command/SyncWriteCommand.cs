@@ -24,7 +24,7 @@ namespace Aerospike.Client
 		private readonly Partition partition;
 
 		public SyncWriteCommand(Cluster cluster, WritePolicy writePolicy, Key key)
-			: this(cluster, writePolicy, key, true)
+			: this(cluster, writePolicy, key, CommandOrigin.UserCall)
 		{
 		}
 
@@ -32,15 +32,15 @@ namespace Aerospike.Client
 			Cluster cluster,
 			WritePolicy writePolicy,
 			Key key,
-			bool recordUserCall)
-			: base(cluster, writePolicy, key.ns, recordUserCall)
+			CommandOrigin origin)
+			: base(cluster, writePolicy, key.ns, origin)
 		{
 			StartCommandMetrics();
 			this.writePolicy = writePolicy;
 			this.key = key;
 			this.partition = Partition.Write(cluster, writePolicy, key);
 			cluster.AddCommandCount();
-			if (recordUserCall)
+			if (origin == CommandOrigin.UserCall)
 			{
 				cluster.RecordApiUsage(ApiExecutionMode.Blocking);
 			}

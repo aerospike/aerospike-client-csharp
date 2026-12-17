@@ -27,7 +27,7 @@ namespace Aerospike.Client
 			AsyncCluster cluster,
 			WritePolicy writePolicy,
 			Key key)
-			: this(cluster, writePolicy, key, true)
+			: this(cluster, writePolicy, key, CommandOrigin.UserCall)
 		{
 		}
 
@@ -36,15 +36,15 @@ namespace Aerospike.Client
 			AsyncCluster cluster,
 			WritePolicy writePolicy,
 			Key key,
-			bool recordUserCall
-		) : base(cluster, writePolicy, key.ns, recordUserCall)
+			CommandOrigin origin
+		) : base(cluster, writePolicy, key.ns, origin)
 		{
 			StartCommandMetrics();
 			this.writePolicy = writePolicy;
 			this.Key = key;
 			this.partition = Partition.Write(cluster, policy, key);
 			cluster.AddCommandCount();
-			if (recordUserCall)
+			if (origin == CommandOrigin.UserCall)
 			{
 				cluster.RecordApiUsage(ApiExecutionMode.Deferred);
 			}

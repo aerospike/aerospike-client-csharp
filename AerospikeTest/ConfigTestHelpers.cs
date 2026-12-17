@@ -105,7 +105,9 @@ namespace Aerospike.Test
 			this.previousConfigUrl = previousConfigUrl;
 		}
 
-		public static ConfigAsyncClientScope Create(string yamlContent)
+		public static ConfigAsyncClientScope Create(
+			string yamlContent,
+			Action<AsyncClientPolicy> configure = null)
 		{
 			string previousConfigUrl = Environment.GetEnvironmentVariable("AEROSPIKE_CLIENT_CONFIG_URL");
 			string yamlPath = Path.Combine(Path.GetTempPath(), $"as-async-config-{Guid.NewGuid():N}.yaml");
@@ -127,8 +129,15 @@ namespace Aerospike.Test
 				policy.password = SuiteHelpers.password;
 			}
 
+			configure?.Invoke(policy);
 			AsyncClient client = new(policy, SuiteHelpers.hosts);
 			return new ConfigAsyncClientScope(client, yamlPath, previousConfigUrl);
+		}
+
+		public void RewriteYaml(string yamlContent)
+		{
+			File.WriteAllText(yamlPath, yamlContent);
+			ConfigTestHelpers.TriggerConfigReload(Client);
 		}
 
 		public void Dispose()

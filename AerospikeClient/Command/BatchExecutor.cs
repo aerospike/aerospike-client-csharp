@@ -25,7 +25,7 @@ namespace Aerospike.Client
 			IBatchCommand[] commands,
 			BatchStatus status)
 		{
-			Execute(cluster, policy, commands, status, true);
+			Execute(cluster, policy, commands, status, CommandOrigin.UserCall);
 		}
 
 		internal static void Execute(
@@ -33,11 +33,11 @@ namespace Aerospike.Client
 			BatchPolicy policy,
 			IBatchCommand[] commands,
 			BatchStatus status,
-			bool recordUserCall)
+			CommandOrigin origin)
 		{
 			cluster.AddCommandCount();
 			CommandCountMetricsHandle commandMetrics = default;
-			if (recordUserCall)
+			if (origin == CommandOrigin.UserCall)
 			{
 				commandMetrics = cluster.AddMetricsCommandCount();
 				cluster.RecordApiUsage(ApiExecutionMode.Blocking);
@@ -81,7 +81,7 @@ namespace Aerospike.Client
 			IBatchCommand command,
 			BatchStatus status)
 		{
-			Execute(cluster, command, status, true);
+			Execute(cluster, command, status, CommandOrigin.UserCall);
 		}
 
 		public static void Execute(IBatchCommand command, BatchStatus status)
@@ -94,11 +94,11 @@ namespace Aerospike.Client
 			Cluster cluster,
 			IBatchCommand command,
 			BatchStatus status,
-			bool recordUserCall)
+			CommandOrigin origin)
 		{
 			cluster.AddCommandCount();
 			CommandCountMetricsHandle commandMetrics = default;
-			if (recordUserCall)
+			if (origin == CommandOrigin.UserCall)
 			{
 				commandMetrics = cluster.AddMetricsCommandCount();
 				cluster.RecordApiUsage(ApiExecutionMode.Blocking);

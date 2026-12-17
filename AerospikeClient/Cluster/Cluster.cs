@@ -1628,10 +1628,7 @@ namespace Aerospike.Client
 			IConfigurationData candidateConfig = candidateProvider.ConfigurationData;
 			MetricsPolicy candidatePolicy = new MetricsPolicy(metricsPolicyBase, candidateConfig);
 			candidatePolicy.Validate();
-			ClientPolicy basePolicy =
-				client.clientPolicyBase ?? client.GetClientPolicy();
-			ClientPolicy candidateClientPolicy =
-				new(basePolicy, candidateProvider);
+			ClientPolicy candidateClientPolicy = MergeClientPolicy(candidateProvider);
 			ValidateClusterConfig(candidateClientPolicy, true);
 			AerospikeClient.MergedPolicyBundle candidatePolicies =
 				client.CreateMergedPolicies(candidateProvider);
@@ -1680,7 +1677,7 @@ namespace Aerospike.Client
 					client.configProvider = candidateProvider;
 				}
 
-				client.clientPolicy = candidateClientPolicy;
+				PublishClientPolicy(candidateClientPolicy);
 				// Registered plugins are built once. Keep any built during this merge (a provider
 				// published after start) so later reloads reuse them.
 				client.clientPolicyBase?.AdoptRegisteredPlugins(candidateClientPolicy);
@@ -1818,6 +1815,24 @@ namespace Aerospike.Client
 		protected virtual AerospikeClient GetAerospikeClient()
 		{
 			return client;
+		}
+
+		/// <summary>
+		/// Merge the construction policy with the configuration of a reload candidate.
+		/// </summary>
+		private protected virtual ClientPolicy MergeClientPolicy(IConfigProvider provider)
+		{
+			ClientPolicy basePolicy = client.clientPolicyBase ?? client.GetClientPolicy();
+			return new ClientPolicy(basePolicy, provider);
+		}
+
+		/// <summary>
+		/// Make the merged policy of a committed reload the policy that
+		/// <see cref="AerospikeClient.GetClientPolicy"/> returns.
+		/// </summary>
+		private protected virtual void PublishClientPolicy(ClientPolicy policy)
+		{
+			client.clientPolicy = policy;
 		}
 
 		protected virtual void UpdateClientPolicy()
@@ -2358,7 +2373,9 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Return an immutable metrics snapshot. This method is available before metrics are
-		/// enabled, while collection is active, and after collection is disabled.
+		/// enabled, while collection is active, and after collection is disabled. It also works
+		/// after the cluster is closed. The snapshot then shows the final values of the last
+		/// metrics session. A call that completes after the close does not change it.
 		/// </summary>
 		public MetricsSnapshot GetMetricsSnapshot()
 		{

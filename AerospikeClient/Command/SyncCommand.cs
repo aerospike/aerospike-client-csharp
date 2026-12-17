@@ -34,7 +34,7 @@ namespace Aerospike.Client
 		private bool commandMetricsClientTimeout;
 		private bool queryServerMetrics;
 		private QueryMetricsHandle queryMetrics;
-		private readonly bool collectCommandMetrics;
+		private readonly CommandOrigin origin;
 		private MetricsCallContext apiMetricsContext;
 		private IReadOnlyList<string> metricsNamespaces;
 
@@ -42,7 +42,7 @@ namespace Aerospike.Client
 		/// Default constructor.
 		/// </summary>
 		public SyncCommand(Cluster cluster, Policy policy, string ns)
-			: this(cluster, policy, ns, true)
+			: this(cluster, policy, ns, CommandOrigin.UserCall)
 		{
 		}
 
@@ -50,14 +50,14 @@ namespace Aerospike.Client
 			Cluster cluster,
 			Policy policy,
 			string ns,
-			bool collectCommandMetrics)
+			CommandOrigin origin)
 			: base(policy.socketTimeout, policy.totalTimeout, policy.maxRetries)
 		{
 			this.cluster = cluster;
 			this.policy = policy;
 			this.deadline = DateTime.MinValue;
 			this.ns = ns;
-			this.collectCommandMetrics = collectCommandMetrics;
+			this.origin = origin;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
 			this.vectorSupported = cluster.hasVector;
 		}
@@ -72,7 +72,7 @@ namespace Aerospike.Client
 			this.policy = policy;
 			this.deadline = DateTime.MinValue;
 			this.ns = ns;
-			this.collectCommandMetrics = true;
+			this.origin = CommandOrigin.UserCall;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
 			this.vectorSupported = cluster.hasVector;
 		}
@@ -478,7 +478,7 @@ namespace Aerospike.Client
 			}
 			commandMetricsStarted = true;
 
-			if (!collectCommandMetrics && !apiMetricsContext.CompatibilityOnly)
+			if (origin == CommandOrigin.Internal && !apiMetricsContext.CompatibilityOnly)
 			{
 				return;
 			}

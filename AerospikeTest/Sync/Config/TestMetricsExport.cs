@@ -777,6 +777,42 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsYamlStageDoesNotReuseStaleKeys()
+		{
+			// StageConfig binds into fresh data. A key that a later file drops must not
+			// survive the reload.
+			using ConfigClientScope scope = ConfigClientScope.Create("""
+				version: 1.2.0
+				dynamic:
+				  read:
+				    max_retries: 20
+				    socket_timeout: 750
+				""");
+			IConfigProvider provider =
+				ConfigTestHelpers.GetConfigProvider(scope.Client);
+			Assert.AreEqual(
+				20,
+				provider.ConfigurationData.dynamicConfig.read.max_retries);
+			ConfigTestHelpers.WaitForReadMaxRetries(scope.Client, 20);
+
+			scope.RewriteYaml("""
+				version: 1.2.0
+				dynamic:
+				  read:
+				    socket_timeout: 800
+				""");
+
+			IConfigurationData reloaded = provider.ConfigurationData;
+			Assert.AreEqual(800, reloaded.dynamicConfig.read.socket_timeout);
+			Assert.IsNull(
+				reloaded.dynamicConfig.read.max_retries,
+				"max_retries was removed from the file");
+			Assert.AreEqual(
+				new Policy().maxRetries,
+				ConfigTestHelpers.GetMergedReadPolicy(scope.Client).maxRetries);
+		}
+
+		[TestMethod]
 		public void MetricsReporterExportsPeriodicAndFinalSnapshots()
 		{
 			CountingExporter exporter = new();

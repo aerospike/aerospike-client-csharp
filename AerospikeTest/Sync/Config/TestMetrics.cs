@@ -1759,6 +1759,31 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsBatchNodeReleasedOverloadsHaveNoMetricsNamespace()
+		{
+			Node node = client.Cluster.Nodes[0];
+
+			// Released constructor and AddKey: the namespace is unknown, so no metrics row.
+			BatchNode unknown = new(node, 4, 0);
+			unknown.AddKey(1);
+			Assert.IsNull(unknown.ns);
+			Assert.AreEqual(0, unknown.MetricsNamespaces.Count);
+
+			// Known namespace, then a key of unknown namespace: the node is not homogeneous,
+			// and only the known namespace gets a row.
+			BatchNode known = new(node, 4, 0, SuiteHelpers.ns);
+			Assert.AreEqual(SuiteHelpers.ns, known.ns);
+			CollectionAssert.AreEqual(
+				new[] { SuiteHelpers.ns },
+				known.MetricsNamespaces.ToArray());
+			known.AddKey(1);
+			Assert.IsNull(known.ns);
+			CollectionAssert.AreEqual(
+				new[] { SuiteHelpers.ns },
+				known.MetricsNamespaces.ToArray());
+		}
+
+		[TestMethod]
 		public void MetricsReadViewsAreImmutableAndSessionIdentified()
 		{
 			Node node = client.Cluster.Nodes[0];
@@ -2575,6 +2600,274 @@ namespace Aerospike.Test
 			Assert.IsTrue(bytesOut > 0);
 			Assert.AreEqual(1L, reads);
 			Assert.AreEqual(1L, writes);
+		}
+
+		// Ownership of one metrics call (review comment 4). Each test fixes one rule of
+		// the ownership table: who completes the call, and that a second completion is ignored.
+
+		private MetricsCallContext BeginOwnershipCall(
+			ApiMetricsOperation operation,
+			out MetricsStore store)
+		{
+			store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+			Assert.IsTrue(store.BeginApiCall(
+				operation,
+				ApiExecutionMode.Blocking,
+				out bool sampled));
+			Assert.IsTrue(sampled);
+			return new MetricsCallContext(
+				client.Cluster,
+				store,
+				operation,
+				ApiExecutionMode.Blocking,
+				sampled);
+		}
+
+		private static long CallReadLatencyCount(MetricsStore store) =>
+			store.Read().CallLatency[Latency.LatencyType.READ].Sum();
+
+		[TestMethod]
+		public void MetricsCallCompletesAtMostOnce()
+		{
+			MetricsCallContext success = BeginOwnershipCall(
+				ApiMetricsOperation.Read,
+				out MetricsStore successStore);
+			success.CompleteSuccess();
+			success.CompleteFailure();
+			success.CompleteSuccess();
+			Assert.AreEqual(1L, CallReadLatencyCount(successStore));
+
+			MetricsCallContext failure = BeginOwnershipCall(
+				ApiMetricsOperation.Read,
+				out MetricsStore failureStore);
+			failure.CompleteFailure();
+			failure.CompleteSuccess();
+			Assert.AreEqual(0L, CallReadLatencyCount(failureStore));
+		}
+
+		[TestMethod]
+		public void MetricsCallDeferredScopeDoesNotComplete()
+		{
+			MetricsCallContext asyncCall = BeginOwnershipCall(
+				ApiMetricsOperation.Read,
+				out MetricsStore asyncStore);
+			asyncCall.DeferCompletionToAsyncCommand();
+			asyncCall.MarkSuccessfulWork();
+			asyncCall.CompleteScope();
+			Assert.AreEqual(0L, CallReadLatencyCount(asyncStore));
+			asyncCall.CompleteSuccess();
+			asyncCall.CompleteSuccess();
+			Assert.AreEqual(1L, CallReadLatencyCount(asyncStore));
+
+			MetricsCallContext iterator = BeginOwnershipCall(
+				ApiMetricsOperation.Read,
+				out MetricsStore iteratorStore);
+			iterator.DeferCompletionToIterator();
+			iterator.MarkSuccessfulWork();
+			iterator.CompleteScope();
+			Assert.AreEqual(0L, CallReadLatencyCount(iteratorStore));
+			iterator.CompleteSuccess();
+			Assert.AreEqual(1L, CallReadLatencyCount(iteratorStore));
+		}
+
+		[TestMethod]
+		public void MetricsCallScopeWithoutWorkIsFailure()
+		{
+			MetricsCallContext failed = BeginOwnershipCall(
+				ApiMetricsOperation.Read,
+				out MetricsStore failedStore);
+			failed.CompleteScope();
+			failed.CompleteSuccess();
+			Assert.AreEqual(0L, CallReadLatencyCount(failedStore));
+
+			MetricsCallContext worked = BeginOwnershipCall(
+				ApiMetricsOperation.Read,
+				out MetricsStore workedStore);
+			worked.MarkSuccessfulWork();
+			worked.CompleteScope();
+			worked.CompleteScope();
+			Assert.AreEqual(1L, CallReadLatencyCount(workedStore));
+		}
+
+		[TestMethod]
+		public void MetricsCallAbandonedQueryCountsOnce()
+		{
+			MetricsCallContext call = BeginOwnershipCall(
+				ApiMetricsOperation.Query,
+				out MetricsStore store);
+			call.CompleteAbandoned();
+			call.CompleteAbandoned();
+			call.CompleteSuccess();
+			Assert.AreEqual(1L, store.Read().QueryAbandoned);
+		}
+
+		[TestMethod]
+		public void MetricsCallCompletionAfterDisableIsIgnored()
+		{
+			client.DisableMetrics();
+			client.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = client.Cluster;
+
+			try
+			{
+				using (ApiMetricsCall done = cluster.BeginPointApiMetrics(
+					ApiMetricsOperation.Read,
+					SuiteHelpers.ns,
+					ApiExecutionMode.Blocking))
+				{
+					cluster.CaptureApiMetricsContext().CompleteSuccess();
+				}
+
+				using ApiMetricsCall inFlight = cluster.BeginPointApiMetrics(
+					ApiMetricsOperation.Read,
+					SuiteHelpers.ns,
+					ApiExecutionMode.Blocking);
+				MetricsCallContext context = cluster.CaptureApiMetricsContext();
+				client.DisableMetrics();
+
+				MetricsSnapshot before = client.GetMetricsSnapshot();
+				Assert.AreEqual(1L, before.Cluster.Latency.Read.Sum());
+				context.CompleteSuccess();
+				MetricsSnapshot after = client.GetMetricsSnapshot();
+
+				Assert.AreEqual(
+					before.Cluster.Latency.Read.Sum(),
+					after.Cluster.Latency.Read.Sum());
+				Assert.AreEqual(before.Cluster.CommandCount, after.Cluster.CommandCount);
+			}
+			finally
+			{
+				client.DisableMetrics();
+			}
+		}
+
+		[TestMethod]
+		public void MetricsCallCompletionAfterCloseDoesNotThrow()
+		{
+			AerospikeClient closing = new(
+				ConfigClientScope.CreateClientPolicy(),
+				SuiteHelpers.hosts);
+
+			try
+			{
+				closing.EnableMetrics(ScriptedMetricsPolicy());
+				Cluster cluster = closing.Cluster;
+				MetricsSnapshot before;
+				MetricsSnapshot after;
+
+				// Control: a completion before the close changes the counts.
+				using (ApiMetricsCall done = cluster.BeginPointApiMetrics(
+					ApiMetricsOperation.Read,
+					SuiteHelpers.ns,
+					ApiExecutionMode.Blocking))
+				{
+					cluster.CaptureApiMetricsContext().CompleteSuccess();
+				}
+
+				using (ApiMetricsCall inFlight = cluster.BeginPointApiMetrics(
+					ApiMetricsOperation.Read,
+					SuiteHelpers.ns,
+					ApiExecutionMode.Blocking))
+				{
+					MetricsCallContext context = cluster.CaptureApiMetricsContext();
+					closing.Close();
+					before = closing.GetMetricsSnapshot();
+					context.CompleteSuccess();
+					context.CompleteFailure();
+					after = closing.GetMetricsSnapshot();
+				}
+
+				Assert.AreEqual(1L, before.Cluster.Latency.Read.Sum());
+				Assert.AreEqual(
+					before.Cluster.Latency.Read.Sum(),
+					after.Cluster.Latency.Read.Sum());
+				Assert.AreEqual(before.Cluster.CommandCount, after.Cluster.CommandCount);
+			}
+			finally
+			{
+				closing.Close();
+			}
+		}
+
+		[TestMethod]
+		public void MetricsIteratorCloseAndDisposeCompleteOnce()
+		{
+			TestQueryExecutor closed = new();
+			RecordSet closedSet = new(closed, 4, CancellationToken.None);
+			closedSet.Close();
+			closedSet.Close();
+			closedSet.Dispose();
+			Assert.AreEqual(1, closed.AbandonedCount);
+			Assert.AreEqual(0, closed.SuccessCount);
+			Assert.AreEqual(0, closed.FailureCount);
+
+			TestQueryExecutor finished = new();
+			RecordSet finishedSet = new(finished, 4, CancellationToken.None);
+			finishedSet.Put(RecordSet.END);
+			Assert.IsFalse(finishedSet.Next());
+			finishedSet.Close();
+			finishedSet.Dispose();
+			Assert.AreEqual(1, finished.SuccessCount);
+			Assert.AreEqual(0, finished.AbandonedCount);
+			Assert.AreEqual(0, finished.FailureCount);
+		}
+
+		[TestMethod]
+		public void MetricsCommandOriginInternalNeverCounts()
+		{
+			client.DisableMetrics();
+			MetricsPolicy metricsPolicy = ScriptedMetricsPolicy();
+			metricsPolicy.UsageEnabled = true;
+			client.EnableMetrics(metricsPolicy);
+			Cluster cluster = client.Cluster;
+			Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "metrics-command-origin");
+			WritePolicy policy = new();
+
+			try
+			{
+				MetricsSnapshot start = client.GetMetricsSnapshot();
+				_ = new TestOriginWriteCommand(cluster, policy, key, userCall: false);
+				MetricsSnapshot internalOnly = client.GetMetricsSnapshot();
+				Assert.AreEqual(start.Usage.ApiBlocking, internalOnly.Usage.ApiBlocking);
+				Assert.AreEqual(start.Cluster.CommandCount, internalOnly.Cluster.CommandCount);
+
+				// Control: a user call is counted, so the check above can fail.
+				_ = new TestOriginWriteCommand(cluster, policy, key, userCall: true);
+				MetricsSnapshot user = client.GetMetricsSnapshot();
+				Assert.AreEqual(start.Usage.ApiBlocking + 1, user.Usage.ApiBlocking);
+				Assert.AreEqual(start.Cluster.CommandCount + 1, user.Cluster.CommandCount);
+			}
+			finally
+			{
+				client.DisableMetrics();
+			}
+		}
+
+		private sealed class TestOriginWriteCommand : SyncWriteCommand
+		{
+			internal TestOriginWriteCommand(
+				Cluster cluster,
+				WritePolicy policy,
+				Key key,
+				bool userCall)
+				: base(
+					cluster,
+					policy,
+					key,
+					userCall ? CommandOrigin.UserCall : CommandOrigin.Internal)
+			{
+			}
+
+			protected internal override void WriteBuffer()
+			{
+			}
+
+			protected internal override void ParseResult(Node node, Connection conn)
+			{
+			}
 		}
 
 		private static void AssertThrows<T>(Action action) where T : Exception

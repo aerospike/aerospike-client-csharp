@@ -524,7 +524,7 @@ namespace Aerospike.Client
 		}
 
 		public readonly Node node;
-		public string ns;
+		internal string ns;
 		public int[] offsets;
 		public int offsetsSize;
 		private bool homogeneousNamespace = true;
@@ -534,6 +534,15 @@ namespace Aerospike.Client
 		internal IReadOnlyList<string> MetricsNamespaces =>
 			namespaces.OrderBy(value => value, StringComparer.Ordinal).ToArray();
 
+		/// <summary>
+		/// Create a batch node whose namespace is unknown. Kept for source and binary
+		/// compatibility; metrics then skip the namespace split for this node.
+		/// </summary>
+		public BatchNode(Node node, int capacity, int offset)
+			: this(node, capacity, offset, null)
+		{
+		}
+
 		public BatchNode(Node node, int capacity, int offset, string ns)
 		{
 			this.node = node;
@@ -541,7 +550,7 @@ namespace Aerospike.Client
 			this.offsets = new int[capacity];
 			this.offsets[0] = offset;
 			this.offsetsSize = 1;
-			namespaces.Add(ns ?? string.Empty);
+			AddMetricsNamespace(ns);
 		}
 
 		public BatchNode(Node node, Key[] keys)
@@ -572,6 +581,15 @@ namespace Aerospike.Client
 			}
 		}
 
+		/// <summary>
+		/// Add a key whose namespace is unknown. Kept for source and binary compatibility.
+		/// Metrics skip the namespace split for such a key.
+		/// </summary>
+		public void AddKey(int offset)
+		{
+			AddKey(offset, null);
+		}
+
 		public void AddKey(int offset, string ns)
 		{
 			if (offsetsSize >= offsets.Length)
@@ -584,9 +602,18 @@ namespace Aerospike.Client
 			UpdateNamespace(ns);
 		}
 
+		// A null namespace means unknown. It is not a namespace, so it adds no metrics row.
+		private void AddMetricsNamespace(string candidate)
+		{
+			if (candidate != null)
+			{
+				namespaces.Add(candidate);
+			}
+		}
+
 		private void UpdateNamespace(string candidate)
 		{
-			namespaces.Add(candidate ?? string.Empty);
+			AddMetricsNamespace(candidate);
 
 			if (homogeneousNamespace && !string.Equals(ns, candidate, StringComparison.Ordinal))
 			{

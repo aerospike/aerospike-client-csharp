@@ -751,7 +751,7 @@ namespace Aerospike.Client
 			return Latency.LatencyType.BATCH;
 		}
 
-		protected void SetRowError(Key key)
+		internal void SetRowError(Key key)
 		{
 			RecordBatchRecordFailure(batch.node, key.ns, resultCode);
 			status.SetRowError();

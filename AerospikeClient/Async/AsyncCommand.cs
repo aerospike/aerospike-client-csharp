@@ -36,6 +36,26 @@ namespace Aerospike.Client
 		private const int FAIL_SOCKET_TIMEOUT = 8;
 		private const int FAIL_QUEUE_ERROR = 9;
 
+		/// <summary>
+		/// Values of <see cref="openingConnection"/>. They are separate from the command
+		/// state constants above (for example FAIL_TOTAL_TIMEOUT is also 3).
+		/// The field is an int because the Interlocked and Volatile calls need an int.
+		/// </summary>
+		private static class OpeningState
+		{
+			/// <summary>The command did not open a connection. It reused a pooled one.</summary>
+			internal const int NotOpening = 0;
+
+			/// <summary>The command opens a connection. The open metric is not complete yet.</summary>
+			internal const int Opening = 1;
+
+			/// <summary>The connection opened and the open metric completed.</summary>
+			internal const int Opened = 2;
+
+			/// <summary>The open failed and the open failure metric was recorded.</summary>
+			internal const int OpenFailed = 3;
+		}
+
 		protected internal readonly AsyncCluster cluster;
 		protected internal Policy policy;
 		private AsyncConnection conn;
@@ -65,7 +85,7 @@ namespace Aerospike.Client
 		private MetricsRpcAttempt commandMetricsAttempt;
 		private bool commandMetricsStarted;
 		private QueryServerMetricsState queryServerMetrics;
-		private readonly bool collectCommandMetrics;
+		private readonly CommandOrigin origin;
 		private ConnectionMetricsHandle connectionMetrics;
 		private int openingConnection;
 		private MetricsCallContext apiMetricsContext;
@@ -75,7 +95,7 @@ namespace Aerospike.Client
 		/// Default Constructor.
 		/// </summary>
 		public AsyncCommand(AsyncCluster cluster, Policy policy, string ns)
-			: this(cluster, policy, ns, true)
+			: this(cluster, policy, ns, CommandOrigin.UserCall)
 		{
 		}
 
@@ -83,14 +103,14 @@ namespace Aerospike.Client
 			AsyncCluster cluster,
 			Policy policy,
 			string ns,
-			bool collectCommandMetrics)
+			CommandOrigin origin)
 			: base(policy.socketTimeout, policy.totalTimeout, policy.maxRetries)
 		{
 			this.cluster = cluster;
 			this.policy = policy;
 			this.metricsEnabled = cluster.MetricsOperationalEnabled;
 			this.ns = ns;
-			this.collectCommandMetrics = collectCommandMetrics;
+			this.origin = origin;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
 			this.vectorSupported = cluster.hasVector;
 		}
@@ -105,7 +125,7 @@ namespace Aerospike.Client
 			this.policy = policy;
 			this.metricsEnabled = cluster.MetricsOperationalEnabled;
 			this.ns = ns;
-			this.collectCommandMetrics = true;
+			this.origin = CommandOrigin.UserCall;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
 			this.vectorSupported = cluster.hasVector;
 		}
@@ -129,7 +149,7 @@ namespace Aerospike.Client
 			this.commandMetrics = other.commandMetrics;
 			this.commandMetricsStarted = other.commandMetricsStarted;
 			this.queryServerMetrics = other.queryServerMetrics;
-			this.collectCommandMetrics = other.collectCommandMetrics;
+			this.origin = other.origin;
 			this.apiMetricsContext = other.apiMetricsContext;
 			this.metricsNamespaces = other.metricsNamespaces;
 			// Match counter so a pre-send ConnectionFailed on the retry cannot rewind prior sends.
@@ -147,6 +167,11 @@ namespace Aerospike.Client
 				commandMetricsStarted = false;
 				StartCommandMetrics();
 			}
+		}
+
+		public void SetBatchRetry(AsyncCommand other)
+		{
+			SetBatchRetry(other, null, null);
 		}
 
 		public void SetBatchRetry(
@@ -181,7 +206,9 @@ namespace Aerospike.Client
 			}
 			try
 			{
-				apiMetricsContext.TransferToAsync();
+				// The API scope that created the call returns before this command ends.
+				// It must not complete the call. OnSuccess or OnFailure completes it.
+				apiMetricsContext.DeferCompletionToAsyncCommand();
 				cluster.ScheduleCommandExecution(this);
 			}
 			catch (AerospikeException.CommandRejected ae)
@@ -311,7 +338,7 @@ namespace Aerospike.Client
 				{
 					node.IncrAsyncConnTotal();
 					connectionMetrics = cluster.StartConnectionMetrics(node);
-					Volatile.Write(ref openingConnection, 1);
+					Volatile.Write(ref openingConnection, OpeningState.Opening);
 					try
 					{
 						conn = node.CreateAsyncConnection(this);
@@ -399,13 +426,13 @@ namespace Aerospike.Client
 
 				int opening = Volatile.Read(ref openingConnection);
 
-				if (opening != 0)
+				if (opening != OpeningState.NotOpening)
 				{
-					if (opening != 1 ||
+					if (opening != OpeningState.Opening ||
 						Interlocked.CompareExchange(
 						ref openingConnection,
-						2,
-						1) != 1)
+						OpeningState.Opened,
+						OpeningState.Opening) != OpeningState.Opening)
 					{
 						return;
 					}
@@ -609,7 +636,7 @@ namespace Aerospike.Client
 				{
 					inAuthenticate = false;
 					if (!opening &&
-						Volatile.Read(ref openingConnection) != 3)
+						Volatile.Read(ref openingConnection) != OpeningState.OpenFailed)
 					{
 						cluster.RecordConnectionFailure(
 							node,
@@ -688,7 +715,7 @@ namespace Aerospike.Client
 					: ConnectionFailurePhase.Open);
 			if (!opening &&
 				authenticating &&
-				Volatile.Read(ref openingConnection) != 3)
+				Volatile.Read(ref openingConnection) != OpeningState.OpenFailed)
 			{
 				cluster.RecordConnectionFailure(
 					node,
@@ -720,8 +747,8 @@ namespace Aerospike.Client
 		{
 			if (Interlocked.CompareExchange(
 				ref openingConnection,
-				3,
-				1) == 1)
+				OpeningState.OpenFailed,
+				OpeningState.Opening) == OpeningState.Opening)
 			{
 				connectionMetrics.Fail(phase);
 				return true;
@@ -1103,7 +1130,7 @@ namespace Aerospike.Client
 				}
 			}
 
-			if (apiMetricsContext.CommandOwnsCall)
+			if (OwnsApiCall)
 			{
 				apiMetricsContext.CompleteSuccess();
 			}
@@ -1172,11 +1199,17 @@ namespace Aerospike.Client
 			}
 		}
 
+		// This command completes the user call only if it is the user's own command.
+		// An internal command (for example the transaction monitor add-keys command that runs
+		// before a transaction write) never completes the call. The user's command does.
+		private bool OwnsApiCall =>
+			origin == CommandOrigin.UserCall && apiMetricsContext.CommandOwnsCall;
+
 		internal void FailBeforeExecution(AerospikeException ae)
 		{
 			commandMetricsAttempt?.TryFail(null, ae, false);
 			queryServerMetrics?.Complete();
-			if (apiMetricsContext.CommandOwnsCall)
+			if (OwnsApiCall)
 			{
 				apiMetricsContext.CompleteFailure();
 			}
@@ -1189,7 +1222,7 @@ namespace Aerospike.Client
 			{
 				commandMetricsAttempt?.TryFail(null, ae, false);
 				queryServerMetrics?.Complete();
-				if (apiMetricsContext.CommandOwnsCall)
+				if (OwnsApiCall)
 				{
 					apiMetricsContext.CompleteFailure();
 				}
@@ -1243,7 +1276,7 @@ namespace Aerospike.Client
 				bool clientTimeout = ae is AerospikeException.Timeout timeout && timeout.client;
 				commandMetricsAttempt?.TryFail(node, ae, clientTimeout);
 				queryServerMetrics?.Complete();
-				if (apiMetricsContext.CommandOwnsCall)
+				if (OwnsApiCall)
 				{
 					apiMetricsContext.CompleteFailure();
 				}
@@ -1301,7 +1334,7 @@ namespace Aerospike.Client
 			}
 			commandMetricsStarted = true;
 
-			if (!collectCommandMetrics && !apiMetricsContext.CompatibilityOnly)
+			if (origin == CommandOrigin.Internal && !apiMetricsContext.CompatibilityOnly)
 			{
 				return;
 			}

@@ -260,6 +260,20 @@ namespace Aerospike.Client
 			return true;
 		}
 
+		/// <summary>
+		/// Build a candidate configuration without publishing it. The caller applies the
+		/// candidate to the cluster and then commits it, so a failed apply leaves the previous
+		/// revision in place.
+		/// </summary>
+		// Why stage and commit instead of "bind and apply":
+		// 1. Fresh data. supportedVersions holds factories, so each stage binds into a new
+		//    ConfigurationData. Binding into one shared instance keeps the keys of an older
+		//    file after a reload (a key that the new file drops would stay set).
+		// 2. All or nothing. The provider publishes the new data only in Commit, after the
+		//    cluster applied it. If the apply throws (for example a metrics reporter that
+		//    cannot start), ConfigurationData still holds the previous revision.
+		// Tests: MetricsYamlStageDoesNotReuseStaleKeys (1) and
+		// MetricsYamlReporterFailureKeepsPreviousRevision (2).
 		internal StagedConfig StageConfig(bool initial)
 		{
 			long candidateRevision = Volatile.Read(ref revision);

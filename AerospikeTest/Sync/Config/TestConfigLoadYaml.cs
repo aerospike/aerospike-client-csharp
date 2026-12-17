@@ -174,6 +174,86 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void AsyncClientGetClientPolicyReflectsReload()
+		{
+			// asyncMaxCommands is not YAML-managed, so a reload must keep it.
+			using ConfigAsyncClientScope scope = ConfigAsyncClientScope.Create(
+				"""
+				version: 1.0.0
+				dynamic:
+				  client:
+				    timeout: 4000
+				""",
+				policy => policy.asyncMaxCommands = 123);
+			Assert.AreEqual(4000, scope.Client.GetClientPolicy().timeout);
+			Assert.AreEqual(123, scope.Client.GetClientPolicy().asyncMaxCommands);
+			Assert.AreEqual(123, ((AsyncCluster)scope.Client.Cluster).maxCommands);
+
+			scope.RewriteYaml("""
+				version: 1.0.0
+				dynamic:
+				  client:
+				    timeout: 4500
+				""");
+
+			AsyncClientPolicy reloaded =
+				scope.Client.GetClientPolicy() as AsyncClientPolicy;
+			Assert.IsNotNull(reloaded, "GetClientPolicy() must stay an AsyncClientPolicy");
+			Assert.AreEqual(4500, reloaded.timeout);
+			Assert.AreEqual(123, reloaded.asyncMaxCommands);
+			// The cluster runtime keeps the value that it read at construction.
+			Assert.AreEqual(123, ((AsyncCluster)scope.Client.Cluster).maxCommands);
+		}
+
+		[TestMethod]
+		public void AsyncClientReloadDropsRemovedDynamicKey()
+		{
+			// A reload starts from the construction policy, so a dynamic key that a later
+			// file drops returns to the value of the user's policy (SuiteHelpers.timeout).
+			using ConfigAsyncClientScope scope = ConfigAsyncClientScope.Create(
+				"""
+				version: 1.0.0
+				dynamic:
+				  client:
+				    timeout: 4000
+				""",
+				policy => policy.asyncMaxCommands = 123);
+			AsyncCluster cluster = (AsyncCluster)scope.Client.Cluster;
+			Assert.AreEqual(4000, scope.Client.GetClientPolicy().timeout);
+			Assert.AreEqual(4000, cluster.connectionTimeout);
+
+			// Dynamic section stays, the key is dropped.
+			scope.RewriteYaml("""
+				version: 1.0.0
+				dynamic:
+				  client:
+				    app_id: async_reload_test
+				""");
+			AssertAsyncPolicy(scope.Client, cluster, SuiteHelpers.timeout);
+
+			scope.RewriteYaml("""
+				version: 1.0.0
+				dynamic:
+				  client:
+				    timeout: 4200
+				""");
+			AssertAsyncPolicy(scope.Client, cluster, 4200);
+
+			// The whole dynamic section is dropped.
+			scope.RewriteYaml(ConfigTestHelpers.ReloadRemoveDynamicYaml);
+			AssertAsyncPolicy(scope.Client, cluster, SuiteHelpers.timeout);
+		}
+
+		private static void AssertAsyncPolicy(AsyncClient client, AsyncCluster cluster, int timeout)
+		{
+			AsyncClientPolicy policy = client.GetClientPolicy() as AsyncClientPolicy;
+			Assert.IsNotNull(policy);
+			Assert.AreEqual(timeout, policy.timeout);
+			Assert.AreEqual(timeout, cluster.connectionTimeout);
+			Assert.AreEqual(123, policy.asyncMaxCommands);
+		}
+
+		[TestMethod]
 		public void ConfigMissingFile()
 		{
 			string previousConfigUrl = Environment.GetEnvironmentVariable("AEROSPIKE_CLIENT_CONFIG_URL");

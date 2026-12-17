@@ -28,8 +28,8 @@ namespace Aerospike.Client
 			AsyncCluster cluster,
 			Policy policy,
 			string ns,
-			bool collectCommandMetrics)
-			: base(cluster, policy, ns, collectCommandMetrics)
+			CommandOrigin origin)
+			: base(cluster, policy, ns, origin)
 		{
 		}
 

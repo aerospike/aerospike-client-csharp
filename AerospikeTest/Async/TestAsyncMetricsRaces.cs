@@ -236,6 +236,64 @@ namespace Aerospike.Test
 			Assert.AreEqual(0, retryConnection.CloseCount);
 		}
 
+		[TestMethod]
+		public void MetricsAsyncInternalCommandNeverCompletesUserCall()
+		{
+			// A transaction write runs the monitor add-keys command (Internal) before the
+			// user's write. The add-keys command must not complete the call. The user's write
+			// does, so a failed write is recorded as a failed call.
+			AsyncCluster cluster = (AsyncCluster)SuiteHelpers.asyncClient.Cluster;
+			SuiteHelpers.asyncClient.DisableMetrics();
+			SuiteHelpers.asyncClient.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(1)
+			});
+
+			try
+			{
+				using AsyncRaceHarness harness = new();
+
+				using (ApiMetricsCall failed = cluster.BeginPointApiMetrics(
+					ApiMetricsOperation.Write,
+					SuiteHelpers.ns,
+					ApiExecutionMode.Deferred))
+				{
+					MetricsCallContext call = cluster.CaptureApiMetricsContext();
+					AsyncRun addKeys = harness.Start(0, origin: CommandOrigin.Internal);
+					addKeys.Connection.DeliverResponse(ReceivedBytes);
+					addKeys.Command.Succeed();
+					Assert.AreEqual(1, addKeys.Outcome.Successes);
+
+					// The user's write then fails.
+					call.CompleteFailure();
+				}
+				Assert.AreEqual(
+					0L,
+					SuiteHelpers.asyncClient.GetMetricsSnapshot().Cluster.Latency.Write.Sum(),
+					"The internal command completed the call as a success.");
+
+				// Control: the user's own command completes the call.
+				using (ApiMetricsCall succeeded = cluster.BeginPointApiMetrics(
+					ApiMetricsOperation.Write,
+					SuiteHelpers.ns,
+					ApiExecutionMode.Deferred))
+				{
+					AsyncRun write = harness.Start(0);
+					write.Connection.DeliverResponse(ReceivedBytes);
+					write.Command.Succeed();
+				}
+				Assert.AreEqual(
+					1L,
+					SuiteHelpers.asyncClient.GetMetricsSnapshot().Cluster.Latency.Write.Sum());
+			}
+			finally
+			{
+				SuiteHelpers.asyncClient.DisableMetrics();
+			}
+		}
+
 		private static void AssertSocketTimeoutFailure(AsyncRun run)
 		{
 			Assert.AreEqual(0, run.Outcome.Successes);
@@ -469,7 +527,10 @@ namespace Aerospike.Test
 					});
 			}
 
-			internal AsyncRun Start(int maxRetries, bool allowClone = false)
+			internal AsyncRun Start(
+				int maxRetries,
+				bool allowClone = false,
+				CommandOrigin origin = CommandOrigin.UserCall)
 			{
 				DrainPool();
 				node.ResetErrorRate();
@@ -495,7 +556,8 @@ namespace Aerospike.Test
 						SuiteHelpers.ns,
 						Latency.LatencyType.READ,
 						true),
-					outcome);
+					outcome,
+					origin);
 				ControlledAsyncConnection connection = PoolConnection();
 
 				command.Start();
@@ -647,8 +709,9 @@ namespace Aerospike.Test
 				Policy policy,
 				AsyncNode target,
 				CommandMetricsHandle metrics,
-				AsyncOutcome outcome)
-				: base(cluster, policy, SuiteHelpers.ns)
+				AsyncOutcome outcome,
+				CommandOrigin origin)
+				: base(cluster, policy, SuiteHelpers.ns, origin)
 			{
 				this.target = target;
 				this.outcome = outcome;

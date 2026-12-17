@@ -33,6 +33,14 @@ namespace Aerospike.Client
 		/// <summary>
 		/// Batch and server execute constructor.
 		/// </summary>
+		protected internal MultiCommand(Cluster cluster, Policy policy, Node node, bool isOperation)
+			: this(cluster, policy, node, null, isOperation)
+		{
+		}
+
+		/// <summary>
+		/// Batch and server execute constructor with the batch namespace.
+		/// </summary>
 		protected internal MultiCommand(Cluster cluster, Policy policy, Node node, string ns, bool isOperation)
 			: base(cluster, policy, ns)
 		{

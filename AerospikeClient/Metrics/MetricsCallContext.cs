@@ -52,6 +52,37 @@ namespace Aerospike.Client
 		CompatibilityOnly
 	}
 
+	/// <summary>
+	/// Completion state of one user call. The call completes at most once: the first of
+	/// <see cref="CompleteSuccess"/>, <see cref="CompleteFailure"/> and
+	/// <see cref="CompleteAbandoned"/> wins, and every later one is ignored.
+	/// <para>
+	/// Who completes the call:
+	/// </para>
+	/// <list type="table">
+	/// <item><term>Sync point call</term><description>The API scope (<see cref="ApiMetricsCall"/>)
+	/// completes it in <see cref="CompleteScope"/>: success if the command called
+	/// <see cref="MarkSuccessfulWork"/>, otherwise failure.</description></item>
+	/// <item><term>Async call</term><description>The async command completes it in
+	/// OnSuccess or OnFailure. <see cref="DeferCompletionToAsyncCommand"/> makes the scope
+	/// skip completion. If scheduling is rejected, a command that owns the call completes it
+	/// once as a failure and rethrows.</description></item>
+	/// <item><term>Iterator (query, scan)</term><description>The executor completes it at the
+	/// end of the stream, on Close, or by abandon. <see cref="DeferCompletionToIterator"/>
+	/// makes the scope skip completion. Abandon counts once.</description></item>
+	/// <item><term>Batch node commands</term><description>They have
+	/// <see cref="CommandOrigin.UserCall"/> (they record attempt metrics), but they never
+	/// complete the call as a success: only point commands own a call (CommandOwnsCall). The
+	/// batch executor completes it. A failed sync node command marks the call failed, as the
+	/// batch exception does.</description></item>
+	/// <item><term>Transaction commands</term><description>They have
+	/// <see cref="CommandOrigin.Internal"/>. In the async path they never complete the call.
+	/// The user's own command (a transaction write) or the commit coordinator does.</description></item>
+	/// <item><term>Disable, re-enable, client close</term><description>The call holds its own store.
+	/// No registry of open calls exists. A completion that arrives after the store is frozen is
+	/// ignored. A call that never completes is dropped. It cannot leak or block.</description></item>
+	/// </list>
+	/// </summary>
 	internal sealed class MetricsCallState
 	{
 		private readonly MetricsStore store;
@@ -78,12 +109,18 @@ namespace Aerospike.Client
 				: 0;
 		}
 
-		internal void TransferToIterator()
+		/// <summary>
+		/// The iterator (query or scan executor) completes this call. The API scope must not.
+		/// </summary>
+		internal void DeferCompletionToIterator()
 		{
 			Volatile.Write(ref iteratorOwned, 1);
 		}
 
-		internal void TransferToAsync()
+		/// <summary>
+		/// The async command completes this call. The sync API scope must not.
+		/// </summary>
+		internal void DeferCompletionToAsyncCommand()
 		{
 			Volatile.Write(ref asyncOwned, 1);
 		}
@@ -225,14 +262,14 @@ namespace Aerospike.Client
 				: null;
 		}
 
-		internal void TransferToIterator()
+		internal void DeferCompletionToIterator()
 		{
-			callState?.TransferToIterator();
+			callState?.DeferCompletionToIterator();
 		}
 
-		internal void TransferToAsync()
+		internal void DeferCompletionToAsyncCommand()
 		{
-			callState?.TransferToAsync();
+			callState?.DeferCompletionToAsyncCommand();
 		}
 
 		internal void MarkSuccessfulWork()
@@ -280,9 +317,9 @@ namespace Aerospike.Client
 			this.owned = owned;
 		}
 
-		internal void TransferToIterator()
+		internal void DeferCompletionToIterator()
 		{
-			owned.TransferToIterator();
+			owned.DeferCompletionToIterator();
 		}
 
 		public void Dispose()

@@ -27,6 +27,14 @@ namespace Aerospike.Client
 		/// <summary>
 		/// Batch constructor.
 		/// </summary>
+		public AsyncMultiCommand(AsyncCluster cluster, Policy policy, AsyncNode node, bool isOperation)
+			: this(cluster, policy, node, null, isOperation)
+		{
+		}
+
+		/// <summary>
+		/// Batch constructor with the batch namespace.
+		/// </summary>
 		public AsyncMultiCommand(AsyncCluster cluster, Policy policy, AsyncNode node, string ns, bool isOperation)
 			: base(cluster, policy, ns)
 		{

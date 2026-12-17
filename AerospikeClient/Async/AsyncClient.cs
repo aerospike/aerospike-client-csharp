@@ -126,6 +126,9 @@ namespace Aerospike.Client
 		{
 			policy ??= new AsyncClientPolicy();
 			clientPolicy = policy;
+			// Clean construction copy that config reloads merge from. The base constructor made a
+			// plain ClientPolicy copy, which drops the async-only fields.
+			clientPolicyBase = new AsyncClientPolicy(policy);
 
 			string configPath = YamlConfigProvider.GetConfigPath();
 			if (configPath != null)
@@ -141,9 +144,7 @@ namespace Aerospike.Client
 			{
 				policy = new AsyncClientPolicy(policy, configProvider);
 				// Carry the built plugins into the base policy so config reloads reuse them.
-				// The base is null when the caller passed a null policy; reloads then merge from
-				// the merged policy, which already carries them.
-				clientPolicyBase?.AdoptRegisteredPlugins(policy);
+				clientPolicyBase.AdoptRegisteredPlugins(policy);
 				// Keep the merged policy so the cluster's first UpdateClientPolicy() merges from it.
 				// It carries the registered seed provider and address translator built above, so
 				// their factories are not called again.

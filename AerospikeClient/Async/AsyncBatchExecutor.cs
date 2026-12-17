@@ -26,7 +26,7 @@ namespace Aerospike.Client
 			AsyncCluster cluster,
 			BatchRecordArrayListener listener,
 			BatchRecord[] records)
-			: this(cluster, listener, records, true)
+			: this(cluster, listener, records, CommandOrigin.UserCall)
 		{
 		}
 
@@ -34,8 +34,8 @@ namespace Aerospike.Client
 			AsyncCluster cluster,
 			BatchRecordArrayListener listener,
 			BatchRecord[] records,
-			bool recordUserCall)
-			: base(cluster, true, recordUserCall)
+			CommandOrigin origin)
+			: base(cluster, true, origin)
 		{
 			this.listener = listener;
 			this.records = records;
@@ -275,21 +275,21 @@ namespace Aerospike.Client
 		public AsyncCluster cluster;
 
 		public AsyncBatchExecutor(AsyncCluster cluster, bool hasResultCode)
-			: this(cluster, hasResultCode, true)
+			: this(cluster, hasResultCode, CommandOrigin.UserCall)
 		{
 		}
 
 		internal AsyncBatchExecutor(
 			AsyncCluster cluster,
 			bool hasResultCode,
-			bool recordUserCall)
+			CommandOrigin origin)
 		{
 			this.hasResultCode = hasResultCode;
 			this.cluster = cluster;
 			apiMetricsContext = cluster.CaptureApiMetricsContext();
-			ownsApiCall = recordUserCall;
+			ownsApiCall = origin == CommandOrigin.UserCall;
 			cluster.AddCommandCount();
-			if (recordUserCall)
+			if (origin == CommandOrigin.UserCall)
 			{
 				commandMetrics = cluster.AddMetricsCommandCount();
 				cluster.RecordApiUsage(ApiExecutionMode.Deferred);

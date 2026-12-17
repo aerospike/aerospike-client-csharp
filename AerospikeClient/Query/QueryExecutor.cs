@@ -44,7 +44,7 @@ namespace Aerospike.Client
 			this.threads = new QueryThread[nodes.Length];
 			this.cancel = new CancellationTokenSource();
 			this.apiMetricsContext = cluster.CaptureApiMetricsContext();
-			this.apiMetricsContext.TransferToIterator();
+			this.apiMetricsContext.DeferCompletionToIterator();
 			this.queryMetrics = cluster.BeginQueryMetrics(apiMetricsContext);
 
 			// Initialize maximum number of nodes to query in parallel.
