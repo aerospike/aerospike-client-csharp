@@ -39,7 +39,7 @@ namespace Aerospike.Client
 		/// Create TLS socket.
 		/// </summary>
 		public TlsConnection(Cluster cluster, string tlsName, IPEndPoint address, int timeoutMillis, Pool<Connection> pool)
-			: this(cluster, tlsName, address, timeoutMillis, null, pool, default, false)
+			: this(cluster, tlsName, address, timeoutMillis, null, pool, null, false)
 		{
 		}
 
@@ -47,7 +47,7 @@ namespace Aerospike.Client
 		/// Create TLS socket.
 		/// </summary>
 		public TlsConnection(Cluster cluster, string tlsName, IPEndPoint address, int timeoutMillis, Node node, Pool<Connection> pool)
-			: this(cluster, tlsName, address, timeoutMillis, node, pool, default, false)
+			: this(cluster, tlsName, address, timeoutMillis, node, pool, null, false)
 		{
 		}
 
@@ -58,7 +58,7 @@ namespace Aerospike.Client
 			int timeoutMillis,
 			Node node,
 			Pool<Connection> pool,
-			ConnectionMetricsHandle metrics)
+			ConnectionOpen metrics)
 			: this(cluster, tlsName, address, timeoutMillis, node, pool, metrics, true)
 		{
 		}
@@ -70,7 +70,7 @@ namespace Aerospike.Client
 			int timeoutMillis,
 			Node node,
 			Pool<Connection> pool,
-			ConnectionMetricsHandle metrics,
+			ConnectionOpen metrics,
 			bool capturedMetrics)
 			: base(address, timeoutMillis, pool)
 		{
@@ -83,7 +83,7 @@ namespace Aerospike.Client
 		/// Wrap an already-connected socket and complete the TLS handshake on it (FR-49).
 		/// </summary>
 		internal TlsConnection(Cluster cluster, string tlsName, Socket connected, int timeoutMillis, Pool<Connection> pool)
-			: this(cluster, tlsName, connected, timeoutMillis, pool, default, false)
+			: this(cluster, tlsName, connected, timeoutMillis, pool, null, false)
 		{
 		}
 
@@ -93,7 +93,7 @@ namespace Aerospike.Client
 			Socket connected,
 			int timeoutMillis,
 			Pool<Connection> pool,
-			ConnectionMetricsHandle metrics)
+			ConnectionOpen metrics)
 			: this(cluster, tlsName, connected, timeoutMillis, pool, metrics, true)
 		{
 		}
@@ -104,7 +104,7 @@ namespace Aerospike.Client
 			Socket connected,
 			int timeoutMillis,
 			Pool<Connection> pool,
-			ConnectionMetricsHandle metrics,
+			ConnectionOpen metrics,
 			bool capturedMetrics)
 			: base(connected, timeoutMillis, pool)
 		{
@@ -117,7 +117,7 @@ namespace Aerospike.Client
 			Cluster cluster,
 			string tlsName,
 			Node node,
-			ConnectionMetricsHandle metrics,
+			ConnectionOpen metrics,
 			bool capturedMetrics)
 		{
 			try
@@ -130,7 +130,7 @@ namespace Aerospike.Client
 			{
 				if (capturedMetrics)
 				{
-					metrics.FailPhase(ConnectionFailurePhase.Tls);
+					metrics?.FailPhase(ConnectionFailurePhase.Tls);
 				}
 				else
 				{

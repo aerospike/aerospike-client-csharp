@@ -809,9 +809,7 @@ namespace Aerospike.Client
 				command.iteration = iteration;
 				command.commandSentCounter = commandSentCounter;
 				command.deadline = deadline;
-				command.SetCommandMetrics(ForkCommandMetrics(
-					batchNode.ns,
-					batchNode.MetricsNamespaces));
+				command.ShareCommandMetrics(this);
 
 				try
 				{

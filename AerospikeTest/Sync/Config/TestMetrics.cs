@@ -54,17 +54,11 @@ namespace Aerospike.Test
 			policy.Sampler = new MetricsSampler { Range = 10, Threshold = 5 };
 			MetricsStore session = new(policy, clock, random);
 
-			CommandMetricsHandle sampled = session.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
-			CommandMetricsHandle rejected = session.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
+			MetricsCall sampled = session.BeginCommandCall(Latency.LatencyType.READ);
+			MetricsCall rejected = session.BeginCommandCall(Latency.LatencyType.READ);
 
-			Assert.IsTrue(sampled.Enabled);
-			Assert.IsFalse(rejected.Enabled);
+			Assert.IsTrue(sampled.Sampled);
+			Assert.IsFalse(rejected.Sampled);
 			Assert.AreEqual(2, random.CallCount);
 			Assert.AreEqual(0, clock.TimestampCallCount);
 			Assert.AreEqual(1L, session.Read().CommandCount);
@@ -80,12 +74,9 @@ namespace Aerospike.Test
 			policy.Sampler = new MetricsSampler { Range = 1, Threshold = 0 };
 			MetricsStore session = new(policy, clock, random);
 
-			CommandMetricsHandle handle = session.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
+			MetricsCall handle = session.BeginCommandCall(Latency.LatencyType.READ);
 
-			Assert.IsFalse(handle.Enabled);
+			Assert.IsFalse(handle.Sampled);
 			Assert.AreEqual(0, random.CallCount);
 			Assert.AreEqual(0, clock.TimestampCallCount);
 			Assert.AreEqual(0L, session.Read().CommandCount);
@@ -128,16 +119,22 @@ namespace Aerospike.Test
 			policy.Sampler = new MetricsSampler { Range = 10, Threshold = 5 };
 			MetricsStore session = new(policy, clock, random);
 
-			Assert.IsTrue(session.CountCommand());
-			Assert.IsTrue(session.BeginSampledCommand(
+			MetricsCall call = session.BeginCall(
+				MetricsOperation.Batch,
+				ApiExecutionMode.Blocking);
+			Assert.IsTrue(call.Sampled);
+			Assert.IsNotNull(call.BeginAttempt(
 				SuiteHelpers.ns,
-				Latency.LatencyType.READ).Enabled);
-			Assert.IsTrue(session.BeginSampledCommand(
+				null,
+				Latency.LatencyType.READ));
+			Assert.IsNotNull(call.BeginAttempt(
 				SuiteHelpers.ns,
-				Latency.LatencyType.BATCH).Enabled);
+				null,
+				Latency.LatencyType.BATCH));
 
 			Assert.AreEqual(1, random.CallCount);
-			Assert.AreEqual(0, clock.TimestampCallCount);
+			// One start timestamp for the call and one for each of the two attempts.
+			Assert.AreEqual(3, clock.TimestampCallCount);
 			Assert.AreEqual(1L, session.Read().CommandCount);
 		}
 
@@ -150,12 +147,12 @@ namespace Aerospike.Test
 			policy.LatencyUnit = MetricsLatencyUnit.Microseconds;
 			policy.LatencyColumns = 4;
 			MetricsStore session = new(policy, clock, new TestMetricsRandom(0));
-			CommandMetricsHandle handle = session.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
+			MetricsCall handle = session.BeginCommandCall(Latency.LatencyType.READ);
 
-			MetricsRpcAttempt attempt = handle.BeginAttempt();
+			MetricsAttempt attempt = handle.BeginAttempt(
+				SuiteHelpers.ns,
+				null,
+				Latency.LatencyType.READ);
 			attempt.AddBytes(12, 34);
 			attempt.TrySucceed(node);
 			attempt.TrySucceed(node);
@@ -202,11 +199,11 @@ namespace Aerospike.Test
 				policy,
 				new TestMetricsClock { ElapsedNanoseconds = 1_000_000 },
 				new TestMetricsRandom(0));
-			CommandMetricsHandle handle = session.BeginCommand(
+			MetricsCall handle = session.BeginCommandCall(Latency.LatencyType.READ);
+			handle.BeginAttempt(
 				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
-			handle.BeginAttempt().TrySucceed(node);
+				null,
+				Latency.LatencyType.READ).TrySucceed(node);
 			MetricsStoreSnapshot before = session.Read();
 
 			MetricsPolicy replacement = new(policy)
@@ -390,7 +387,7 @@ namespace Aerospike.Test
 				Latency.LatencyType.READ,
 				1_500_000);
 			store.RecordCallSuccess(
-				ApiMetricsOperation.Read,
+				MetricsOperation.Read,
 				store.Clock.GetTimestamp());
 			store.CompleteTend(store.StartTend(), 0);
 
@@ -454,11 +451,11 @@ namespace Aerospike.Test
 
 			foreach (MetricsPolicy change in changes)
 			{
-				store.CountCommand();
+				store.BeginCountOnlyCall();
 				store.AddBytes(node, SuiteHelpers.ns, 1, 2);
 				store.AddLatency(node, SuiteHelpers.ns, read, 1_000_000);
 				store.RecordCallSuccess(
-					ApiMetricsOperation.Read,
+					MetricsOperation.Read,
 					store.Clock.GetTimestamp());
 				store.CompleteTend(store.StartTend(), 0);
 				MetricsStoreSnapshot before = store.Read();
@@ -489,26 +486,22 @@ namespace Aerospike.Test
 				policy,
 				new TestMetricsClock(),
 				new TestMetricsRandom());
-			Assert.IsTrue(store.BeginApiCall(
-				ApiMetricsOperation.Read,
-				ApiExecutionMode.Blocking,
-				out bool sampled));
-			MetricsCallContext call = new(
-				client.Cluster,
-				store,
-				ApiMetricsOperation.Read,
-				ApiExecutionMode.Blocking,
-				sampled);
-			CommandMetricsHandle command = call.BeginCommand(
+			MetricsCall call = store.BeginCall(
+				MetricsOperation.Read,
+				ApiExecutionMode.Blocking);
+			Assert.IsTrue(call.Sampled);
+			call.BeginAttempt(
 				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				false);
-			command.BeginAttempt().TryFail(
+				null,
+				Latency.LatencyType.READ).TryFail(
 				node,
 				new AerospikeException.Timeout(new Policy(), true),
 				true);
-			command.AddRetry();
-			MetricsRpcAttempt success = command.BeginAttempt();
+			call.AddRetry();
+			MetricsAttempt success = call.BeginAttempt(
+				SuiteHelpers.ns,
+				null,
+				Latency.LatencyType.READ);
 			success.AddBytes(12, 34);
 			Assert.IsTrue(success.TrySucceed(node));
 			call.CompleteSuccess();
@@ -517,12 +510,11 @@ namespace Aerospike.Test
 				node,
 				new AerospikeException(ResultCode.PARAMETER_ERROR),
 				false);
-			new ConnectionMetricsHandle(
+			new ConnectionOpen(
 				store,
 				store.RuntimeConfig,
 				store.StartConnection(),
-				ConnectionMetricsOrigin.NodePool,
-				node).Complete(node, null);
+				node).Succeed(node);
 			store.CompleteTend(store.StartTend(), 1);
 			MetricsStoreSnapshot before = store.Read();
 			Assert.AreEqual(1L, before.TendDuration.Sum());
@@ -571,28 +563,18 @@ namespace Aerospike.Test
 				policy,
 				new TestMetricsClock(),
 				new TestMetricsRandom());
-			Assert.IsTrue(store.BeginApiCall(
-				ApiMetricsOperation.Read,
-				ApiExecutionMode.Blocking,
-				out bool sampled));
-			MetricsCallContext call = new(
-				client.Cluster,
-				store,
-				ApiMetricsOperation.Read,
-				ApiExecutionMode.Blocking,
-				sampled);
-			MetricsRpcAttempt attempt = call.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				false).BeginAttempt();
+			MetricsCall call = store.BeginCall(
+				MetricsOperation.Read,
+				ApiExecutionMode.Blocking);
+			Assert.IsTrue(call.Sampled);
+			MetricsAttempt attempt = BeginReadAttempt(call);
 			Assert.IsTrue(store.TryStartConnection(
 				out long connectionStart,
 				out MetricsRuntimeConfig connectionConfig));
-			ConnectionMetricsHandle connection = new(
+			ConnectionOpen connection = new(
 				store,
 				connectionConfig,
 				connectionStart,
-				ConnectionMetricsOrigin.NodePool,
 				node);
 			long tendStart = store.StartTend();
 
@@ -602,8 +584,8 @@ namespace Aerospike.Test
 			attempt.AddBytes(3, 4);
 			Assert.IsTrue(attempt.TrySucceed(node));
 			Assert.IsFalse(attempt.TrySucceed(node));
-			connection.Complete(node, null);
-			connection.Complete(node, null);
+			connection.Succeed(node);
+			connection.Succeed(node);
 			store.CompleteTend(tendStart, 0);
 			call.CompleteSuccess();
 
@@ -635,8 +617,7 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom());
-			ConnectionMetricsHandle handle =
-				new(session, session.StartConnection());
+			ConnectionOpen handle = BeginValidationOpen(session);
 
 			handle.FailPhase(ConnectionFailurePhase.Auth);
 			handle.FailPhase(ConnectionFailurePhase.Auth);
@@ -659,25 +640,22 @@ namespace Aerospike.Test
 				clock,
 				new TestMetricsRandom());
 
-			ConnectionMetricsHandle validation =
-				new(store, store.StartConnection());
+			ConnectionOpen validation = BeginValidationOpen(store);
 			validation.Fail(ConnectionFailurePhase.Auth);
 
-			ConnectionMetricsHandle nodeFailure = new(
+			ConnectionOpen nodeFailure = new(
 				store,
 				store.RuntimeConfig,
 				store.StartConnection(),
-				ConnectionMetricsOrigin.NodePool,
 				node);
 			nodeFailure.Fail(ConnectionFailurePhase.Tls);
 
-			ConnectionMetricsHandle nodeSuccess = new(
+			ConnectionOpen nodeSuccess = new(
 				store,
 				store.RuntimeConfig,
 				store.StartConnection(),
-				ConnectionMetricsOrigin.NodePool,
 				node);
-			nodeSuccess.Complete(node, null);
+			nodeSuccess.Succeed(node);
 
 			MetricsStoreSnapshot view = store.Read();
 			MetricsNodeView nodeView = view.Nodes[node.Name];
@@ -791,12 +769,11 @@ namespace Aerospike.Test
 			CollectionAssert.AreEquivalent(
 				new[] { first, second },
 				batch.MetricsNamespaces.ToArray());
-			CommandMetricsHandle success = store.BeginCommand(
+			MetricsCall success = store.BeginCommandCall(Latency.LatencyType.BATCH);
+			MetricsAttempt successfulAttempt = success.BeginAttempt(
 				null,
 				namespaces,
-				Latency.LatencyType.BATCH,
-				true);
-			MetricsRpcAttempt successfulAttempt = success.BeginAttempt();
+				Latency.LatencyType.BATCH);
 			successfulAttempt.AddBytes(12, 34);
 			successfulAttempt.RecordBatchRecordFailure(
 				node,
@@ -808,12 +785,11 @@ namespace Aerospike.Test
 				ResultCode.DEVICE_OVERLOAD);
 			Assert.IsTrue(successfulAttempt.TrySucceed(node));
 
-			CommandMetricsHandle failure = store.BeginCommand(
+			MetricsCall failure = store.BeginCommandCall(Latency.LatencyType.BATCH);
+			Assert.IsTrue(failure.BeginAttempt(
 				null,
 				namespaces,
-				Latency.LatencyType.BATCH,
-				true);
-			Assert.IsTrue(failure.BeginAttempt().TryFail(
+				Latency.LatencyType.BATCH).TryFail(
 				node,
 				new AerospikeException(ResultCode.TIMEOUT),
 				true));
@@ -885,13 +861,10 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom());
-			RecoverMetricsHandle handle = new(session);
 
 			Assert.AreEqual(0L, session.Read().RecoverEnqueued);
-			handle.Enqueue();
-			handle.Enqueue();
-			handle.Abort();
-			handle.Abort();
+			session.AddRecoverEnqueued();
+			session.AddRecoverAborted();
 
 			MetricsStoreSnapshot view = session.Read();
 			Assert.AreEqual(1L, view.RecoverEnqueued);
@@ -938,32 +911,18 @@ namespace Aerospike.Test
 				policy,
 				new TestMetricsClock { ElapsedNanoseconds = 1_000_000 },
 				random);
-			Assert.IsTrue(session.BeginApiCall(
-				ApiMetricsOperation.Read,
-				ApiExecutionMode.Blocking,
-				out bool sampled));
-			MetricsCallContext context =
-				new(
-					client.Cluster,
-					session,
-					ApiMetricsOperation.Read,
-					ApiExecutionMode.Blocking,
-					sampled);
+			MetricsCall context = session.BeginCall(
+				MetricsOperation.Read,
+				ApiExecutionMode.Blocking);
 
-			CommandMetricsHandle first = context.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
-			CommandMetricsHandle second = context.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
+			MetricsAttempt first = BeginReadAttempt(context);
+			MetricsAttempt second = BeginReadAttempt(context);
 
-			Assert.IsTrue(first.Enabled);
-			Assert.IsTrue(second.Enabled);
+			Assert.IsNotNull(first);
+			Assert.IsNotNull(second);
 			Assert.AreEqual(1, random.CallCount);
-			first.BeginAttempt().TrySucceed(node);
-			second.BeginAttempt().TrySucceed(node);
+			first.TrySucceed(node);
+			second.TrySucceed(node);
 			Assert.AreEqual(
 				2L,
 				GetNamespace(session.Read(), node)
@@ -978,7 +937,7 @@ namespace Aerospike.Test
 				new TestMetricsClock(),
 				new TestMetricsRandom(0));
 			BatchStatus status = new(true);
-			status.SetCommandMetrics(session.BeginApiCoordinator());
+			status.SetCommandMetrics(session.BeginCountOnlyCall());
 
 			status.SetRowError();
 			Assert.AreEqual(1L, session.Read().BatchPartialFailures);
@@ -996,7 +955,7 @@ namespace Aerospike.Test
 				new TestMetricsClock(),
 				new TestMetricsRandom());
 			BatchStatus rejectedStatus = new(true);
-			rejectedStatus.SetCommandMetrics(rejected.BeginApiCoordinator());
+			rejectedStatus.SetCommandMetrics(rejected.BeginCountOnlyCall());
 			rejectedStatus.SetRowError();
 			Assert.AreEqual(0L, rejected.Read().BatchPartialFailures);
 
@@ -1006,7 +965,7 @@ namespace Aerospike.Test
 				new TestMetricsRandom(0));
 			BatchStatus earlyStatus = new(true);
 			earlyStatus.SetRowError();
-			earlyStatus.SetCommandMetrics(sampled.BeginApiCoordinator());
+			earlyStatus.SetCommandMetrics(sampled.BeginCountOnlyCall());
 			Assert.AreEqual(1L, sampled.Read().BatchPartialFailures);
 		}
 
@@ -1046,25 +1005,21 @@ namespace Aerospike.Test
 			policy.Sampler = new MetricsSampler { Range = 10, Threshold = 5 };
 			MetricsStore store = new(policy, clock, random);
 
-			Assert.IsTrue(store.BeginApiCall(
-				ApiMetricsOperation.Batch,
-				ApiExecutionMode.Blocking,
-				out bool sampled));
-			MetricsCallContext call = new(
-				client.Cluster,
-				store,
-				ApiMetricsOperation.Batch,
-				ApiExecutionMode.Blocking,
-				sampled);
+			MetricsCall call = store.BeginCall(
+				MetricsOperation.Batch,
+				ApiExecutionMode.Blocking);
 
-			CommandMetricsHandle first = call.BeginCommand(
+			MetricsAttempt first = call.BeginAttempt(
 				SuiteHelpers.ns,
-				Latency.LatencyType.BATCH,
-				false);
-			CommandMetricsHandle retry = first.ForkRpc();
+				null,
+				Latency.LatencyType.BATCH);
+			MetricsAttempt retry = call.BeginAttempt(
+				SuiteHelpers.ns,
+				null,
+				Latency.LatencyType.BATCH);
 
-			Assert.IsTrue(first.Enabled);
-			Assert.IsTrue(retry.Enabled);
+			Assert.IsNotNull(first);
+			Assert.IsNotNull(retry);
 			Assert.AreEqual(1, random.CallCount);
 		}
 
@@ -1082,30 +1037,21 @@ namespace Aerospike.Test
 				policy.Sampler = new MetricsSampler { Range = 10, Threshold = threshold };
 				MetricsStore store = new(policy, new TestMetricsClock(), random);
 
-				Assert.IsTrue(store.BeginApiCall(
-					ApiMetricsOperation.Read,
-					ApiExecutionMode.Blocking,
-					out bool sampled));
-				Assert.AreEqual(expected, sampled);
+				MetricsCall read = store.BeginCall(
+					MetricsOperation.Read,
+					ApiExecutionMode.Blocking);
+				Assert.AreEqual(expected, read.Sampled);
 				Assert.AreEqual(0, random.CallCount);
-				Assert.IsFalse(store.BeginApiCall(
-					ApiMetricsOperation.Uninstrumented,
-					ApiExecutionMode.Blocking,
-					out _));
+				Assert.IsFalse(store.BeginCall(
+					MetricsOperation.Uninstrumented,
+					ApiExecutionMode.Blocking).Sampled);
 				Assert.AreEqual(0, random.CallCount);
 
 				if (!expected)
 				{
-					Assert.IsTrue(store.BeginApiCall(
-						ApiMetricsOperation.Query,
-						ApiExecutionMode.Blocking,
-						out bool querySampled));
-					MetricsCallContext query = new(
-						client.Cluster,
-						store,
-						ApiMetricsOperation.Query,
-						ApiExecutionMode.Blocking,
-						querySampled);
+					MetricsCall query = store.BeginCall(
+						MetricsOperation.Query,
+						ApiExecutionMode.Blocking);
 					query.CompleteAbandoned();
 					Assert.AreEqual(0L, store.Read().QueryAbandoned);
 				}
@@ -1118,48 +1064,35 @@ namespace Aerospike.Test
 				disabledPolicy,
 				new TestMetricsClock(),
 				disabledRandom);
-			Assert.IsFalse(disabled.BeginApiCall(
-				ApiMetricsOperation.Query,
-				ApiExecutionMode.Blocking,
-				out bool disabledSampled));
-			Assert.IsFalse(disabledSampled);
+			Assert.IsFalse(disabled.BeginCall(
+				MetricsOperation.Query,
+				ApiExecutionMode.Blocking).Sampled);
 			Assert.AreEqual(0, disabledRandom.CallCount);
 		}
 
 		[TestMethod]
-		public void MetricsRpcAttemptsRecordEachFailureAndSuccessOnlyLatency()
+		public void MetricsAttemptsRecordEachFailureAndSuccessOnlyLatency()
 		{
 			Node node = client.Cluster.Nodes[0];
 			MetricsStore store = new(
 				CreateInternalPolicy(),
 				new TestMetricsClock { ElapsedNanoseconds = 1_000_000 },
 				new TestMetricsRandom(0));
-			Assert.IsTrue(store.BeginApiCall(
-				ApiMetricsOperation.Read,
-				ApiExecutionMode.Blocking,
-				out bool sampled));
-			MetricsCallContext call = new(
-				client.Cluster,
-				store,
-				ApiMetricsOperation.Read,
-				ApiExecutionMode.Blocking,
-				sampled);
-			CommandMetricsHandle command = call.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				false);
+			MetricsCall call = store.BeginCall(
+				MetricsOperation.Read,
+				ApiExecutionMode.Blocking);
 
-			command.BeginAttempt().TryFail(
+			BeginReadAttempt(call).TryFail(
 				node,
 				new AerospikeException.Timeout(new Policy(), true),
 				true);
-			command.AddRetry();
-			command.BeginAttempt().TryFail(
+			call.AddRetry();
+			BeginReadAttempt(call).TryFail(
 				node,
 				new AerospikeException(ResultCode.PARAMETER_ERROR),
 				false);
-			command.AddRetry();
-			command.BeginAttempt().TrySucceed(node);
+			call.AddRetry();
+			BeginReadAttempt(call).TrySucceed(node);
 			call.CompleteSuccess();
 
 			MetricsStoreSnapshot view = store.Read();
@@ -1177,18 +1110,15 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsRpcAttemptTerminalRaceCommitsOnce()
+		public void MetricsAttemptTerminalRaceCommitsOnce()
 		{
 			Node node = client.Cluster.Nodes[0];
 			MetricsStore store = new(
 				CreateInternalPolicy(),
 				new TestMetricsClock { ElapsedNanoseconds = 1_000_000 },
 				new TestMetricsRandom(0));
-			CommandMetricsHandle command = store.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
-			MetricsRpcAttempt attempt = command.BeginAttempt();
+			MetricsCall command = store.BeginCommandCall(Latency.LatencyType.READ);
+			MetricsAttempt attempt = BeginReadAttempt(command);
 
 			Parallel.Invoke(
 				() => attempt.TryFail(
@@ -1219,11 +1149,11 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock { ElapsedNanoseconds = 1_000_000 },
 				new TestMetricsRandom(0));
-			CommandMetricsHandle command = store.BeginCommand(
+			MetricsCall command = store.BeginCommandCall(Latency.LatencyType.BATCH);
+			MetricsAttempt attempt = command.BeginAttempt(
 				SuiteHelpers.ns,
-				Latency.LatencyType.BATCH,
-				true);
-			MetricsRpcAttempt attempt = command.BeginAttempt();
+				null,
+				Latency.LatencyType.BATCH);
 
 			Assert.IsTrue(attempt.TrySucceed(node));
 			attempt.RecordBatchRecordFailure(
@@ -1247,11 +1177,11 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock { ElapsedNanoseconds = 1_000_000 },
 				new TestMetricsRandom(0));
-			CommandMetricsHandle command = store.BeginCommand(
+			MetricsCall command = store.BeginCommandCall(Latency.LatencyType.BATCH);
+			MetricsAttempt attempt = command.BeginAttempt(
 				SuiteHelpers.ns,
-				Latency.LatencyType.BATCH,
-				true);
-			MetricsRpcAttempt attempt = command.BeginAttempt();
+				null,
+				Latency.LatencyType.BATCH);
 
 			attempt.RecordBatchRecordFailure(
 				node,
@@ -1276,10 +1206,8 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom(0));
-			MetricsRpcAttempt attempt = store.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true).BeginAttempt();
+			MetricsAttempt attempt = BeginReadAttempt(
+				store.BeginCommandCall(Latency.LatencyType.READ));
 
 			store.Freeze();
 			Assert.IsTrue(attempt.TryFail(
@@ -1303,23 +1231,15 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom(0));
-			Assert.IsTrue(store.BeginApiCall(
-				ApiMetricsOperation.CountOnly,
-				ApiExecutionMode.Blocking,
-				out bool sampled));
-			MetricsCallContext call = new(
-				client.Cluster,
-				store,
-				ApiMetricsOperation.CountOnly,
-				ApiExecutionMode.Blocking,
-				sampled);
-			CommandMetricsHandle command = call.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.WRITE,
-				false);
+			MetricsCall command = store.BeginCall(
+				MetricsOperation.CountOnly,
+				ApiExecutionMode.Blocking);
 
 			// A count-only command records no attempt, but it counts its retries.
-			Assert.IsNull(command.BeginAttempt());
+			Assert.IsNull(command.BeginAttempt(
+				SuiteHelpers.ns,
+				null,
+				Latency.LatencyType.WRITE));
 			command.AddRetry();
 
 			MetricsStoreSnapshot view = store.Read();
@@ -1456,11 +1376,11 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom(0));
-			CommandMetricsHandle handle = session.BeginCommand(
+			MetricsCall handle = session.BeginCommandCall(Latency.LatencyType.WRITE);
+			MetricsAttempt attempt = handle.BeginAttempt(
 				SuiteHelpers.ns,
-				Latency.LatencyType.WRITE,
-				true);
-			MetricsRpcAttempt attempt = handle.BeginAttempt();
+				null,
+				Latency.LatencyType.WRITE);
 			attempt.AddBytes(5, 7);
 
 			session.Freeze();
@@ -1504,10 +1424,8 @@ namespace Aerospike.Test
 			client.EnableMetrics(policy);
 			MetricsStore first = cluster.MetricsStore;
 			Assert.IsFalse(first.Frozen);
-			MetricsRpcAttempt held = first.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true).BeginAttempt();
+			MetricsAttempt held = BeginReadAttempt(
+				first.BeginCommandCall(Latency.LatencyType.READ));
 			held.AddBytes(5, 6);
 			client.DisableMetrics();
 			Assert.IsTrue(first.Frozen);
@@ -1579,11 +1497,8 @@ namespace Aerospike.Test
 				policy,
 				new TestMetricsClock { ElapsedNanoseconds = 1_000_000 },
 				new TestMetricsRandom(0));
-			CommandMetricsHandle handle = session.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
-			MetricsRpcAttempt attempt = handle.BeginAttempt();
+			MetricsCall handle = session.BeginCommandCall(Latency.LatencyType.READ);
+			MetricsAttempt attempt = BeginReadAttempt(handle);
 			attempt.AddBytes(7, 11);
 
 			session.ApplyPolicy(new MetricsPolicy(policy)
@@ -1612,23 +1527,25 @@ namespace Aerospike.Test
 			Assert.IsTrue(session.TryStartConnection(
 				out long successStart,
 				out MetricsRuntimeConfig successConfig));
-			ConnectionMetricsHandle success = new(
+			ConnectionOpen success = new(
 				session,
 				successConfig,
-				successStart);
+				successStart,
+				null);
 			Assert.IsTrue(session.TryStartConnection(
 				out long failureStart,
 				out MetricsRuntimeConfig failureConfig));
-			ConnectionMetricsHandle failure = new(
+			ConnectionOpen failure = new(
 				session,
 				failureConfig,
-				failureStart);
+				failureStart,
+				null);
 
 			session.ApplyPolicy(new MetricsPolicy(policy)
 			{
 				OperationalEnabled = false
 			});
-			success.Complete(node, SuiteHelpers.ns);
+			success.Succeed(node);
 			failure.Fail(ConnectionFailurePhase.Auth);
 
 			MetricsStoreSnapshot view = session.Read();
@@ -1648,15 +1565,13 @@ namespace Aerospike.Test
 				policy,
 				new TestMetricsClock(),
 				new TestMetricsRandom());
-			Assert.IsTrue(session.TryStartRecover());
-			RecoverMetricsHandle handle = new(session);
-			handle.Enqueue();
+			session.AddRecoverEnqueued();
 
 			session.ApplyPolicy(new MetricsPolicy(policy)
 			{
 				OperationalEnabled = false
 			});
-			handle.Complete();
+			session.AddRecoverCompleted();
 
 			MetricsStoreSnapshot view = session.Read();
 			Assert.AreEqual(1L, view.RecoverEnqueued);
@@ -1778,11 +1693,8 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom(0));
-			CommandMetricsHandle handle = session.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
-			MetricsRpcAttempt attempt = handle.BeginAttempt();
+			MetricsCall handle = session.BeginCommandCall(Latency.LatencyType.READ);
+			MetricsAttempt attempt = BeginReadAttempt(handle);
 			attempt.AddBytes(11, 13);
 			attempt.TryFail(
 				node,
@@ -1848,11 +1760,8 @@ namespace Aerospike.Test
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom(0));
-			CommandMetricsHandle handle = first.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
-			handle.BeginAttempt().TrySucceed(node);
+			BeginReadAttempt(first.BeginCommandCall(Latency.LatencyType.READ))
+				.TrySucceed(node);
 			MetricsStoreSnapshot view = first.Read();
 			MetricsNamespaceView ns = GetNamespace(view, node);
 
@@ -1870,10 +1779,9 @@ namespace Aerospike.Test
 			MetricsPolicy policy = CreateInternalPolicy();
 			policy.OperationalEnabled = false;
 			MetricsStore session = new(policy, clock, new TestMetricsRandom());
-			ConnectionMetricsHandle handle =
-				new(session, session.StartConnection());
+			ConnectionOpen handle = BeginValidationOpen(session);
 
-			handle.Complete(node, null);
+			handle.Succeed(node);
 
 			MetricsStoreSnapshot view = session.Read();
 			Assert.AreEqual(0, clock.TimestampCallCount);
@@ -2730,21 +2638,13 @@ namespace Aerospike.Test
 			Node node = cluster.Nodes[0];
 			long errors = node.GetErrorCount();
 			ApiMetricsCall call = cluster.BeginPointApiMetrics(
-				ApiMetricsOperation.Read,
+				MetricsOperation.Read,
 				SuiteHelpers.ns,
 				ApiExecutionMode.Blocking);
-			MetricsCallContext context = cluster.CaptureApiMetricsContext();
-			MetricsRpcAttempt success = cluster.BeginMetricsCommand(
-				context,
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true).BeginAttempt();
-			MetricsRpcAttempt failure = cluster.BeginMetricsCommand(
-				context,
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				false).BeginAttempt();
-			ConnectionMetricsHandle connection =
+			MetricsCall context = cluster.CaptureMetricsCall();
+			MetricsAttempt success = BeginReadAttempt(context);
+			MetricsAttempt failure = BeginReadAttempt(context);
+			ConnectionOpen connection =
 				cluster.StartConnectionMetrics(node);
 
 			client.DisableMetrics();
@@ -2756,7 +2656,7 @@ namespace Aerospike.Test
 				node,
 				new AerospikeException(ResultCode.PARAMETER_ERROR),
 				false));
-			connection.Complete(node, SuiteHelpers.ns);
+			connection.Succeed(node);
 			call.Dispose();
 
 			MetricsSnapshot snapshot = client.GetMetricsSnapshot();
@@ -2794,13 +2694,33 @@ namespace Aerospike.Test
 				[new Dictionary<string, Node> { [node.Name] = node }]);
 		}
 
-		private static MetricsRpcAttempt BeginLateAttempt(MetricsStore store, string ns)
+		private static MetricsAttempt BeginLateAttempt(MetricsStore store, string ns)
 		{
-			return store.BeginCommand(ns, Latency.LatencyType.READ, true).BeginAttempt();
+			return store.BeginCommandCall(Latency.LatencyType.READ).BeginAttempt(
+				ns,
+				null,
+				Latency.LatencyType.READ);
+		}
+
+		private static MetricsAttempt BeginReadAttempt(MetricsCall call)
+		{
+			return call.BeginAttempt(
+				SuiteHelpers.ns,
+				null,
+				Latency.LatencyType.READ);
+		}
+
+		private static ConnectionOpen BeginValidationOpen(MetricsStore store)
+		{
+			return new ConnectionOpen(
+				store,
+				store.RuntimeConfig,
+				store.StartConnection(),
+				null);
 		}
 
 		private static void RecordAttempt(
-			MetricsRpcAttempt attempt,
+			MetricsAttempt attempt,
 			Node node,
 			long bytesIn)
 		{
@@ -2825,7 +2745,7 @@ namespace Aerospike.Test
 			Cluster cluster = scripted.Cluster;
 			MetricsStore store = cluster.MetricsStore;
 			Node node = cluster.Nodes[0];
-			MetricsRpcAttempt inFlight = BeginLateAttempt(store, "late");
+			MetricsAttempt inFlight = BeginLateAttempt(store, "late");
 			RecordAttempt(BeginLateAttempt(store, "late"), node, 5);
 
 			RemoveClusterNode(cluster, node);
@@ -2856,7 +2776,7 @@ namespace Aerospike.Test
 			MetricsStore store = cluster.MetricsStore;
 			Node first = cluster.Nodes[0];
 			string name = first.Name;
-			MetricsRpcAttempt inFlight = BeginLateAttempt(store, "late");
+			MetricsAttempt inFlight = BeginLateAttempt(store, "late");
 			RecordAttempt(BeginLateAttempt(store, "late"), first, 5);
 
 			RemoveClusterNode(cluster, first);
@@ -2912,7 +2832,7 @@ namespace Aerospike.Test
 			Cluster cluster = scripted.Cluster;
 			Node template = cluster.Nodes[0];
 			Node never = CreateLifecycleNode(cluster, template, "metrics-never-admitted");
-			ConnectionMetricsHandle failed = cluster.StartConnectionMetrics(never);
+			ConnectionOpen failed = cluster.StartConnectionMetrics(never);
 			failed.Fail(ConnectionFailurePhase.Tls);
 			MetricsSnapshot before = scripted.GetMetricsSnapshot();
 
@@ -2934,6 +2854,178 @@ namespace Aerospike.Test
 			Assert.IsFalse(after.Nodes.Any(item => item.Name == never.Name));
 			Assert.IsFalse(after.NodesDeparted.Any(item => item.Name == never.Name));
 			Assert.IsFalse(cluster.ReadMetrics().Nodes.ContainsKey(never.Name));
+		}
+
+		[TestMethod]
+		public void MetricsLateFailureOfClosedNeverAdmittedNodeCountsAsValidationOnce()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Node template = cluster.Nodes[0];
+			Node never = CreateLifecycleNode(cluster, template, "metrics-never-admitted-late");
+			var open = cluster.StartConnectionMetrics(never);
+			var tls = cluster.StartConnectionMetrics(never);
+			var auth = cluster.StartConnectionMetrics(never);
+
+			// The node closes first. Its private counts are already moved (none here).
+			never.Close();
+			MetricsSnapshot before = scripted.GetMetricsSnapshot();
+
+			// D2: a pool connection that was still opening when the node closed fails late.
+			// The failure goes to the validation counters once.
+			open.Fail(ConnectionFailurePhase.Open);
+			tls.Fail(ConnectionFailurePhase.Tls);
+			auth.Fail(ConnectionFailurePhase.Auth);
+			open.Fail(ConnectionFailurePhase.Open);
+			tls.Fail(ConnectionFailurePhase.Tls);
+
+			MetricsSnapshot after = scripted.GetMetricsSnapshot();
+			Assert.AreEqual(
+				before.Cluster.Validation.OpenFailures + 3,
+				after.Cluster.Validation.OpenFailures);
+			Assert.AreEqual(
+				before.Cluster.Validation.TlsHandshakeFailures + 1,
+				after.Cluster.Validation.TlsHandshakeFailures);
+			Assert.AreEqual(
+				before.Cluster.Validation.AuthFailures + 1,
+				after.Cluster.Validation.AuthFailures);
+			Assert.IsFalse(after.Nodes.Any(item => item.Name == never.Name));
+			Assert.IsFalse(after.NodesDeparted.Any(item => item.Name == never.Name));
+		}
+
+		[TestMethod]
+		public void MetricsLateFailureOfRemovedAdmittedNodeIsNotCountedAsValidation()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Node node = cluster.Nodes[0];
+			var late = cluster.StartConnectionMetrics(node);
+
+			RemoveClusterNode(cluster, node);
+			MetricsSnapshot before = scripted.GetMetricsSnapshot();
+			NodeMetricsSnapshot departedBefore =
+				before.NodesDeparted.Single(item => item.Name == node.Name);
+
+			// Q1: the node was admitted, so its late write is ignored and not re-routed.
+			late.Fail(ConnectionFailurePhase.Open);
+
+			MetricsSnapshot after = scripted.GetMetricsSnapshot();
+			Assert.AreEqual(
+				before.Cluster.Validation.OpenFailures,
+				after.Cluster.Validation.OpenFailures);
+			Assert.AreEqual(
+				departedBefore.Connections.OpenFailures,
+				after.NodesDeparted.Single(item => item.Name == node.Name)
+					.Connections.OpenFailures);
+		}
+
+		[TestMethod]
+		public void MetricsUnsampledCallIsInert()
+		{
+			TestMetricsClock clock = new();
+			MetricsPolicy policy = CreateInternalPolicy();
+			policy.Sampler = new MetricsSampler { Range = 1, Threshold = 0 };
+			MetricsStore store = new(policy, clock, new TestMetricsRandom());
+
+			// An unsampled call is the shared object, so it allocates nothing.
+			Assert.AreSame(
+				MetricsCall.Unsampled,
+				store.BeginCall(MetricsOperation.Read, ApiExecutionMode.Blocking));
+			long before = GC.GetAllocatedBytesForCurrentThread();
+
+			for (int i = 0; i < 1_000; i++)
+			{
+				store.BeginCall(MetricsOperation.Read, ApiExecutionMode.Blocking);
+			}
+			Assert.AreEqual(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+
+			// Every method does nothing and writes no field of the shared object.
+			MetricsCall call = MetricsCall.Unsampled;
+			FieldInfo[] fields = typeof(MetricsCall).GetFields(
+				BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+			object[] fieldsBefore = fields.Select(field => field.GetValue(call)).ToArray();
+
+			Assert.IsFalse(call.Sampled);
+			Assert.IsNull(call.BeginAttempt(
+				SuiteHelpers.ns,
+				null,
+				Latency.LatencyType.READ));
+			call.AddRetry();
+			call.AddBatchPartialFailure();
+			call.AddQueryRecordsQueued(1);
+			call.AddQueryServers(1);
+			call.DeferCompletionToIterator();
+			call.DeferCompletionToAsyncCommand();
+			call.MarkSuccessfulWork();
+			call.CompleteSuccess();
+			call.CompleteFailure();
+			call.CompleteAbandoned();
+			call.EndScope();
+
+			CollectionAssert.AreEqual(
+				fieldsBefore,
+				fields.Select(field => field.GetValue(call)).ToArray());
+			MetricsStoreSnapshot view = store.Read();
+			Assert.AreEqual(0L, view.CommandCount);
+			Assert.AreEqual(0L, view.CommandRetries);
+			Assert.AreEqual(0L, view.BatchPartialFailures);
+			Assert.AreEqual(0L, view.QueryAbandoned);
+			Assert.AreEqual(0L, view.CallLatency[Latency.LatencyType.READ].Sum());
+			Assert.AreEqual(0, clock.TimestampCallCount);
+		}
+
+		[TestMethod]
+		public void MetricsOpenLatencyUsesGivenStartTimestamp()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Node node = cluster.Nodes[0];
+			ManualMetricsClock clock = new();
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				clock,
+				new TestMetricsRandom());
+			MetricsManager manager = (MetricsManager)typeof(Cluster)
+				.GetField("metricsManager", BindingFlags.Instance | BindingFlags.NonPublic)
+				.GetValue(cluster);
+			manager.Store = store;
+
+			// The connect started 80 ms before the validation ends. The stagger wait before
+			// that connect is not part of the open.
+			long connectStart = clock.GetTimestamp();
+			clock.Advance(TimeSpan.FromMilliseconds(80));
+			NodeValidator validator = new();
+			validator.ValidateAddress(
+				cluster,
+				System.Net.IPAddress.Loopback,
+				null,
+				server.Port,
+				false,
+				0,
+				null,
+				connectStart);
+			Assert.IsNotNull(validator.connectionMetrics);
+			validator.connectionMetrics.Succeed(node);
+
+			LatencyBuckets expected = store.RuntimeConfig.Shape.CreateBuckets();
+			expected.AddNanoseconds(80_000_000);
+			long[] actual = store.Read().Nodes[node.Name].ConnectionLatency.ToArray();
+
+			Assert.AreEqual(1L, actual.Sum());
+
+			for (int i = 0; i < actual.Length; i++)
+			{
+				Assert.AreEqual(expected.GetBucket(i), actual[i], "bucket " + i);
+			}
 		}
 
 		[TestMethod]
@@ -3168,7 +3260,7 @@ namespace Aerospike.Test
 			MetricsStore store = cluster.MetricsStore;
 			Node first = cluster.Nodes[0];
 			string name = first.Name;
-			MetricsRpcAttempt inFlight = BeginLateAttempt(store, "replace");
+			MetricsAttempt inFlight = BeginLateAttempt(store, "replace");
 			RecordAttempt(BeginLateAttempt(store, "replace"), first, 5);
 
 			Node second = CreateLifecycleNode(cluster, first, name);
@@ -3381,11 +3473,8 @@ namespace Aerospike.Test
 			AerospikeException exception,
 			bool clientTimeout)
 		{
-			CommandMetricsHandle handle = session.BeginCommand(
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true);
-			handle.BeginAttempt().TryFail(node, exception, clientTimeout);
+			BeginReadAttempt(session.BeginCommandCall(Latency.LatencyType.READ))
+				.TryFail(node, exception, clientTimeout);
 		}
 
 		private static void AssertPointMetrics(
@@ -3426,25 +3515,17 @@ namespace Aerospike.Test
 		// Ownership of one metrics call (review comment 4). Each test fixes one rule of
 		// the ownership table: who completes the call, and that a second completion is ignored.
 
-		private MetricsCallContext BeginOwnershipCall(
-			ApiMetricsOperation operation,
+		private static MetricsCall BeginOwnershipCall(
+			MetricsOperation operation,
 			out MetricsStore store)
 		{
 			store = new(
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom(0));
-			Assert.IsTrue(store.BeginApiCall(
-				operation,
-				ApiExecutionMode.Blocking,
-				out bool sampled));
-			Assert.IsTrue(sampled);
-			return new MetricsCallContext(
-				client.Cluster,
-				store,
-				operation,
-				ApiExecutionMode.Blocking,
-				sampled);
+			MetricsCall call = store.BeginCall(operation, ApiExecutionMode.Blocking);
+			Assert.IsTrue(call.Sampled);
+			return call;
 		}
 
 		private static long CallReadLatencyCount(MetricsStore store) =>
@@ -3453,16 +3534,16 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void MetricsCallCompletesAtMostOnce()
 		{
-			MetricsCallContext success = BeginOwnershipCall(
-				ApiMetricsOperation.Read,
+			MetricsCall success = BeginOwnershipCall(
+				MetricsOperation.Read,
 				out MetricsStore successStore);
 			success.CompleteSuccess();
 			success.CompleteFailure();
 			success.CompleteSuccess();
 			Assert.AreEqual(1L, CallReadLatencyCount(successStore));
 
-			MetricsCallContext failure = BeginOwnershipCall(
-				ApiMetricsOperation.Read,
+			MetricsCall failure = BeginOwnershipCall(
+				MetricsOperation.Read,
 				out MetricsStore failureStore);
 			failure.CompleteFailure();
 			failure.CompleteSuccess();
@@ -3472,23 +3553,23 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void MetricsCallDeferredScopeDoesNotComplete()
 		{
-			MetricsCallContext asyncCall = BeginOwnershipCall(
-				ApiMetricsOperation.Read,
+			MetricsCall asyncCall = BeginOwnershipCall(
+				MetricsOperation.Read,
 				out MetricsStore asyncStore);
 			asyncCall.DeferCompletionToAsyncCommand();
 			asyncCall.MarkSuccessfulWork();
-			asyncCall.CompleteScope();
+			asyncCall.EndScope();
 			Assert.AreEqual(0L, CallReadLatencyCount(asyncStore));
 			asyncCall.CompleteSuccess();
 			asyncCall.CompleteSuccess();
 			Assert.AreEqual(1L, CallReadLatencyCount(asyncStore));
 
-			MetricsCallContext iterator = BeginOwnershipCall(
-				ApiMetricsOperation.Read,
+			MetricsCall iterator = BeginOwnershipCall(
+				MetricsOperation.Read,
 				out MetricsStore iteratorStore);
 			iterator.DeferCompletionToIterator();
 			iterator.MarkSuccessfulWork();
-			iterator.CompleteScope();
+			iterator.EndScope();
 			Assert.AreEqual(0L, CallReadLatencyCount(iteratorStore));
 			iterator.CompleteSuccess();
 			Assert.AreEqual(1L, CallReadLatencyCount(iteratorStore));
@@ -3497,27 +3578,27 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void MetricsCallScopeWithoutWorkIsFailure()
 		{
-			MetricsCallContext failed = BeginOwnershipCall(
-				ApiMetricsOperation.Read,
+			MetricsCall failed = BeginOwnershipCall(
+				MetricsOperation.Read,
 				out MetricsStore failedStore);
-			failed.CompleteScope();
+			failed.EndScope();
 			failed.CompleteSuccess();
 			Assert.AreEqual(0L, CallReadLatencyCount(failedStore));
 
-			MetricsCallContext worked = BeginOwnershipCall(
-				ApiMetricsOperation.Read,
+			MetricsCall worked = BeginOwnershipCall(
+				MetricsOperation.Read,
 				out MetricsStore workedStore);
 			worked.MarkSuccessfulWork();
-			worked.CompleteScope();
-			worked.CompleteScope();
+			worked.EndScope();
+			worked.EndScope();
 			Assert.AreEqual(1L, CallReadLatencyCount(workedStore));
 		}
 
 		[TestMethod]
 		public void MetricsCallAbandonedQueryCountsOnce()
 		{
-			MetricsCallContext call = BeginOwnershipCall(
-				ApiMetricsOperation.Query,
+			MetricsCall call = BeginOwnershipCall(
+				MetricsOperation.Query,
 				out MetricsStore store);
 			call.CompleteAbandoned();
 			call.CompleteAbandoned();
@@ -3535,18 +3616,18 @@ namespace Aerospike.Test
 			try
 			{
 				using (ApiMetricsCall done = cluster.BeginPointApiMetrics(
-					ApiMetricsOperation.Read,
+					MetricsOperation.Read,
 					SuiteHelpers.ns,
 					ApiExecutionMode.Blocking))
 				{
-					cluster.CaptureApiMetricsContext().CompleteSuccess();
+					cluster.CaptureMetricsCall().CompleteSuccess();
 				}
 
 				using ApiMetricsCall inFlight = cluster.BeginPointApiMetrics(
-					ApiMetricsOperation.Read,
+					MetricsOperation.Read,
 					SuiteHelpers.ns,
 					ApiExecutionMode.Blocking);
-				MetricsCallContext context = cluster.CaptureApiMetricsContext();
+				MetricsCall context = cluster.CaptureMetricsCall();
 				client.DisableMetrics();
 
 				MetricsSnapshot before = client.GetMetricsSnapshot();
@@ -3581,19 +3662,19 @@ namespace Aerospike.Test
 
 				// Control: a completion before the close changes the counts.
 				using (ApiMetricsCall done = cluster.BeginPointApiMetrics(
-					ApiMetricsOperation.Read,
+					MetricsOperation.Read,
 					SuiteHelpers.ns,
 					ApiExecutionMode.Blocking))
 				{
-					cluster.CaptureApiMetricsContext().CompleteSuccess();
+					cluster.CaptureMetricsCall().CompleteSuccess();
 				}
 
 				using (ApiMetricsCall inFlight = cluster.BeginPointApiMetrics(
-					ApiMetricsOperation.Read,
+					MetricsOperation.Read,
 					SuiteHelpers.ns,
 					ApiExecutionMode.Blocking))
 				{
-					MetricsCallContext context = cluster.CaptureApiMetricsContext();
+					MetricsCall context = cluster.CaptureMetricsCall();
 					closing.Close();
 					before = closing.GetMetricsSnapshot();
 					context.CompleteSuccess();
@@ -3826,7 +3907,7 @@ namespace Aerospike.Test
 				this.node = node;
 				ConnectionMetricsField.SetValue(
 					this,
-					new ConnectionMetricsHandle(session, session.StartConnection()));
+					BeginValidationOpen(session));
 				OpeningConnectionField.SetValue(this, 1);
 			}
 
@@ -3912,6 +3993,26 @@ namespace Aerospike.Test
 			public long GetElapsedNanoseconds(long startTimestamp)
 			{
 				return ElapsedNanoseconds;
+			}
+		}
+
+		private sealed class ManualMetricsClock : IMetricsClock
+		{
+			private long now = 1_000_000_000;
+
+			internal void Advance(TimeSpan elapsed)
+			{
+				now += elapsed.Ticks * 100;
+			}
+
+			public long GetTimestamp()
+			{
+				return now;
+			}
+
+			public long GetElapsedNanoseconds(long startTimestamp)
+			{
+				return now - startTimestamp;
 			}
 		}
 

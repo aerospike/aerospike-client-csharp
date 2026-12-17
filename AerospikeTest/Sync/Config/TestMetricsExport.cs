@@ -1078,9 +1078,9 @@ namespace Aerospike.Test
 				Assert.IsFalse(rows.Any(item =>
 					item.Name != string.Empty && item.Conn.Sum() != 0));
 
-				ConnectionMetricsHandle connection =
+				ConnectionOpen connection =
 					client.Cluster.StartConnectionMetrics(node);
-				connection.Complete(node, null);
+				connection.Succeed(node);
 				MetricsSnapshot afterConnection =
 					client.GetMetricsSnapshot();
 				NodeMetricsSnapshot canonicalAfterConnection =
@@ -1115,10 +1115,16 @@ namespace Aerospike.Test
 				node.AddBytesOut(null, 7);
 
 				// Stage wrote a row only for a namespace with a histogram. Bytes alone make
-				// no row.
+				// no row. The shared client may already hold connection latency, so the test
+				// takes a reading first and compares against it.
 				MetricsSnapshot bytesOnly = client.GetMetricsSnapshot();
-				Assert.IsFalse(ParseNodeRows(ExportFileLines(bytesOnly)[0], node.Name)
-					.Any(item => item.Name.Length == 0));
+				long connectionBefore = bytesOnly.Nodes
+					.Single(item => item.Name == node.Name)
+					.Latency.Connection.Sum();
+				Assert.AreEqual(
+					connectionBefore > 0,
+					ParseNodeRows(ExportFileLines(bytesOnly)[0], node.Name)
+						.Any(item => item.Name.Length == 0));
 
 				node.GetMetrics().AddLatency("not-a-namespace", Latency.LatencyType.CONN, 1);
 
@@ -1133,7 +1139,7 @@ namespace Aerospike.Test
 				Assert.IsTrue(empty.BytesOut >= 7);
 				Assert.AreEqual(empty.BytesIn, row.BytesIn);
 				Assert.AreEqual(empty.BytesOut, row.BytesOut);
-				Assert.AreEqual(1L, row.Conn.Sum());
+				Assert.AreEqual(connectionBefore + 1, row.Conn.Sum());
 			}
 			finally
 			{

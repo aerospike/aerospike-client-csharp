@@ -123,7 +123,7 @@ namespace Aerospike.Client
 			this.serverVersion = nv.serverVersion;
 			this.privateMetrics = cluster.CreatePrivateMetrics();
 			this.metricsEnabled = privateMetrics != null;
-			nv.connectionMetrics.Complete(this, null);
+			nv.connectionMetrics?.Succeed(this);
 
 			connectionPools = new Pool<Connection>[cluster.connPoolsPerNode];
 			int min = cluster.minConnsPerNode / cluster.connPoolsPerNode;
@@ -173,7 +173,7 @@ namespace Aerospike.Client
 			{
 				if (tendConnection.IsClosed())
 				{
-					ConnectionMetricsHandle connectionMetrics =
+					ConnectionOpen connectionMetrics =
 						cluster.StartConnectionMetrics(this);
 					bool authenticating = false;
 
@@ -202,7 +202,7 @@ namespace Aerospike.Client
 									{
 										// Authentication failed. Session token probably expired.
 										// Login again to get new session token.
-										connectionMetrics.FailPhase(
+										connectionMetrics?.FailPhase(
 											ConnectionFailurePhase.Auth);
 										Login();
 									}
@@ -210,11 +210,11 @@ namespace Aerospike.Client
 							}
 							authenticating = false;
 						}
-						CompleteConnectionMetrics(connectionMetrics, null);
+						connectionMetrics?.Succeed(this);
 					}
 					catch
 					{
-						connectionMetrics.Fail(authenticating
+						connectionMetrics?.Fail(authenticating
 							? ConnectionFailurePhase.Auth
 							: ConnectionFailurePhase.Open);
 						throw;
@@ -1169,7 +1169,7 @@ namespace Aerospike.Client
 
 		private Connection CreateConnection(Pool<Connection> pool)
 		{
-			ConnectionMetricsHandle connectionMetrics =
+			ConnectionOpen connectionMetrics =
 				cluster.StartConnectionMetrics(this);
 			pool.IncrTotal();
 
@@ -1182,7 +1182,7 @@ namespace Aerospike.Client
 			catch (Exception)
 			{
 				pool.DecrTotal();
-				connectionMetrics.Fail(ConnectionFailurePhase.Open);
+				connectionMetrics?.Fail(ConnectionFailurePhase.Open);
 				throw;
 			}
 
@@ -1201,12 +1201,12 @@ namespace Aerospike.Client
 				catch (Exception)
 				{
 					// Socket not authenticated.  Do not put back into pool.
-					connectionMetrics.Fail(ConnectionFailurePhase.Auth);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 					CloseConnectionOnError(conn);
 					throw;
 				}
 			}
-			CompleteConnectionMetrics(connectionMetrics, null);
+			connectionMetrics?.Succeed(this);
 			return conn;
 		}
 
@@ -1292,7 +1292,7 @@ namespace Aerospike.Client
 				{
 					try
 					{
-						return CreateAuthenticatedConnection(timeoutMillis, timeoutDelay, pool, ns);
+						return CreateAuthenticatedConnection(timeoutMillis, timeoutDelay, pool);
 					}
 					catch (Exception)
 					{
@@ -1351,7 +1351,7 @@ namespace Aerospike.Client
 				{
 					try
 					{
-						return CreateAuthenticatedConnection(timeoutMillis, timeoutDelay, pool, ns);
+						return CreateAuthenticatedConnection(timeoutMillis, timeoutDelay, pool);
 					}
 					catch (Exception)
 					{
@@ -1371,10 +1371,9 @@ namespace Aerospike.Client
 		private Connection CreateAuthenticatedConnection(
 			int timeoutMillis,
 			int timeoutDelay,
-			Pool<Connection> pool,
-			string ns)
+			Pool<Connection> pool)
 		{
-			ConnectionMetricsHandle connectionMetrics =
+			ConnectionOpen connectionMetrics =
 				cluster.StartConnectionMetrics(this);
 			Connection conn;
 
@@ -1384,7 +1383,7 @@ namespace Aerospike.Client
 			}
 			catch (Exception)
 			{
-				connectionMetrics.Fail(ConnectionFailurePhase.Open);
+				connectionMetrics?.Fail(ConnectionFailurePhase.Open);
 				throw;
 			}
 
@@ -1415,16 +1414,14 @@ namespace Aerospike.Client
 									timeoutDelay,
 									crt,
 									true,
-									cluster.BeginRecoverMetrics(),
 									connectionMetrics,
-									ns,
 									ConnectionFailurePhase.Auth);
 							cluster.RecoverConnection(recover);
 							conn = null;
 						}
 						else
 						{
-							connectionMetrics.Fail(ConnectionFailurePhase.Auth);
+							connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 							cluster.RecordImmediateTimeout();
 							CloseConnection(conn);
 						}
@@ -1432,7 +1429,7 @@ namespace Aerospike.Client
 					}
 					catch (SocketException se)
 					{
-						connectionMetrics.Fail(ConnectionFailurePhase.Auth);
+						connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 						CloseConnection(conn);
 						if (se.SocketErrorCode == SocketError.TimedOut)
 						{
@@ -1443,7 +1440,7 @@ namespace Aerospike.Client
 					catch (Exception)
 					{
 						// Socket not authenticated.  Do not put back into pool.
-						connectionMetrics.Fail(ConnectionFailurePhase.Auth);
+						connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 						CloseConnectionOnError(conn);
 						throw;
 					}
@@ -1452,14 +1449,14 @@ namespace Aerospike.Client
 
 			conn.pooled = false;
 			conn.received = false;
-			CompleteConnectionMetrics(connectionMetrics, ns);
+			connectionMetrics?.Succeed(this);
 			return conn;
 		}
 
 		private Connection CreateConnection(
 			int timeout,
 			Pool<Connection> pool,
-			ConnectionMetricsHandle connectionMetrics)
+			ConnectionOpen connectionMetrics)
 		{
 			try
 			{
@@ -1943,13 +1940,6 @@ namespace Aerospike.Client
 			{
 				return active;
 			}
-		}
-
-		internal void CompleteConnectionMetrics(
-			ConnectionMetricsHandle handle,
-			string ns)
-		{
-			handle.Complete(this, ns);
 		}
 
 		/// <summary>

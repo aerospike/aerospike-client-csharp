@@ -19,7 +19,7 @@ namespace Aerospike.Client
 	public abstract class AsyncMultiExecutor
 	{
 		internal readonly AsyncCluster cluster;
-		private readonly MetricsCallContext apiMetricsContext;
+		private readonly MetricsCall metricsCall;
 		private AsyncMultiCommand[] commands;
 		private string ns;
 		private ulong clusterKey;
@@ -30,14 +30,14 @@ namespace Aerospike.Client
 		public AsyncMultiExecutor(AsyncCluster cluster)
 		{
 			this.cluster = cluster;
-			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			metricsCall = cluster.CaptureMetricsCall();
 		}
 
 		public void Execute(AsyncMultiCommand[] commands, int maxConcurrent)
 		{
 			foreach (AsyncMultiCommand command in commands)
 			{
-				command.SetApiMetricsContext(apiMetricsContext);
+				command.SetMetricsCall(metricsCall);
 			}
 			this.commands = commands;
 			this.maxConcurrent = (maxConcurrent == 0 || maxConcurrent >= commands.Length) ? commands.Length : maxConcurrent;
@@ -52,7 +52,7 @@ namespace Aerospike.Client
 		{
 			foreach (AsyncMultiCommand command in commands)
 			{
-				command.SetApiMetricsContext(apiMetricsContext);
+				command.SetMetricsCall(metricsCall);
 			}
 			this.commands = commands;
 			this.maxConcurrent = (maxConcurrent == 0 || maxConcurrent >= commands.Length) ? commands.Length : maxConcurrent;
@@ -208,12 +208,12 @@ namespace Aerospike.Client
 
 		private protected void CompleteApiSuccess()
 		{
-			apiMetricsContext.CompleteSuccess();
+			metricsCall?.CompleteSuccess();
 		}
 
 		private protected void CompleteApiFailure()
 		{
-			apiMetricsContext.CompleteFailure();
+			metricsCall?.CompleteFailure();
 		}
 
 		private void ExecuteCommand(AsyncMultiCommand command)

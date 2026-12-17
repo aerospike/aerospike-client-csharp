@@ -258,12 +258,15 @@ namespace Aerospike.Test
 				using AsyncRaceHarness harness = new();
 
 				using (ApiMetricsCall failed = cluster.BeginPointApiMetrics(
-					ApiMetricsOperation.Write,
+					MetricsOperation.Write,
 					SuiteHelpers.ns,
 					ApiExecutionMode.Deferred))
 				{
-					MetricsCallContext call = cluster.CaptureApiMetricsContext();
-					AsyncRun addKeys = harness.Start(0, origin: CommandOrigin.Internal);
+					MetricsCall call = cluster.CaptureMetricsCall();
+					AsyncRun addKeys = harness.Start(
+						0,
+						origin: CommandOrigin.Internal,
+						useAmbientCall: true);
 					addKeys.Connection.DeliverResponse(ReceivedBytes);
 					addKeys.Command.Succeed();
 					Assert.AreEqual(1, addKeys.Outcome.Successes);
@@ -278,11 +281,11 @@ namespace Aerospike.Test
 
 				// Control: the user's own command completes the call.
 				using (ApiMetricsCall succeeded = cluster.BeginPointApiMetrics(
-					ApiMetricsOperation.Write,
+					MetricsOperation.Write,
 					SuiteHelpers.ns,
 					ApiExecutionMode.Deferred))
 				{
-					AsyncRun write = harness.Start(0);
+					AsyncRun write = harness.Start(0, useAmbientCall: true);
 					write.Connection.DeliverResponse(ReceivedBytes);
 					write.Command.Succeed();
 				}
@@ -618,7 +621,8 @@ namespace Aerospike.Test
 			internal AsyncRun Start(
 				int maxRetries,
 				bool allowClone = false,
-				CommandOrigin origin = CommandOrigin.UserCall)
+				CommandOrigin origin = CommandOrigin.UserCall,
+				bool useAmbientCall = false)
 			{
 				DrainPool();
 				node.ResetErrorRate();
@@ -643,10 +647,8 @@ namespace Aerospike.Test
 						maxRetries = maxRetries
 					},
 					node,
-					store.BeginCommand(
-						SuiteHelpers.ns,
-						Latency.LatencyType.READ,
-						true),
+					// The ambient call is the one the command captured from the API scope.
+					useAmbientCall ? null : store.BeginCommandCall(Latency.LatencyType.READ),
 					outcome,
 					origin);
 				ControlledAsyncConnection connection = PoolConnection();
@@ -772,9 +774,13 @@ namespace Aerospike.Test
 
 		private sealed class TestAsyncMetricsCommand : AsyncCommand
 		{
-			private static readonly FieldInfo CommandMetricsField =
+			private static readonly FieldInfo MetricsCallField =
 				typeof(AsyncCommand).GetField(
-					"commandMetrics",
+					"metricsCall",
+					BindingFlags.Instance | BindingFlags.NonPublic);
+			private static readonly FieldInfo MetricsLatencyTypeField =
+				typeof(AsyncCommand).GetField(
+					"metricsLatencyType",
 					BindingFlags.Instance | BindingFlags.NonPublic);
 			private static readonly FieldInfo CommandMetricsStartedField =
 				typeof(AsyncCommand).GetField(
@@ -800,14 +806,19 @@ namespace Aerospike.Test
 				AsyncCluster cluster,
 				Policy policy,
 				AsyncNode target,
-				CommandMetricsHandle metrics,
+				MetricsCall metrics,
 				AsyncOutcome outcome,
 				CommandOrigin origin)
 				: base(cluster, policy, SuiteHelpers.ns, origin)
 			{
 				this.target = target;
 				this.outcome = outcome;
-				CommandMetricsField.SetValue(this, metrics);
+
+				if (metrics != null)
+				{
+					MetricsCallField.SetValue(this, metrics);
+				}
+				MetricsLatencyTypeField.SetValue(this, Latency.LatencyType.READ);
 				CommandMetricsStartedField.SetValue(this, true);
 			}
 

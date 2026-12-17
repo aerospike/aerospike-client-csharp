@@ -28,8 +28,8 @@ namespace Aerospike.Client
 		private readonly QueryThread[] threads;
 		protected internal readonly CancellationTokenSource cancel;
 		protected volatile Exception exception;
-		private readonly QueryMetricsHandle queryMetrics;
-		private readonly MetricsCallContext apiMetricsContext;
+		private readonly MetricsCall queryMetrics;
+		private readonly MetricsCall metricsCall;
 		private readonly int maxConcurrentNodes;
 		private int completedCount;
 		private int done;
@@ -43,9 +43,9 @@ namespace Aerospike.Client
 			this.nodes = nodes;
 			this.threads = new QueryThread[nodes.Length];
 			this.cancel = new CancellationTokenSource();
-			this.apiMetricsContext = cluster.CaptureApiMetricsContext();
-			this.apiMetricsContext.DeferCompletionToIterator();
-			this.queryMetrics = cluster.BeginQueryMetrics(apiMetricsContext);
+			this.metricsCall = cluster.CaptureMetricsCall();
+			this.metricsCall?.DeferCompletionToIterator();
+			this.queryMetrics = cluster.BeginQueryMetrics(metricsCall);
 
 			// Initialize maximum number of nodes to query in parallel.
 			this.maxConcurrentNodes = (policy.maxConcurrentNodes == 0 || policy.maxConcurrentNodes >= threads.Length) ? threads.Length : policy.maxConcurrentNodes;
@@ -64,7 +64,7 @@ namespace Aerospike.Client
 			for (int i = 0; i < nodes.Length; i++)
 			{
 				MultiCommand command = CreateCommand(nodes[i], clusterKey, first);
-				command.SetApiMetricsContext(apiMetricsContext);
+				command.SetMetricsCall(metricsCall);
 				threads[i] = new QueryThread(this, command);
 				first = false;
 			}
@@ -113,7 +113,7 @@ namespace Aerospike.Client
 				exception = cause;
 				if (cause is not AerospikeException.QueryTerminated)
 				{
-					apiMetricsContext.CompleteFailure();
+					metricsCall?.CompleteFailure();
 				}
 
 				foreach (QueryThread thread in threads)
@@ -146,22 +146,22 @@ namespace Aerospike.Client
 
 		void IQueryMetrics.RecordQueued(int delta)
 		{
-			queryMetrics.AddQueued(delta);
+			queryMetrics?.AddQueryRecordsQueued(delta);
 		}
 
 		void IQueryMetrics.RecordAbandoned()
 		{
-			apiMetricsContext.CompleteAbandoned();
+			metricsCall?.CompleteAbandoned();
 		}
 
 		void IQueryMetrics.CompleteSuccess()
 		{
-			apiMetricsContext.CompleteSuccess();
+			metricsCall?.CompleteSuccess();
 		}
 
 		void IQueryMetrics.CompleteFailure()
 		{
-			apiMetricsContext.CompleteFailure();
+			metricsCall?.CompleteFailure();
 		}
 
 		private sealed class QueryThread

@@ -104,6 +104,56 @@ namespace Aerospike.Test
 			}
 		}
 
+		/// <summary>
+		/// The connect start of the winner is the time its own connect began. It does not
+		/// include the stagger wait that came before it.
+		/// </summary>
+		[TestMethod]
+		public void TryConnectFirstReturnsWinnerConnectStart()
+		{
+			IPAddress serving = IPAddress.Loopback;
+			IPAddress hung = IPAddress.Parse("192.0.2.1");
+			TcpListener listener = new TcpListener(serving, 0);
+			listener.Start();
+			int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+			int budgetMs = 3000;
+			int stagger = NodeValidator.PeerStaggerDelay(budgetMs, budgetMs, 2);
+
+			try
+			{
+				Task accept = listener.AcceptTcpClientAsync().ContinueWith(t =>
+				{
+					try
+					{
+						t.Result.Close();
+					}
+					catch
+					{
+					}
+				});
+
+				IMetricsClock clock = SystemMetricsClock.Instance;
+				Host host = new Host("127.0.0.1", port);
+				List<IPAddress> addresses = new List<IPAddress> { hung, serving };
+				long callStart = clock.GetTimestamp();
+				Assert.IsTrue(NodeValidator.TryConnectFirst(host, addresses, budgetMs, stagger, 0,
+					out IPAddress winner, out Socket socket, out long connectStart));
+				long now = clock.GetTimestamp();
+				socket.Dispose();
+
+				Assert.AreEqual(serving, winner);
+				Assert.IsTrue(accept.Wait(2000));
+				long staggerTicks = (long)(stagger * (Stopwatch.Frequency / 1000.0));
+				Assert.IsTrue(connectStart - callStart >= staggerTicks * 0.9,
+					"connect start was " + (connectStart - callStart) + " ticks after the call start");
+				Assert.IsTrue(connectStart <= now);
+			}
+			finally
+			{
+				listener.Stop();
+			}
+		}
+
 		[TestMethod]
 		public void EveryAddressHungFailsWithinBound()
 		{
@@ -159,7 +209,8 @@ namespace Aerospike.Test
 				Host host = new Host("127.0.0.1", port);
 				List<IPAddress> addresses = new List<IPAddress> { IPAddress.Loopback };
 				Assert.IsTrue(NodeValidator.TryConnectFirst(host, addresses, 1000, 0, 0,
-					out IPAddress winner, out Socket socket));
+					out IPAddress winner, out Socket socket, out long connectStart));
+				Assert.AreNotEqual(0L, connectStart);
 				Assert.AreEqual(IPAddress.Loopback, winner);
 				Assert.IsNotNull(socket);
 				Assert.IsTrue(socket.Connected);
@@ -213,17 +264,17 @@ namespace Aerospike.Test
 						Sampler = MetricsSampler.FromProbability(1)
 					});
 
-					long before = client.Cluster.MetricsStore.Read().ConnectionOpenFailures;
+					long before = client.GetMetricsSnapshot().Cluster.Validation.OpenFailures;
 
 					// Nothing listens on the IPv6 loopback port, so the first address fails fast. The stagger gives that failure time to complete.
 					Host host = new Host("localhost", port);
 					List<IPAddress> addresses = new List<IPAddress> { IPAddress.IPv6Loopback, IPAddress.Loopback };
 					Assert.IsTrue(NodeValidator.TryConnectFirst(client.Cluster, host, addresses, 1000, 200, 0,
-						out IPAddress winner, out Socket socket));
+						out IPAddress winner, out Socket socket, out _));
 					socket.Dispose();
 
 					Assert.AreEqual(IPAddress.Loopback, winner);
-					long after = client.Cluster.MetricsStore.Read().ConnectionOpenFailures;
+					long after = client.GetMetricsSnapshot().Cluster.Validation.OpenFailures;
 					Assert.AreEqual(1L, after - before);
 				}
 			}

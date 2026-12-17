@@ -60,11 +60,6 @@ namespace Aerospike.Client
 			return true;
 		}
 
-		internal bool TryStartRecover()
-		{
-			return !Frozen && config.OperationalEnabled;
-		}
-
 		internal void CompleteConnection(Node node, string ns, long startTimestamp)
 		{
 			if (!Frozen)
@@ -150,73 +145,49 @@ namespace Aerospike.Client
 			ConnectionFailurePhase phase,
 			bool opening)
 		{
-			if (config.OperationalEnabled && node != null)
+			if (!config.OperationalEnabled || node == null)
 			{
-				ResolveNode(node)?.AddConnectionFailure(phase, opening);
+				return;
+			}
+
+			NodeMetrics target = ResolveNode(node);
+
+			if (target != null)
+			{
+				target.AddConnectionFailure(phase, opening);
+			}
+			else
+			{
+				// A late failure of a closed node that was never admitted has no node entry.
+				// It belongs to validation. The private object of the node is empty after Close.
+				AddCapturedConnectionFailureAdmitted(phase, opening);
 			}
 		}
 
 		internal void AddRecoverEnqueued()
 		{
-			if (!Frozen)
+			if (!Frozen && config.OperationalEnabled)
 			{
-				AddRecoverEnqueuedAdmitted();
+				Interlocked.Increment(ref recoverEnqueued);
 			}
 		}
 
-		internal void AddRecoverEnqueuedAdmitted()
-		{
-			if (config.OperationalEnabled)
-			{
-				AddCapturedRecoverEnqueuedAdmitted();
-			}
-		}
-
-		internal void AddCapturedRecoverEnqueuedAdmitted()
-		{
-			Interlocked.Increment(ref recoverEnqueued);
-		}
-
+		// A recovery that was enqueued ends even after operational metrics are switched off,
+		// so the end counters do not check the operational flag.
 		internal void AddRecoverCompleted()
 		{
 			if (!Frozen)
 			{
-				AddRecoverCompletedAdmitted();
+				Interlocked.Increment(ref recoverCompleted);
 			}
-		}
-
-		internal void AddRecoverCompletedAdmitted()
-		{
-			if (config.OperationalEnabled)
-			{
-				AddCapturedRecoverCompletedAdmitted();
-			}
-		}
-
-		internal void AddCapturedRecoverCompletedAdmitted()
-		{
-			Interlocked.Increment(ref recoverCompleted);
 		}
 
 		internal void AddRecoverAborted()
 		{
 			if (!Frozen)
 			{
-				AddRecoverAbortedAdmitted();
+				Interlocked.Increment(ref recoverAborted);
 			}
-		}
-
-		internal void AddRecoverAbortedAdmitted()
-		{
-			if (config.OperationalEnabled)
-			{
-				AddCapturedRecoverAbortedAdmitted();
-			}
-		}
-
-		internal void AddCapturedRecoverAbortedAdmitted()
-		{
-			Interlocked.Increment(ref recoverAborted);
 		}
 
 		internal void AddImmediateTimeout()

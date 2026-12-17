@@ -81,14 +81,14 @@ namespace Aerospike.Client
 		private readonly string ns;
 		private long bytesIn;
 		private long bytesOut;
-		private CommandMetricsHandle commandMetrics;
-		private MetricsRpcAttempt commandMetricsAttempt;
+		private MetricsCall metricsCall;
+		private LatencyType metricsLatencyType = LatencyType.NONE;
+		private MetricsAttempt commandMetricsAttempt;
 		private bool commandMetricsStarted;
 		private QueryServerMetricsState queryServerMetrics;
 		private readonly CommandOrigin origin;
-		private ConnectionMetricsHandle connectionMetrics;
+		private ConnectionOpen connectionMetrics;
 		private int openingConnection;
-		private MetricsCallContext apiMetricsContext;
 		private IReadOnlyList<string> metricsNamespaces;
 
 		/// <summary>
@@ -111,7 +111,7 @@ namespace Aerospike.Client
 			this.metricsEnabled = cluster.MetricsOperationalEnabled;
 			this.ns = ns;
 			this.origin = origin;
-			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			metricsCall = cluster.CaptureMetricsCall();
 			this.vectorSupported = cluster.hasVector;
 		}
 
@@ -126,7 +126,7 @@ namespace Aerospike.Client
 			this.metricsEnabled = cluster.MetricsOperationalEnabled;
 			this.ns = ns;
 			this.origin = CommandOrigin.UserCall;
-			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			metricsCall = cluster.CaptureMetricsCall();
 			this.vectorSupported = cluster.hasVector;
 		}
 
@@ -146,24 +146,24 @@ namespace Aerospike.Client
 			this.commandSentCounter = other.commandSentCounter;
 			this.metricsEnabled = other.metricsEnabled;
 			this.ns = other.ns;
-			this.commandMetrics = other.commandMetrics;
+			this.metricsCall = other.metricsCall;
+			this.metricsLatencyType = other.metricsLatencyType;
 			this.commandMetricsStarted = other.commandMetricsStarted;
 			this.queryServerMetrics = other.queryServerMetrics;
 			this.origin = other.origin;
-			this.apiMetricsContext = other.apiMetricsContext;
 			this.metricsNamespaces = other.metricsNamespaces;
 			// Match counter so a pre-send ConnectionFailed on the retry cannot rewind prior sends.
 			this.commandSentCounterBeforeSend = other.commandSentCounter;
 			this.vectorSupported = other.vectorSupported;
 		}
 
-		internal void SetApiMetricsContext(MetricsCallContext context)
+		internal void SetMetricsCall(MetricsCall call)
 		{
-			apiMetricsContext = context;
+			metricsCall = call;
 
-			if (commandMetricsStarted && context.CountOnly)
+			if (commandMetricsStarted && call?.CountOnly == true)
 			{
-				commandMetrics = default;
+				metricsLatencyType = LatencyType.NONE;
 				commandMetricsStarted = false;
 				StartCommandMetrics();
 			}
@@ -182,11 +182,15 @@ namespace Aerospike.Client
 			// This batch retry command will be added to the timeout queue in ExecuteCore().
 			this.iteration = other.iteration;
 			this.totalWatch = other.totalWatch;
-			this.commandMetrics =
-				other.commandMetrics.ForkRpc(
-					childNamespace,
-					childNamespaces);
+			// The namespace of this command is the namespace of its batch node.
+			this.metricsCall = other.metricsCall;
+			this.metricsLatencyType = other.metricsLatencyType;
 			this.commandMetricsStarted = true;
+
+			if (childNamespaces != null)
+			{
+				this.metricsNamespaces = childNamespaces;
+			}
 		}
 
 		// Simply ask the cluster object to schedule the command for execution.
@@ -208,7 +212,7 @@ namespace Aerospike.Client
 			{
 				// The API scope that created the call returns before this command ends.
 				// It must not complete the call. OnSuccess or OnFailure completes it.
-				apiMetricsContext.DeferCompletionToAsyncCommand();
+				metricsCall?.DeferCompletionToAsyncCommand();
 				cluster.ScheduleCommandExecution(this);
 			}
 			catch (AerospikeException.CommandRejected ae)
@@ -230,7 +234,7 @@ namespace Aerospike.Client
 			try
 			{
 				cluster.AddRetry();
-				commandMetrics.AddRetry();
+				AddCommandMetricsRetry();
 				cluster.ScheduleCommandExecution(this);
 			}
 			catch (AerospikeException.CommandRejected ae)
@@ -329,7 +333,9 @@ namespace Aerospike.Client
 			try
 			{
 				node = (AsyncNode)GetNode(cluster);
-				commandMetricsAttempt = commandMetrics.BeginAttempt();
+				commandMetricsAttempt = metricsLatencyType == LatencyType.NONE
+					? null
+					: metricsCall.BeginAttempt(ns, metricsNamespaces, metricsLatencyType);
 				node.ValidateErrorCount();
 
 				conn = node.GetAsyncConnection();
@@ -442,7 +448,7 @@ namespace Aerospike.Client
 					{
 						return;
 					}
-					connectionMetrics.Complete(node, ns);
+					connectionMetrics?.Succeed(node);
 				}
 
 				WriteBuffer();
@@ -767,7 +773,7 @@ namespace Aerospike.Client
 				OpeningState.OpenFailed,
 				OpeningState.Opening) == OpeningState.Opening)
 			{
-				connectionMetrics.Fail(phase);
+				connectionMetrics?.Fail(phase);
 				return true;
 			}
 			return false;
@@ -985,7 +991,7 @@ namespace Aerospike.Client
 					AsyncTimeoutQueue.Instance.Add(command, remain);
 				}
 				cluster.AddRetry();
-				commandMetrics.AddRetry();
+				AddCommandMetricsRetry();
 				command.ExecuteCommand();
 			}
 			else
@@ -1151,7 +1157,7 @@ namespace Aerospike.Client
 
 			if (OwnsApiCall)
 			{
-				apiMetricsContext.CompleteSuccess();
+				metricsCall?.CompleteSuccess();
 			}
 
 			try
@@ -1222,7 +1228,7 @@ namespace Aerospike.Client
 		// An internal command (for example the transaction monitor add-keys command that runs
 		// before a transaction write) never completes the call. The user's command does.
 		private bool OwnsApiCall =>
-			origin == CommandOrigin.UserCall && apiMetricsContext.CommandOwnsCall;
+			origin == CommandOrigin.UserCall && metricsCall?.CommandOwnsCall == true;
 
 		internal void FailBeforeExecution(AerospikeException ae)
 		{
@@ -1230,7 +1236,7 @@ namespace Aerospike.Client
 			queryServerMetrics?.Complete();
 			if (OwnsApiCall)
 			{
-				apiMetricsContext.CompleteFailure();
+				metricsCall?.CompleteFailure();
 			}
 			OnFailure(ae);
 		}
@@ -1243,7 +1249,7 @@ namespace Aerospike.Client
 				queryServerMetrics?.Complete();
 				if (OwnsApiCall)
 				{
-					apiMetricsContext.CompleteFailure();
+					metricsCall?.CompleteFailure();
 				}
 			}
 		}
@@ -1297,7 +1303,7 @@ namespace Aerospike.Client
 				queryServerMetrics?.Complete();
 				if (OwnsApiCall)
 				{
-					apiMetricsContext.CompleteFailure();
+					metricsCall?.CompleteFailure();
 				}
 
 				ae.Node = node;
@@ -1353,7 +1359,7 @@ namespace Aerospike.Client
 			}
 			commandMetricsStarted = true;
 
-			if (origin == CommandOrigin.Internal && !apiMetricsContext.CountOnly)
+			if (origin == CommandOrigin.Internal && metricsCall?.CountOnly != true)
 			{
 				return;
 			}
@@ -1365,23 +1371,25 @@ namespace Aerospike.Client
 				return;
 			}
 
-			bool countCommand = type == LatencyType.READ || type == LatencyType.WRITE;
-			commandMetrics = cluster.BeginMetricsCommand(
-				apiMetricsContext,
-				ns,
-				metricsNamespaces,
-				type,
-				countCommand);
+			metricsLatencyType = type;
+			metricsCall ??= cluster.BeginStandaloneMetricsCall(type);
 
 			if (type == LatencyType.QUERY)
 			{
-				QueryMetricsHandle queryMetrics =
-					cluster.BeginQueryMetrics(apiMetricsContext);
+				MetricsCall queryMetrics = cluster.BeginQueryMetrics(metricsCall);
 
-				if (queryMetrics.Enabled)
+				if (queryMetrics != null)
 				{
 					queryServerMetrics = new QueryServerMetricsState(queryMetrics);
 				}
+			}
+		}
+
+		private void AddCommandMetricsRetry()
+		{
+			if (metricsLatencyType != LatencyType.NONE)
+			{
+				metricsCall.AddRetry();
 			}
 		}
 
@@ -1404,20 +1412,20 @@ namespace Aerospike.Client
 
 		private sealed class QueryServerMetricsState
 		{
-			private readonly QueryMetricsHandle queryMetrics;
+			private readonly MetricsCall queryMetrics;
 			private int completed;
 
-			internal QueryServerMetricsState(QueryMetricsHandle queryMetrics)
+			internal QueryServerMetricsState(MetricsCall queryMetrics)
 			{
 				this.queryMetrics = queryMetrics;
-				queryMetrics.AddServer(1);
+				queryMetrics.AddQueryServers(1);
 			}
 
 			internal void Complete()
 			{
 				if (Interlocked.CompareExchange(ref completed, 1, 0) == 0)
 				{
-					queryMetrics.AddServer(-1);
+					queryMetrics.AddQueryServers(-1);
 				}
 			}
 		}

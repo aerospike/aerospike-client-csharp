@@ -201,7 +201,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Deferred);
 			AsyncTxnRoll atr = new(
 				cluster, mergedTxnVerifyPolicyDefault, mergedTxnRollPolicyDefault, txn
@@ -258,7 +258,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Deferred);
 			AsyncTxnRoll atr = new(cluster, null, mergedTxnRollPolicyDefault, txn);
 
@@ -2510,7 +2510,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Deferred);
 			if (policy == null)
 			{
@@ -2546,7 +2546,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Deferred);
 			if (policy == null)
 			{
@@ -2842,7 +2842,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Deferred);
 			if (policy == null)
 			{
@@ -2898,7 +2898,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Deferred);
 			if (policy == null)
 			{

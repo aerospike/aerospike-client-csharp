@@ -127,13 +127,6 @@ namespace Aerospike.Client
 		IReadOnlyList<MetricsRuntimeNodeView> Nodes,
 		IReadOnlyList<MetricsRuntimeNodeView> FileNodes);
 
-	internal enum ConnectionFailurePhase
-	{
-		Open,
-		Tls,
-		Auth
-	}
-
 	internal sealed class MetricsDepartureToken
 	{
 		internal readonly MetricsStore Store;

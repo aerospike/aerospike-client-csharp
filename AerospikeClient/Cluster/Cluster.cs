@@ -210,9 +210,7 @@ namespace Aerospike.Client
 		}
 		internal bool metricsStopping;
 		[ThreadStatic]
-		private static MetricsCallContext apiMetricsContext;
-		[ThreadStatic]
-		private static bool apiMetricsDelegation;
+		private static MetricsScope apiMetricsScope;
 		private object metricsLifecycleLock => metricsManager.LifecycleLock;
 		internal readonly object metricsLock = new();
 		private volatile int retryCount;
@@ -2173,103 +2171,64 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal CommandMetricsHandle BeginMetricsCommand(
-			MetricsCallContext context,
-			string ns,
-			IReadOnlyList<string> namespaces,
-			Latency.LatencyType latencyType,
-			bool countCommand)
+		/// <summary>
+		/// Start the call of a command that runs outside an API scope.
+		/// </summary>
+		internal MetricsCall BeginStandaloneMetricsCall(Latency.LatencyType latencyType)
 		{
-			if (context.IsFor(this))
-			{
-				return context.BeginCommand(
-					ns,
-					namespaces,
-					latencyType,
-					countCommand);
-			}
-
-			MetricsStore store = metricsStore;
-			return !MetricsOperationalEnabled
-				? new CommandMetricsHandle(
-					new CommandMetricsState(
-						store,
-						ns,
-						namespaces,
-						latencyType,
-						false))
-				: store.BeginCommand(
-					ns,
-					namespaces,
-					latencyType,
-					countCommand);
+			return (MetricsOperationalEnabled
+				? metricsStore?.BeginCommandCall(latencyType)
+				: null) ?? MetricsCall.Unsampled;
 		}
 
-		internal CommandMetricsHandle BeginMetricsCommand(
-			MetricsCallContext context,
-			string ns,
-			Latency.LatencyType latencyType,
-			bool countCommand)
+		/// <summary>
+		/// Return the query gauges of a query, or null when it has none. The call is the call of
+		/// the API scope, or null when the query runs outside a scope.
+		/// </summary>
+		internal MetricsCall BeginQueryMetrics(MetricsCall call)
 		{
-			return BeginMetricsCommand(
-				context,
-				ns,
-				null,
-				latencyType,
-				countCommand);
+			if (call != null)
+			{
+				return call.QueryMetricsEnabled ? call : null;
+			}
+			return metricsStore?.BeginQueryCall();
 		}
 
-		internal QueryMetricsHandle BeginQueryMetrics(MetricsCallContext context)
+		internal MetricsCall AddMetricsCommandCount()
 		{
-			if (context.IsFor(this))
+			MetricsScope scope = apiMetricsScope;
+
+			if (ReferenceEquals(scope.Cluster, this))
 			{
-				return context.BeginQueryMetrics();
+				return scope.Call;
 			}
-
-			MetricsStore store = metricsStore;
-			return store?.BeginQueryMetrics() ?? default;
-		}
-
-		internal CommandCountMetricsHandle AddMetricsCommandCount()
-		{
-			if (apiMetricsContext.IsFor(this))
-			{
-				return apiMetricsContext.CommandCountMetrics;
-			}
-
-			return metricsStore?.BeginCountOnly() ?? default;
+			return metricsStore?.BeginCountOnlyCall();
 		}
 
 		internal void RecordApiUsage(ApiExecutionMode mode)
 		{
-			if (!apiMetricsContext.IsFor(this))
+			if (!ReferenceEquals(apiMetricsScope.Cluster, this))
 			{
 				metricsStore?.AddUsage(mode);
 			}
 		}
 
-		internal MetricsCallContext CaptureApiMetricsContext()
+		/// <summary>
+		/// Return the call of the API scope of this thread, or null when the thread has no scope
+		/// for this cluster.
+		/// </summary>
+		internal MetricsCall CaptureMetricsCall()
 		{
-			return apiMetricsContext.IsFor(this) ? apiMetricsContext : default;
+			MetricsScope scope = apiMetricsScope;
+			return ReferenceEquals(scope.Cluster, this) ? scope.Call : null;
 		}
 
 		internal ApiMetricsCall BeginPointApiMetrics(
-			ApiMetricsOperation operation,
+			MetricsOperation operation,
 			string ns,
 			ApiExecutionMode mode)
 		{
-			if (apiMetricsDelegation && apiMetricsContext.IsFor(this))
-			{
-				return default;
-			}
-
-			MetricsCallContext previous = apiMetricsContext;
-			bool previousDelegation = apiMetricsDelegation;
-			MetricsCallContext owned =
-				metricsManager.BeginCall(this, operation, mode);
-			apiMetricsContext = owned;
-			apiMetricsDelegation = false;
-			return new ApiMetricsCall(this, previous, previousDelegation, owned);
+			return BeginApiMetrics(operation, mode);
 		}
 
 		internal ApiMetricsCall BeginPointApiMetrics(
@@ -2277,63 +2236,63 @@ namespace Aerospike.Client
 			Latency.LatencyType latencyType,
 			ApiExecutionMode mode)
 		{
-			ApiMetricsOperation operation = latencyType == Latency.LatencyType.WRITE
-				? ApiMetricsOperation.Write
-				: ApiMetricsOperation.Read;
-			return BeginPointApiMetrics(operation, ns, mode);
+			MetricsOperation operation = latencyType == Latency.LatencyType.WRITE
+				? MetricsOperation.Write
+				: MetricsOperation.Read;
+			return BeginApiMetrics(operation, mode);
 		}
 
 		internal ApiMetricsCall BeginCoordinatorApiMetrics(
-			ApiMetricsOperation operation,
+			MetricsOperation operation,
 			ApiExecutionMode mode)
 		{
-			if (apiMetricsDelegation && apiMetricsContext.IsFor(this))
-			{
-				return default;
-			}
-
-			MetricsCallContext previous = apiMetricsContext;
-			bool previousDelegation = apiMetricsDelegation;
-			MetricsCallContext owned =
-				metricsManager.BeginCall(this, operation, mode);
-			apiMetricsContext = owned;
-			apiMetricsDelegation = false;
-			return new ApiMetricsCall(this, previous, previousDelegation, owned);
+			return BeginApiMetrics(operation, mode);
 		}
 
 		internal ApiMetricsCall BeginCoordinatorApiMetrics(ApiExecutionMode mode)
 		{
-			return BeginCoordinatorApiMetrics(ApiMetricsOperation.Batch, mode);
+			return BeginApiMetrics(MetricsOperation.Batch, mode);
+		}
+
+		private ApiMetricsCall BeginApiMetrics(
+			MetricsOperation operation,
+			ApiExecutionMode mode)
+		{
+			MetricsScope previous = apiMetricsScope;
+
+			if (previous.Delegation && ReferenceEquals(previous.Cluster, this))
+			{
+				return default;
+			}
+
+			MetricsCall owned = metricsManager.BeginCall(this, operation, mode);
+			apiMetricsScope = owned == null
+				? default
+				: new MetricsScope(this, owned, false);
+			return new ApiMetricsCall(this, previous, owned);
 		}
 
 		internal void RecordEmptyBatchMetrics(ApiExecutionMode mode)
 		{
-			if (apiMetricsContext.IsFor(this))
+			MetricsScope scope = apiMetricsScope;
+
+			if (ReferenceEquals(scope.Cluster, this))
 			{
-				apiMetricsContext.CompleteSuccess();
+				scope.Call.CompleteSuccess();
 			}
 		}
 
 		internal ApiMetricsCall BeginApiMetricsDelegation()
 		{
-			MetricsCallContext previous = apiMetricsContext;
-			bool previousDelegation = apiMetricsDelegation;
-			apiMetricsDelegation = true;
-			return new ApiMetricsCall(
-				this,
-				previous,
-				previousDelegation,
-				default);
+			MetricsScope previous = apiMetricsScope;
+			apiMetricsScope = new MetricsScope(previous.Cluster, previous.Call, true);
+			return new ApiMetricsCall(this, previous, null);
 		}
 
-		internal void EndApiMetricsCall(
-			MetricsCallContext previous,
-			bool previousDelegation,
-			MetricsCallContext owned)
+		internal void EndApiMetricsCall(MetricsScope previous, MetricsCall owned)
 		{
-			owned.CompleteScope();
-			apiMetricsContext = previous;
-			apiMetricsDelegation = previousDelegation;
+			owned?.EndScope();
+			apiMetricsScope = previous;
 		}
 
 		/// <summary>
@@ -2358,27 +2317,34 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal ConnectionMetricsHandle StartConnectionMetrics(
-			Node node = null)
+		/// <summary>
+		/// Start a connection open. The result is null when metrics are off. A node of null
+		/// means a validation connection. A start timestamp of zero means that the open starts now.
+		/// </summary>
+		internal ConnectionOpen StartConnectionMetrics(
+			Node node = null,
+			long startTimestamp = 0)
 		{
 			MetricsStore store = metricsStore;
 
 			if (store != null &&
 				store.TryStartConnection(
-					out long startTimestamp,
+					out long now,
 					out MetricsRuntimeConfig runtimeConfig))
 			{
-				return new ConnectionMetricsHandle(
+				return new ConnectionOpen(
 					store,
 					runtimeConfig,
-					startTimestamp,
-					node == null
-						? ConnectionMetricsOrigin.Validation
-						: ConnectionMetricsOrigin.NodePool,
+					startTimestamp != 0 && now != 0 ? startTimestamp : now,
 					node);
 			}
-			return default;
+			return null;
 		}
+
+		/// <summary>
+		/// The clock of the metrics store. It is the system clock when metrics were never on.
+		/// </summary>
+		internal IMetricsClock MetricsClock => metricsStore?.Clock ?? SystemMetricsClock.Instance;
 
 		internal void RecordConnectionClosed(Node node)
 		{
@@ -2425,12 +2391,19 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal RecoverMetricsHandle BeginRecoverMetrics()
+		internal void RecordRecoverEnqueued()
 		{
-			MetricsStore store = metricsStore;
-			return store?.TryStartRecover() == true
-				? new RecoverMetricsHandle(store)
-				: default;
+			metricsStore?.AddRecoverEnqueued();
+		}
+
+		internal void RecordRecoverCompleted()
+		{
+			metricsStore?.AddRecoverCompleted();
+		}
+
+		internal void RecordRecoverAborted()
+		{
+			metricsStore?.AddRecoverAborted();
 		}
 
 		internal void RecordImmediateTimeout()

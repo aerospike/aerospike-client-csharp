@@ -140,7 +140,7 @@ namespace Aerospike.Client
 		private readonly byte[] sessionToken;
 		private readonly byte[] dataBuffer;
 		private readonly Stopwatch watch;
-		private readonly ConnectionMetricsHandle connectionMetrics;
+		private readonly ConnectionOpen connectionMetrics;
 		private AsyncConnection conn;
 		private int state;
 		private bool inHeader = true;
@@ -184,11 +184,11 @@ namespace Aerospike.Client
 				Interlocked.Exchange(ref state, 1);
 				if (IsTlsHandshake())
 				{
-					connectionMetrics.Fail(ConnectionFailurePhase.Tls);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Tls);
 				}
 				else
 				{
-					connectionMetrics.Fail(ConnectionFailurePhase.Open);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Open);
 				}
 				if (conn != null)
 				{
@@ -280,7 +280,7 @@ namespace Aerospike.Client
 			if (Interlocked.CompareExchange(ref state, 1, 0) == 0)
 			{
 				authenticating = false;
-				node.CompleteConnectionMetrics(connectionMetrics, null);
+				connectionMetrics?.Succeed(node);
 				conn.UpdateLastUsed();
 				node.PutAsyncConnection(conn);
 
@@ -316,15 +316,15 @@ namespace Aerospike.Client
 			{
 				if (authenticating)
 				{
-					connectionMetrics.Fail(ConnectionFailurePhase.Auth);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 				}
 				else if (IsTlsHandshake())
 				{
-					connectionMetrics.Fail(ConnectionFailurePhase.Tls);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Tls);
 				}
 				else
 				{
-					connectionMetrics.Fail(ConnectionFailurePhase.Open);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Open);
 				}
 
 				// Close connection. This will result in a socket error.
@@ -358,15 +358,15 @@ namespace Aerospike.Client
 			{
 				if (auth)
 				{
-					connectionMetrics.Fail(ConnectionFailurePhase.Auth);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 				}
 				else if (tls)
 				{
-					connectionMetrics.Fail(ConnectionFailurePhase.Tls);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Tls);
 				}
 				else
 				{
-					connectionMetrics.Fail(ConnectionFailurePhase.Open);
+					connectionMetrics?.Fail(ConnectionFailurePhase.Open);
 				}
 
 				if (conn != null)

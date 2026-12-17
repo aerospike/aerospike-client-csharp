@@ -267,8 +267,8 @@ namespace Aerospike.Client
 		private int max;
 		private int count;
 		private readonly bool hasResultCode;
-		private readonly CommandCountMetricsHandle commandMetrics;
-		private MetricsCallContext apiMetricsContext;
+		private readonly MetricsCall commandMetrics;
+		private MetricsCall metricsCall;
 		private readonly bool ownsApiCall;
 		private int error;
 		public AsyncCommand[] commands;
@@ -286,7 +286,7 @@ namespace Aerospike.Client
 		{
 			this.hasResultCode = hasResultCode;
 			this.cluster = cluster;
-			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			metricsCall = cluster.CaptureMetricsCall();
 			ownsApiCall = origin == CommandOrigin.UserCall;
 			cluster.AddCommandCount();
 			if (origin == CommandOrigin.UserCall)
@@ -303,14 +303,14 @@ namespace Aerospike.Client
 
 			foreach (AsyncCommand command in commands)
 			{
-				command.SetApiMetricsContext(apiMetricsContext);
+				command.SetMetricsCall(metricsCall);
 				command.Execute();
 			}
 		}
 
-		internal void SetApiMetricsContext(MetricsCallContext context)
+		internal void SetMetricsCall(MetricsCall call)
 		{
-			apiMetricsContext = context;
+			metricsCall = call;
 		}
 
 		public void Retry(AsyncMultiCommand[] commands)
@@ -367,7 +367,7 @@ namespace Aerospike.Client
 			{
 				if (ownsApiCall)
 				{
-					apiMetricsContext.CompleteSuccess();
+					metricsCall?.CompleteSuccess();
 				}
 				OnSuccess();
 			}
@@ -375,7 +375,7 @@ namespace Aerospike.Client
 			{
 				if (ownsApiCall)
 				{
-					apiMetricsContext.CompleteFailure();
+					metricsCall?.CompleteFailure();
 				}
 				OnFailure(exception);
 			}
@@ -407,7 +407,7 @@ namespace Aerospike.Client
 			// Indicate that a key specific error occurred.
 			if (Interlocked.CompareExchange(ref error, 1, 0) == 0)
 			{
-				commandMetrics.AddBatchPartialFailure();
+				commandMetrics?.AddBatchPartialFailure();
 			}
 		}
 

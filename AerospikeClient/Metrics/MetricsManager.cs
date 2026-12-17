@@ -147,32 +147,24 @@ namespace Aerospike.Client
 			DisableInternal(cluster);
 		}
 
-		internal MetricsCallContext BeginCall(
+		/// <summary>
+		/// Start the call of an API scope. An uninstrumented operation has no call, so the result
+		/// is null.
+		/// </summary>
+		internal MetricsCall BeginCall(
 			Cluster cluster,
-			ApiMetricsOperation operation,
+			MetricsOperation operation,
 			ApiExecutionMode mode)
 		{
-			if (operation == ApiMetricsOperation.Uninstrumented)
+			if (operation == MetricsOperation.Uninstrumented)
 			{
-				return default;
+				return null;
 			}
 
 			MetricsStore current = store;
-			bool sampled = false;
-			if (cluster.MetricsEnabled)
-			{
-				current?.BeginApiCall(
-				operation,
-				mode,
-				out sampled);
-			}
-			return new MetricsCallContext(
-				cluster,
-				current,
-				operation,
-				mode,
-				sampled,
-				sampled);
+			return cluster.MetricsEnabled && current != null
+				? current.BeginCall(operation, mode)
+				: MetricsCall.Unsampled;
 		}
 	}
 }

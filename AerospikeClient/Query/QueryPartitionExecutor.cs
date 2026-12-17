@@ -27,8 +27,8 @@ namespace Aerospike.Client
 		private readonly CancellationTokenSource cancel;
 		private readonly PartitionTracker tracker;
 		private readonly RecordSet recordSet;
-		private readonly QueryMetricsHandle queryMetrics;
-		private readonly MetricsCallContext apiMetricsContext;
+		private readonly MetricsCall queryMetrics;
+		private readonly MetricsCall metricsCall;
 		private readonly ReduceSpec<Record, Record> reducer;
 		private volatile Exception exception;
 		private int maxConcurrentThreads;
@@ -58,9 +58,9 @@ namespace Aerospike.Client
 			this.cancel = new CancellationTokenSource();
 			this.tracker = tracker;
 			this.recordSet = new RecordSet(this, policy.recordQueueSize, cancel.Token);
-			this.apiMetricsContext = cluster.CaptureApiMetricsContext();
-			this.apiMetricsContext.DeferCompletionToIterator();
-			this.queryMetrics = cluster.BeginQueryMetrics(apiMetricsContext);
+			this.metricsCall = cluster.CaptureMetricsCall();
+			this.metricsCall?.DeferCompletionToIterator();
+			this.queryMetrics = cluster.BeginQueryMetrics(metricsCall);
 			this.reducer = statement.ResolveReduce();
 			cluster.AddCommandCount();
 			cluster.AddMetricsCommandCount();
@@ -111,7 +111,7 @@ namespace Aerospike.Client
 						foreach (NodePartitions nodePartitions in list)
 						{
 							MultiCommand command = new QueryPartitionCommand(cluster, policy, statement, taskId, recordSet, reducer, tracker, nodePartitions, sendTopK);
-							command.SetApiMetricsContext(apiMetricsContext);
+							command.SetMetricsCall(metricsCall);
 							threads.Add(new QueryThread(this, command));
 						}
 
@@ -131,7 +131,7 @@ namespace Aerospike.Client
 					foreach (NodePartitions nodePartitions in list)
 					{
 						MultiCommand command = new QueryPartitionCommand(cluster, policy, statement, taskId, recordSet, reducer, tracker, nodePartitions, sendTopK);
-						command.SetApiMetricsContext(apiMetricsContext);
+						command.SetMetricsCall(metricsCall);
 
 						lock (threads)
 						{
@@ -287,7 +287,7 @@ namespace Aerospike.Client
 				exception = cause;
 				if (cause is not AerospikeException.QueryTerminated)
 				{
-					apiMetricsContext.CompleteFailure();
+					metricsCall?.CompleteFailure();
 				}
 				Interlocked.Exchange(ref done, 1);
 
@@ -337,22 +337,22 @@ namespace Aerospike.Client
 
 		void IQueryMetrics.RecordQueued(int delta)
 		{
-			queryMetrics.AddQueued(delta);
+			queryMetrics?.AddQueryRecordsQueued(delta);
 		}
 
 		void IQueryMetrics.RecordAbandoned()
 		{
-			apiMetricsContext.CompleteAbandoned();
+			metricsCall?.CompleteAbandoned();
 		}
 
 		void IQueryMetrics.CompleteSuccess()
 		{
-			apiMetricsContext.CompleteSuccess();
+			metricsCall?.CompleteSuccess();
 		}
 
 		void IQueryMetrics.CompleteFailure()
 		{
-			apiMetricsContext.CompleteFailure();
+			metricsCall?.CompleteFailure();
 		}
 
 		public RecordSet RecordSet

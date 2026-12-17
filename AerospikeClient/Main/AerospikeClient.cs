@@ -651,7 +651,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			TxnRoll tr = new(cluster, txn);
 
@@ -694,7 +694,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			TxnRoll tr = new(cluster, txn);
 
@@ -1017,7 +1017,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 			policy ??= infoPolicyDefault;
 
@@ -1717,7 +1717,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Batch,
+					MetricsOperation.Batch,
 					ApiExecutionMode.Blocking);
 			using ApiMetricsCall delegation = cluster.BeginApiMetricsDelegation();
 			string[] names = new string[binNames.Length + joins.Length];
@@ -1750,7 +1750,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Batch,
+					MetricsOperation.Batch,
 					ApiExecutionMode.Blocking);
 			using ApiMetricsCall delegation = cluster.BeginApiMetricsDelegation();
 			Record record = Get(policy, key);
@@ -2129,7 +2129,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
@@ -2166,7 +2166,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			using ApiMetricsCall delegation = cluster.BeginApiMetricsDelegation();
 			Node node = cluster.GetNode(nodeName);
@@ -2193,7 +2193,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
@@ -2226,7 +2226,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
@@ -2261,7 +2261,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
 			if (policy == null)
@@ -2293,7 +2293,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
 			if (policy == null)
@@ -2348,7 +2348,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
 			if (policy == null)
@@ -2375,7 +2375,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			policy ??= infoPolicyDefault;
 
@@ -2577,7 +2577,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 			if (policy == null)
 			{
@@ -2625,7 +2625,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 			if (policy == null)
 			{
@@ -2692,7 +2692,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
@@ -2741,7 +2741,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
@@ -2801,7 +2801,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
@@ -2848,7 +2848,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
@@ -3040,7 +3040,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.Query,
+					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
@@ -3198,7 +3198,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
 			if (policy == null)
@@ -3317,7 +3317,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
 			if (policy == null)
@@ -3373,7 +3373,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			policy ??= infoPolicyDefault;
 
@@ -3406,7 +3406,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			string hash = AdminCommand.HashPassword(password);
 			AdminCommand command = new AdminCommand();
@@ -3425,7 +3425,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new();
 			command.CreatePKIUser(cluster, policy, user, roles);
@@ -3440,7 +3440,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.DropUser(cluster, policy, user);
@@ -3456,7 +3456,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			if (cluster.user == null)
 			{
@@ -3508,7 +3508,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.GrantRoles(cluster, policy, user, roles);
@@ -3524,7 +3524,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.RevokeRoles(cluster, policy, user, roles);
@@ -3541,7 +3541,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.CreateRole(cluster, policy, roleName, privileges);
@@ -3562,7 +3562,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.CreateRole(cluster, policy, roleName, privileges, whitelist, 0, 0);
@@ -3594,7 +3594,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.CreateRole(cluster, policy, roleName, privileges, whitelist, readQuota, writeQuota);
@@ -3610,7 +3610,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.DropRole(cluster, policy, roleName);
@@ -3627,7 +3627,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.GrantPrivileges(cluster, policy, roleName, privileges);
@@ -3644,7 +3644,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.RevokePrivileges(cluster, policy, roleName, privileges);
@@ -3664,7 +3664,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.SetWhitelist(cluster, policy, roleName, whitelist);
@@ -3683,7 +3683,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
 			command.setQuotas(cluster, policy, roleName, readQuota, writeQuota);
@@ -3698,7 +3698,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand.UserCommand command = new AdminCommand.UserCommand(1);
 			return command.QueryUser(cluster, policy, user);
@@ -3712,7 +3712,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand.UserCommand command = new AdminCommand.UserCommand(100);
 			return command.QueryUsers(cluster, policy);
@@ -3728,7 +3728,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand.RoleCommand command = new AdminCommand.RoleCommand(1);
 			return command.QueryRole(cluster, policy, roleName);
@@ -3743,7 +3743,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginCoordinatorApiMetrics(
-					ApiMetricsOperation.CountOnly,
+					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand.RoleCommand command = new AdminCommand.RoleCommand(100);
 			return command.QueryRoles(cluster, policy);

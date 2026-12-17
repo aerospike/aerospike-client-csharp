@@ -495,6 +495,7 @@ namespace Aerospike.Client
 		}
 
 		internal void RecordSuccess(
+			string ns,
 			IReadOnlyList<string> namespaces,
 			string bytesNamespace,
 			LatencyType type,
@@ -517,12 +518,25 @@ namespace Aerospike.Client
 
 				if (elapsedNanoseconds > 0)
 				{
-					foreach (string ns in namespaces)
+					if (namespaces == null)
 					{
-						Histograms?.AddLatencyNanoseconds(
-							ns,
-							type,
-							elapsedNanoseconds);
+						if (ns != null)
+						{
+							Histograms?.AddLatencyNanoseconds(
+								ns,
+								type,
+								elapsedNanoseconds);
+						}
+					}
+					else
+					{
+						foreach (string value in namespaces)
+						{
+							Histograms?.AddLatencyNanoseconds(
+								value,
+								type,
+								elapsedNanoseconds);
+						}
 					}
 				}
 			}

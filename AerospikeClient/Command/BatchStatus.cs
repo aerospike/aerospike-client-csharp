@@ -26,7 +26,7 @@ namespace Aerospike.Client
 		private int metricsAssigned;
 		private int partialFailureRecorded;
 		private readonly bool hasResultCode;
-		private CommandCountMetricsHandle commandMetrics;
+		private MetricsCall commandMetrics;
 
 		public BatchStatus(bool hasResultCode)
 		{
@@ -61,9 +61,9 @@ namespace Aerospike.Client
 			RecordRowError();
 		}
 
-		internal void SetCommandMetrics(CommandCountMetricsHandle handle)
+		internal void SetCommandMetrics(MetricsCall call)
 		{
-			commandMetrics = handle;
+			commandMetrics = call;
 			Volatile.Write(ref metricsAssigned, 1);
 			TryRecordPartialFailure();
 		}
@@ -85,7 +85,7 @@ namespace Aerospike.Client
 					1,
 					0) == 0)
 			{
-				commandMetrics.AddBatchPartialFailure();
+				commandMetrics?.AddBatchPartialFailure();
 			}
 		}
 

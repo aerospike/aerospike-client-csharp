@@ -27,15 +27,15 @@ namespace Aerospike.Client
 		internal int commandSentCounter;
 		internal DateTime deadline;
 		internal string ns;
-		private CommandMetricsHandle commandMetrics;
-		private MetricsRpcAttempt commandMetricsAttempt;
+		private MetricsCall metricsCall;
+		private LatencyType metricsLatencyType = LatencyType.NONE;
+		private MetricsAttempt commandMetricsAttempt;
 		private Node commandMetricsNode;
 		private bool commandMetricsStarted;
 		private bool commandMetricsClientTimeout;
 		private bool queryServerMetrics;
-		private QueryMetricsHandle queryMetrics;
+		private MetricsCall queryMetrics;
 		private readonly CommandOrigin origin;
-		private MetricsCallContext apiMetricsContext;
 		private IReadOnlyList<string> metricsNamespaces;
 
 		/// <summary>
@@ -58,7 +58,7 @@ namespace Aerospike.Client
 			this.deadline = DateTime.MinValue;
 			this.ns = ns;
 			this.origin = origin;
-			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			metricsCall = cluster.CaptureMetricsCall();
 			this.vectorSupported = cluster.hasVector;
 		}
 
@@ -73,13 +73,13 @@ namespace Aerospike.Client
 			this.deadline = DateTime.MinValue;
 			this.ns = ns;
 			this.origin = CommandOrigin.UserCall;
-			apiMetricsContext = cluster.CaptureApiMetricsContext();
+			metricsCall = cluster.CaptureMetricsCall();
 			this.vectorSupported = cluster.hasVector;
 		}
 
-		internal void SetApiMetricsContext(MetricsCallContext context)
+		internal void SetMetricsCall(MetricsCall call)
 		{
-			apiMetricsContext = context;
+			metricsCall = call;
 		}
 
 		public virtual void Execute()
@@ -98,16 +98,16 @@ namespace Aerospike.Client
 			try
 			{
 				ExecuteCommandCore();
-				apiMetricsContext.MarkSuccessfulWork();
+				metricsCall?.MarkSuccessfulWork();
 			}
 			catch (AerospikeException)
 			{
-				apiMetricsContext.CompleteFailure();
+				metricsCall?.CompleteFailure();
 				throw;
 			}
 			catch (Exception)
 			{
-				apiMetricsContext.CompleteFailure();
+				metricsCall?.CompleteFailure();
 				throw;
 			}
 			finally
@@ -138,7 +138,9 @@ namespace Aerospike.Client
 				{
 					node = GetNode();
 					commandMetricsNode = node;
-					commandMetricsAttempt = commandMetrics.BeginAttempt();
+					commandMetricsAttempt = metricsLatencyType == LatencyType.NONE
+						? null
+						: metricsCall.BeginAttempt(ns, metricsNamespaces, metricsLatencyType);
 
 					if (staleBytesOut > 0)
 					{
@@ -474,7 +476,7 @@ namespace Aerospike.Client
 				}
 
 				cluster.AddRetry();
-				commandMetrics.AddRetry();
+				AddCommandMetricsRetry();
 			}
 
 			// Retries have been exhausted.  Throw last exception.
@@ -497,7 +499,7 @@ namespace Aerospike.Client
 			}
 			commandMetricsStarted = true;
 
-			if (origin == CommandOrigin.Internal && !apiMetricsContext.CountOnly)
+			if (origin == CommandOrigin.Internal && metricsCall?.CountOnly != true)
 			{
 				return;
 			}
@@ -509,21 +511,16 @@ namespace Aerospike.Client
 				return;
 			}
 
-			bool countCommand = type == LatencyType.READ || type == LatencyType.WRITE;
-			commandMetrics = cluster.BeginMetricsCommand(
-				apiMetricsContext,
-				ns,
-				metricsNamespaces,
-				type,
-				countCommand);
+			metricsLatencyType = type;
+			metricsCall ??= cluster.BeginStandaloneMetricsCall(type);
 
 			if (type == LatencyType.QUERY)
 			{
-				queryMetrics = cluster.BeginQueryMetrics(apiMetricsContext);
+				queryMetrics = cluster.BeginQueryMetrics(metricsCall);
 
-				if (queryMetrics.Enabled)
+				if (queryMetrics != null)
 				{
-					queryMetrics.AddServer(1);
+					queryMetrics.AddQueryServers(1);
 					queryServerMetrics = true;
 				}
 			}
@@ -631,15 +628,6 @@ namespace Aerospike.Client
 			commandMetricsAttempt?.AddBytes(bytesIn, bytesOut);
 		}
 
-		private protected CommandMetricsHandle ForkCommandMetrics(
-			string childNamespace,
-			IReadOnlyList<string> childNamespaces = null)
-		{
-			return commandMetrics.ForkRpc(
-				childNamespace,
-				childNamespaces);
-		}
-
 		private protected void SetMetricsNamespaces(
 			IReadOnlyList<string> namespaces)
 		{
@@ -661,9 +649,14 @@ namespace Aerospike.Client
 		{
 		}
 
-		private protected void SetCommandMetrics(CommandMetricsHandle handle)
+		/// <summary>
+		/// Make this command a batch node command that shares the call and the type of its
+		/// parent. The namespace of the node comes from the command itself.
+		/// </summary>
+		private protected void ShareCommandMetrics(SyncCommand parent)
 		{
-			commandMetrics = handle;
+			metricsCall = parent.metricsCall;
+			metricsLatencyType = parent.metricsLatencyType;
 			commandMetricsStarted = true;
 		}
 
@@ -674,7 +667,10 @@ namespace Aerospike.Client
 
 		private protected void AddCommandMetricsRetry()
 		{
-			commandMetrics.AddRetry();
+			if (metricsLatencyType != LatencyType.NONE)
+			{
+				metricsCall.AddRetry();
+			}
 		}
 
 		private void CompleteQueryServerMetrics()
@@ -682,7 +678,7 @@ namespace Aerospike.Client
 			if (queryServerMetrics)
 			{
 				queryServerMetrics = false;
-				queryMetrics.AddServer(-1);
+				queryMetrics.AddQueryServers(-1);
 			}
 		}
 

@@ -21,215 +21,82 @@ namespace Aerospike.Client
 {
 	internal sealed partial class MetricsStore
 	{
-		internal CommandMetricsHandle BeginCommand(
-			string ns,
-			IReadOnlyList<string> namespaces,
-			LatencyType type,
-			bool countCommand)
+		/// <summary>
+		/// Start an API call. It returns <see cref="MetricsCall.Unsampled"/> when the call is not
+		/// sampled, so an unsampled call allocates nothing.
+		/// </summary>
+		internal MetricsCall BeginCall(
+			MetricsOperation operation,
+			ApiExecutionMode mode)
+		{
+			if (operation == MetricsOperation.Uninstrumented || Frozen)
+			{
+				return MetricsCall.Unsampled;
+			}
+
+			MetricsRuntimeConfig current = config;
+			AddUsageAdmitted(mode, current);
+
+			if (!current.OperationalEnabled || !Sample(current))
+			{
+				return MetricsCall.Unsampled;
+			}
+
+			Interlocked.Increment(ref commandCount);
+			return new MetricsCall(this, operation, mode);
+		}
+
+		/// <summary>
+		/// Start the call of one command that runs outside an API scope. The command samples
+		/// itself and counts itself when it is a point command. A query always gets a call,
+		/// because its gauges do not depend on sampling.
+		/// </summary>
+		internal MetricsCall BeginCommandCall(LatencyType type)
 		{
 			MetricsRuntimeConfig current = config;
 
 			if (Frozen || !current.OperationalEnabled)
 			{
-				return default;
+				return MetricsCall.Unsampled;
 			}
 
 			bool sampled = Sample(current);
 
-			if (sampled && countCommand)
+			if (sampled && (type == LatencyType.READ || type == LatencyType.WRITE))
 			{
 				Interlocked.Increment(ref commandCount);
 			}
-			return new CommandMetricsHandle(
-				new CommandMetricsState(
-					this,
-					ns,
-					namespaces,
-					type,
-					sampled));
+
+			return sampled || type == LatencyType.QUERY
+				? new MetricsCall(this, sampled, type == LatencyType.QUERY)
+				: MetricsCall.Unsampled;
 		}
 
-		internal CommandMetricsHandle BeginCommand(
-			string ns,
-			LatencyType type,
-			bool countCommand)
+		/// <summary>
+		/// Start the call of a coordinator that runs outside an API scope. It counts one command
+		/// when it is sampled.
+		/// </summary>
+		internal MetricsCall BeginCountOnlyCall()
 		{
-			return BeginCommand(ns, null, type, countCommand);
-		}
-
-		internal bool BeginApiCall(
-			ApiMetricsOperation operation,
-			ApiExecutionMode mode,
-			out bool sampled)
-		{
-			sampled = false;
-
-			if (operation == ApiMetricsOperation.Uninstrumented)
-			{
-				return false;
-			}
-
-			if (Frozen)
-			{
-				return false;
-			}
-
 			MetricsRuntimeConfig current = config;
-			AddUsageAdmitted(mode, current);
 
-			if (!current.OperationalEnabled)
+			if (Frozen || !current.OperationalEnabled || !Sample(current))
 			{
-				return false;
-			}
-
-			sampled = Sample(current);
-
-			if (sampled)
-			{
-				Interlocked.Increment(ref commandCount);
-			}
-			return true;
-		}
-
-		internal CommandMetricsHandle BeginApiCommand(string ns, LatencyType type)
-		{
-			return !Frozen
-				? BeginApiCommandAdmitted(ns, type, config)
-				: default;
-		}
-
-		internal CommandMetricsHandle BeginApiCommand(
-			string ns,
-			LatencyType type,
-			ApiExecutionMode mode,
-			out MetricsRuntimeConfig operationalConfig)
-		{
-			if (Frozen)
-			{
-				operationalConfig = null;
-				return default;
-			}
-
-			MetricsRuntimeConfig current = config;
-			AddUsageAdmitted(mode, current);
-			operationalConfig = current.OperationalEnabled ? current : null;
-			return BeginApiCommandAdmitted(ns, type, current);
-		}
-
-		private CommandMetricsHandle BeginApiCommandAdmitted(
-			string ns,
-			LatencyType type,
-			MetricsRuntimeConfig current)
-		{
-			if (!current.OperationalEnabled || !Sample(current))
-			{
-				return default;
+				return MetricsCall.Unsampled;
 			}
 
 			Interlocked.Increment(ref commandCount);
-			return new CommandMetricsHandle(
-				new CommandMetricsState(
-					this,
-					ns,
-					null,
-					type,
-					true,
-					true));
+			return new MetricsCall(this, true, false);
 		}
 
-		internal CommandMetricsHandle BeginSampledCommand(string ns, LatencyType type)
+		/// <summary>
+		/// Start the query gauges of a query that runs outside an API scope.
+		/// </summary>
+		internal MetricsCall BeginQueryCall()
 		{
 			return !Frozen && config.OperationalEnabled
-				? new CommandMetricsHandle(
-					new CommandMetricsState(
-						this,
-						ns,
-						null,
-						type,
-						true))
-				: default;
-		}
-
-		internal bool CountCommand()
-		{
-			MetricsRuntimeConfig current = config;
-
-			if (!Frozen && current.OperationalEnabled && Sample(current))
-			{
-				Interlocked.Increment(ref commandCount);
-				return true;
-			}
-			return false;
-		}
-
-		internal CommandCountMetricsHandle BeginApiCoordinator()
-		{
-			return !Frozen
-				? BeginApiCoordinatorAdmitted(config)
-				: default;
-		}
-
-		internal CommandCountMetricsHandle BeginCountOnly()
-		{
-			if (Frozen)
-			{
-				return default;
-			}
-
-			MetricsRuntimeConfig current = config;
-
-			if (!current.OperationalEnabled)
-			{
-				return default;
-			}
-
-			bool sampled = Sample(current);
-
-			if (sampled)
-			{
-				Interlocked.Increment(ref commandCount);
-			}
-			return new CommandCountMetricsHandle(this, sampled);
-		}
-
-		internal QueryMetricsHandle BeginQueryMetrics()
-		{
-			return !Frozen && config.OperationalEnabled
-				? new QueryMetricsHandle(this)
-				: default;
-		}
-
-		internal CommandCountMetricsHandle BeginApiCoordinator(
-			ApiExecutionMode mode,
-			out MetricsRuntimeConfig operationalConfig)
-		{
-			if (Frozen)
-			{
-				operationalConfig = null;
-				return default;
-			}
-
-			MetricsRuntimeConfig current = config;
-			AddUsageAdmitted(mode, current);
-			operationalConfig = current.OperationalEnabled ? current : null;
-			return BeginApiCoordinatorAdmitted(current);
-		}
-
-		private CommandCountMetricsHandle BeginApiCoordinatorAdmitted(
-			MetricsRuntimeConfig current)
-		{
-			if (!current.OperationalEnabled)
-			{
-				return default;
-			}
-
-			bool sampled = Sample(current);
-
-			if (sampled)
-			{
-				Interlocked.Increment(ref commandCount);
-			}
-			return new CommandCountMetricsHandle(this, sampled);
+				? new MetricsCall(this, false, true)
+				: null;
 		}
 
 		internal void AddCommandRetry()
@@ -271,25 +138,21 @@ namespace Aerospike.Client
 
 		internal void RecordAttemptSuccess(
 			Node node,
+			string ns,
 			IReadOnlyList<string> namespaces,
 			string bytesNamespace,
 			LatencyType type,
 			long elapsedNanoseconds,
 			long bytesIn,
-			long bytesOut,
-			bool sampled = true)
+			long bytesOut)
 		{
-			if (!sampled)
-			{
-				return;
-			}
-
 			if (Frozen)
 			{
 				return;
 			}
 
 			ResolveNode(node)?.RecordSuccess(
+				ns,
 				namespaces,
 				bytesNamespace,
 				type,
@@ -299,15 +162,15 @@ namespace Aerospike.Client
 		}
 
 		internal void RecordCallSuccess(
-			ApiMetricsOperation operation,
+			MetricsOperation operation,
 			long startTimestamp)
 		{
 			LatencyType type = operation switch
 			{
-				ApiMetricsOperation.Read => LatencyType.READ,
-				ApiMetricsOperation.Write => LatencyType.WRITE,
-				ApiMetricsOperation.Batch => LatencyType.BATCH,
-				ApiMetricsOperation.Query => LatencyType.QUERY,
+				MetricsOperation.Read => LatencyType.READ,
+				MetricsOperation.Write => LatencyType.WRITE,
+				MetricsOperation.Batch => LatencyType.BATCH,
+				MetricsOperation.Query => LatencyType.QUERY,
 				_ => LatencyType.NONE
 			};
 
@@ -325,6 +188,7 @@ namespace Aerospike.Client
 
 		internal void RecordAttemptFailure(
 			Node node,
+			string ns,
 			IReadOnlyList<string> namespaces,
 			MetricsFailure failure,
 			bool clientTimeout)
@@ -337,18 +201,34 @@ namespace Aerospike.Client
 			if (failure == MetricsFailure.Timeout)
 			{
 				AddTimeoutAdmitted(clientTimeout);
-				NodeMetrics target = ResolveNode(node);
-
-				foreach (string ns in namespaces)
-				{
-					target?.AddTimeoutSplit(ns, clientTimeout);
-				}
 			}
 
-			foreach (string ns in namespaces)
+			if (namespaces == null)
 			{
-				AddCapturedFailureAdmitted(node, ns, failure);
+				if (ns != null)
+				{
+					RecordNamespaceFailure(node, ns, failure, clientTimeout);
+				}
+				return;
 			}
+
+			foreach (string value in namespaces)
+			{
+				RecordNamespaceFailure(node, value, failure, clientTimeout);
+			}
+		}
+
+		private void RecordNamespaceFailure(
+			Node node,
+			string ns,
+			MetricsFailure failure,
+			bool clientTimeout)
+		{
+			if (failure == MetricsFailure.Timeout)
+			{
+				ResolveNode(node)?.AddTimeoutSplit(ns, clientTimeout);
+			}
+			AddCapturedFailureAdmitted(node, ns, failure);
 		}
 
 		internal void RecordBatchRecordFailure(

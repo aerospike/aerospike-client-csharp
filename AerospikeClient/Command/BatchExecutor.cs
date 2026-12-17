@@ -36,7 +36,7 @@ namespace Aerospike.Client
 			CommandOrigin origin)
 		{
 			cluster.AddCommandCount();
-			CommandCountMetricsHandle commandMetrics = default;
+			MetricsCall commandMetrics = null;
 			if (origin == CommandOrigin.UserCall)
 			{
 				commandMetrics = cluster.AddMetricsCommandCount();
@@ -97,7 +97,7 @@ namespace Aerospike.Client
 			CommandOrigin origin)
 		{
 			cluster.AddCommandCount();
-			CommandCountMetricsHandle commandMetrics = default;
+			MetricsCall commandMetrics = null;
 			if (origin == CommandOrigin.UserCall)
 			{
 				commandMetrics = cluster.AddMetricsCommandCount();

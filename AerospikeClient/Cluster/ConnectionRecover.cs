@@ -33,9 +33,7 @@ namespace Aerospike.Client
 		private readonly bool checkReturnCode;
 		private bool lastGroup;
 		private byte state;
-		private readonly RecoverMetricsHandle metrics;
-		private readonly ConnectionMetricsHandle openingMetrics;
-		private readonly string openingNamespace;
+		private readonly ConnectionOpen openingMetrics;
 		private readonly ConnectionFailurePhase? openingFailurePhase;
 
 		public ConnectionRecover(
@@ -50,7 +48,7 @@ namespace Aerospike.Client
 				timeoutDelay,
 				crt,
 				isSingle,
-				node.cluster.BeginRecoverMetrics())
+				null)
 		{
 		}
 
@@ -60,18 +58,14 @@ namespace Aerospike.Client
 			int timeoutDelay,
 			Connection.ReadTimeout crt,
 			bool isSingle,
-			RecoverMetricsHandle metrics,
-			ConnectionMetricsHandle openingMetrics = default,
-			string openingNamespace = null,
+			ConnectionOpen openingMetrics,
 			ConnectionFailurePhase? openingFailurePhase = null)
 		{
 			this.conn = conn;
 			this.node = node;
 			this.timeoutDelay = timeoutDelay;
 			this.isSingle = isSingle;
-			this.metrics = metrics;
 			this.openingMetrics = openingMetrics;
-			this.openingNamespace = openingNamespace;
 			this.openingFailurePhase = openingFailurePhase;
 			this.offset = crt.offset;
 			lastGroup = false;
@@ -219,7 +213,7 @@ namespace Aerospike.Client
 
 		internal void MarkEnqueued()
 		{
-			metrics.Enqueue();
+			node.cluster.RecordRecoverEnqueued();
 		}
 
 		/// <summary>
@@ -232,15 +226,15 @@ namespace Aerospike.Client
 				return;
 			}
 
-			metrics.Abort();
+			node.cluster.RecordRecoverAborted();
 
 			if (openingFailurePhase.HasValue)
 			{
-				openingMetrics.Fail(openingFailurePhase.Value);
+				openingMetrics?.Fail(openingFailurePhase.Value);
 			}
 			else
 			{
-				openingMetrics.Cancel();
+				openingMetrics?.Cancel();
 			}
 			node.CloseConnection(conn);
 			state = Command.STATE_COMPLETE;
@@ -258,13 +252,13 @@ namespace Aerospike.Client
 
 			if (node.PutConnectionInternal(conn))
 			{
-				openingMetrics.Complete(node, openingNamespace);
-				metrics.Complete();
+				openingMetrics?.Succeed(node);
+				node.cluster.RecordRecoverCompleted();
 			}
 			else
 			{
-				openingMetrics.Cancel();
-				metrics.Abort();
+				openingMetrics?.Cancel();
+				node.cluster.RecordRecoverAborted();
 			}
 			state = Command.STATE_COMPLETE;
 		}
