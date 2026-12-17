@@ -339,7 +339,7 @@ namespace Aerospike.Client
 			lock (source.operationalLock)
 			{
 				view = source.ReadUnlocked(string.Empty);
-				sourceShape = source.Histograms?.GetShape(0);
+				sourceShape = source.Histograms?.GetShape();
 			}
 			ApplyView(view, sourceShape);
 		}
@@ -444,7 +444,7 @@ namespace Aerospike.Client
 				}
 				retired = true;
 				view = ReadUnlocked(name);
-				ownShape = Histograms?.GetShape(shape.Generation);
+				ownShape = Histograms?.GetShape();
 			}
 
 			NodeMetrics copy = new(
@@ -563,7 +563,7 @@ namespace Aerospike.Client
 
 			Dictionary<string, MetricsNamespaceView> namespaces =
 				new(StringComparer.Ordinal);
-			int columns = histograms?.GetShape(0).Columns ?? 0;
+			int columns = histograms?.GetShape().Columns ?? 0;
 			long[] connectionLatency = new long[columns];
 
 			foreach (string ns in namespaceNames)
@@ -580,9 +580,7 @@ namespace Aerospike.Client
 				{
 					long[] copy = buckets == null
 						? new long[columns]
-						: Enumerable.Range(0, buckets[i].GetMax())
-							.Select(index => buckets[i].GetBucket(index))
-							.ToArray();
+						: buckets[i].CopyBuckets();
 
 					if ((LatencyType)i == LatencyType.CONN)
 					{

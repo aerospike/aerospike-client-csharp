@@ -218,7 +218,9 @@ namespace Aerospike.Test
 			MetricsStoreSnapshot after = session.Read();
 
 			Assert.AreEqual(before.ConfigGeneration + 1, after.ConfigGeneration);
-			Assert.AreEqual(before.ShapeGeneration, after.ShapeGeneration);
+			Assert.AreEqual(before.LatencyUnit, after.LatencyUnit);
+			Assert.AreEqual(before.LatencyColumns, after.LatencyColumns);
+			Assert.AreEqual(before.LatencyShift, after.LatencyShift);
 			CollectionAssert.AreEqual(
 				GetNamespace(before, node).Latency[Latency.LatencyType.READ].ToArray(),
 				GetNamespace(after, node).Latency[Latency.LatencyType.READ].ToArray());
@@ -277,8 +279,7 @@ namespace Aerospike.Test
 			store.ApplyPolicy(new MetricsPolicy(policy) { LatencyColumns = 5 });
 
 			MetricsHistogramShape after = store.RuntimeConfig.Shape;
-			Assert.AreNotSame(before, after);
-			Assert.AreEqual(before.Generation + 1, after.Generation);
+			Assert.AreNotEqual(before, after);
 			Assert.AreEqual(5, after.Columns);
 			Assert.AreEqual(1, MetricsTestState.NodeEntries(store).Count);
 			MetricsTestState.AssertShape(store, after);
@@ -321,7 +322,7 @@ namespace Aerospike.Test
 			MetricsTestState.AssertShape(store, shape);
 			foreach (MetricsStoreSnapshot view in new[] { first, second, third })
 			{
-				Assert.AreEqual(shape.Generation, view.ShapeGeneration);
+				Assert.AreEqual(shape.Columns, view.LatencyColumns);
 				CollectionAssert.AreEqual(
 					new long[] { 1, 0, 0, 0, 0 },
 					GetNamespace(view, node)
@@ -373,6 +374,108 @@ namespace Aerospike.Test
 				1L,
 				current.Namespaces[SuiteHelpers.ns]
 					.Latency[Latency.LatencyType.READ].Sum());
+		}
+
+		[TestMethod]
+		public void MetricsClusterTendAndNodeSeriesUseTheSameBucketRule()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock { ElapsedNanoseconds = 1_500_000 },
+				new TestMetricsRandom());
+			store.AddLatency(
+				node,
+				SuiteHelpers.ns,
+				Latency.LatencyType.READ,
+				1_500_000);
+			store.RecordCallSuccess(
+				ApiMetricsOperation.Read,
+				store.Clock.GetTimestamp());
+			store.CompleteTend(store.StartTend(), 0);
+
+			MetricsStoreSnapshot view = store.Read();
+			long[] nodeBuckets = GetNamespace(view, node)
+				.Latency[Latency.LatencyType.READ].ToArray();
+
+			Assert.AreEqual(1L, nodeBuckets.Sum());
+			CollectionAssert.AreEqual(
+				nodeBuckets,
+				view.CallLatency[Latency.LatencyType.READ].ToArray());
+			CollectionAssert.AreEqual(nodeBuckets, view.TendDuration.ToArray());
+		}
+
+		[TestMethod]
+		public void MetricsLatencyBucketsLargeShiftKeepsIncreasingLimits()
+		{
+			LatencyBuckets buckets = new(3, 64);
+
+			buckets.Add(1000);
+
+			Assert.AreEqual(0L, buckets.GetBucket(0));
+			Assert.AreEqual(1L, buckets.GetBucket(1));
+			Assert.AreEqual(0L, buckets.GetBucket(2));
+		}
+
+		[TestMethod]
+		public void MetricsLatencyBucketsKeepCountsAboveIntRange()
+		{
+			LatencyBuckets buckets = new(3, 1);
+			long large = int.MaxValue + 10L;
+
+			buckets.AddBuckets(new long[] { large, 0, 0 });
+			buckets.AddBuckets(new long[] { large, 0, 0 });
+			buckets.Add(1);
+
+			Assert.AreEqual(2 * large + 1, buckets.GetBucket(0));
+			Assert.AreEqual(2 * large + 1, buckets.CopyBuckets()[0]);
+		}
+
+		[TestMethod]
+		public void MetricsShapeChangeOfUnitOrShiftResetsBucketsAndKeepsCounters()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsPolicy policy = CreateInternalPolicy();
+			MetricsStore store = new(
+				policy,
+				new TestMetricsClock(),
+				new TestMetricsRandom());
+			Latency.LatencyType read = Latency.LatencyType.READ;
+
+			MetricsPolicy[] changes =
+			[
+				new MetricsPolicy(policy) { LatencyUnit = MetricsLatencyUnit.Microseconds },
+				new MetricsPolicy(policy)
+				{
+					LatencyUnit = MetricsLatencyUnit.Microseconds,
+					LatencyShift = 2
+				}
+			];
+
+			foreach (MetricsPolicy change in changes)
+			{
+				store.CountCommand();
+				store.AddBytes(node, SuiteHelpers.ns, 1, 2);
+				store.AddLatency(node, SuiteHelpers.ns, read, 1_000_000);
+				store.RecordCallSuccess(
+					ApiMetricsOperation.Read,
+					store.Clock.GetTimestamp());
+				store.CompleteTend(store.StartTend(), 0);
+				MetricsStoreSnapshot before = store.Read();
+				Assert.AreEqual(1L, before.TendDuration.Sum());
+				Assert.AreEqual(1L, before.CallLatency[read].Sum());
+				Assert.IsTrue(GetNamespace(before, node).Latency[read].Sum() > 0);
+
+				store.ApplyPolicy(change);
+				MetricsStoreSnapshot after = store.Read();
+
+				Assert.AreEqual(before.CommandCount, after.CommandCount);
+				Assert.AreEqual(0L, after.TendDuration.Sum());
+				Assert.AreEqual(0L, after.CallLatency[read].Sum());
+				Assert.AreEqual(0L, GetNamespace(after, node).Latency[read].Sum());
+				Assert.AreEqual(change.LatencyUnit, after.LatencyUnit);
+				Assert.AreEqual(change.LatencyShift, after.LatencyShift);
+			}
 		}
 
 		[TestMethod]
@@ -507,7 +610,7 @@ namespace Aerospike.Test
 			MetricsTestState.AssertShape(store, shape);
 			MetricsStoreSnapshot view = store.Read();
 			MetricsNamespaceView ns = GetNamespace(view, node);
-			Assert.AreEqual(shape.Generation, view.ShapeGeneration);
+			Assert.AreEqual(shape.Columns, view.LatencyColumns);
 			Assert.AreEqual(3L, ns.BytesIn);
 			Assert.AreEqual(4L, ns.BytesOut);
 			CollectionAssert.AreEqual(

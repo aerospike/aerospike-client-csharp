@@ -23,7 +23,7 @@ namespace Aerospike.Client
 	/// </summary>
 	public sealed class LatencyBuckets
 	{
-		private volatile int[] buckets;
+		private volatile long[] buckets;
 		private readonly int latencyShift;
 		private readonly MetricsLatencyUnit latencyUnit;
 
@@ -48,7 +48,7 @@ namespace Aerospike.Client
 		{
 			this.latencyShift = latencyShift;
 			this.latencyUnit = latencyUnit;
-			buckets = new int[latencyColumns];
+			buckets = new long[latencyColumns];
 		}
 
 		/// <summary>
@@ -88,13 +88,32 @@ namespace Aerospike.Client
 			Interlocked.Increment(ref buckets[index]);
 		}
 
+		internal bool Matches(MetricsHistogramShape shape)
+		{
+			return buckets.Length == shape.Columns &&
+				latencyShift == shape.Shift &&
+				latencyUnit == shape.Unit;
+		}
+
+		internal long[] CopyBuckets()
+		{
+			long[] current = buckets;
+			long[] copy = new long[current.Length];
+
+			for (int i = 0; i < copy.Length; i++)
+			{
+				copy[i] = Volatile.Read(ref current[i]);
+			}
+			return copy;
+		}
+
 		internal void AddBuckets(IReadOnlyList<long> source)
 		{
 			int count = Math.Min(buckets.Length, source.Count);
 
 			for (int i = 0; i < count; i++)
 			{
-				Interlocked.Add(ref buckets[i], (int)source[i]);
+				Interlocked.Add(ref buckets[i], source[i]);
 			}
 		}
 
@@ -112,7 +131,10 @@ namespace Aerospike.Client
 				{
 					return i;
 				}
-				limit <<= latencyShift;
+				// A shift of 64 or more, or a limit that would overflow, must not wrap to a smaller limit.
+				limit = latencyShift >= 63 || limit > (long.MaxValue >> latencyShift)
+					? long.MaxValue
+					: limit << latencyShift;
 			}
 			return lastBucket;
 		}

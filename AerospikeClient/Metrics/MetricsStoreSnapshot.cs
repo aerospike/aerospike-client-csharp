@@ -49,7 +49,6 @@ namespace Aerospike.Client
 	internal sealed record MetricsStoreSnapshot(
 		DateTimeOffset StartedAt,
 		long ConfigGeneration,
-		long ShapeGeneration,
 		bool Active,
 		bool OperationalEnabled,
 		bool UsageEnabled,

@@ -29,15 +29,11 @@ namespace Aerospike.Test
 		private const BindingFlags Private =
 			BindingFlags.Instance | BindingFlags.NonPublic;
 
-		internal static MetricsNamespaceCollector CallCollector(MetricsStore store) =>
-			Get<MetricsNamespaceCollector>(store, "callCollector");
+		internal static LatencyBuckets[] CallLatency(MetricsStore store) =>
+			Get<LatencyBuckets[]>(store, "callLatency");
 
-		internal static MetricsStore.HistogramState Tend(MetricsStore store) =>
-			Get<MetricsStore.HistogramState>(store, "tendDuration");
-
-		internal static MetricsNamespaceCollector.HistogramBank Bank(
-			MetricsNamespaceCollector collector) =>
-			Get<MetricsNamespaceCollector.HistogramBank>(collector, "histogramBank");
+		internal static LatencyBuckets Tend(MetricsStore store) =>
+			Get<LatencyBuckets>(store, "tendDuration");
 
 		internal static IReadOnlyList<NodeMetrics> NodeEntries(
 			MetricsStore store) =>
@@ -54,7 +50,7 @@ namespace Aerospike.Test
 			List<object> result = new()
 			{
 				store.RuntimeConfig,
-				Bank(CallCollector(store)),
+				CallLatency(store),
 				Tend(store)
 			};
 
@@ -86,9 +82,9 @@ namespace Aerospike.Test
 			MetricsStore store,
 			MetricsHistogramShape shape)
 		{
-			Assert.AreSame(shape, store.RuntimeConfig.Shape);
-			Assert.AreSame(shape, Bank(CallCollector(store)).Shape);
-			Assert.AreSame(shape, Tend(store).Shape);
+			Assert.AreEqual(shape, store.RuntimeConfig.Shape);
+			Assert.IsTrue(CallLatency(store).All(buckets => buckets.Matches(shape)));
+			Assert.IsTrue(Tend(store).Matches(shape));
 
 			foreach (NodeMetrics entry in NodeEntries(store))
 			{

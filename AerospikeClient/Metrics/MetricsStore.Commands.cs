@@ -318,11 +318,8 @@ namespace Aerospike.Client
 
 			if (!Frozen)
 			{
-				MetricsRuntimeConfig current = config;
-				callCollector.AddLatency(
-					type,
-					Clock.GetElapsedNanoseconds(startTimestamp),
-					current.Shape);
+				callLatency[(int)type].AddNanoseconds(
+					Clock.GetElapsedNanoseconds(startTimestamp));
 			}
 		}
 

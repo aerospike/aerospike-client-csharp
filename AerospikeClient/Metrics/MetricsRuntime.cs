@@ -154,7 +154,6 @@ namespace Aerospike.Client
 			Shape = previousShape?.Matches(policy) == true
 				? previousShape
 				: new MetricsHistogramShape(
-					(previousShape?.Generation ?? 0) + 1,
 					policy.LatencyUnit,
 					policy.LatencyColumns,
 					policy.LatencyShift);

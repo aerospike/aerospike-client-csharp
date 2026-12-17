@@ -101,31 +101,8 @@ namespace Aerospike.Client
 
 			if (startTimestamp != 0)
 			{
-				EnsureTend(config).Histogram.AddNanoseconds(
+				tendDuration.AddNanoseconds(
 					Clock.GetElapsedNanoseconds(startTimestamp));
-			}
-		}
-
-		// Write-path forward-only guard; snapshots copy tendDuration directly.
-		private HistogramState EnsureTend(MetricsRuntimeConfig expected)
-		{
-			HistogramState current = tendDuration;
-
-			if (!current.Shape.ShouldReplaceWith(expected.Shape))
-			{
-				return current;
-			}
-
-			lock (tendLock)
-			{
-				current = tendDuration;
-
-				if (current.Shape.ShouldReplaceWith(expected.Shape))
-				{
-					current = new HistogramState(expected.Shape);
-					tendDuration = current;
-				}
-				return current;
 			}
 		}
 

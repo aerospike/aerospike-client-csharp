@@ -17,6 +17,7 @@
 
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using static Aerospike.Client.Latency;
 
 namespace Aerospike.Client
 {
@@ -59,7 +60,7 @@ namespace Aerospike.Client
 				}
 
 				IReadOnlyList<long> tendBuckets =
-					Array.AsReadOnly(CopyTend(current.Shape));
+					Array.AsReadOnly(CopyBuckets(tendDuration, current.Shape));
 				if (!ReferenceEquals(config, current))
 				{
 					if (expected != null)
@@ -72,7 +73,6 @@ namespace Aerospike.Client
 				return new MetricsStoreSnapshot(
 				StartedAt,
 				current.PolicyGeneration,
-				current.Shape.Generation,
 				!Frozen,
 				current.OperationalEnabled,
 				current.UsageEnabled,
@@ -106,9 +106,7 @@ namespace Aerospike.Client
 				Volatile.Read(ref apiBackground),
 				new ReadOnlyDictionary<string, MetricsNodeView>(nodeViews))
 				{
-					CallLatency = callCollector.Read(
-						string.Empty,
-						current).Latency,
+					CallLatency = CopyCallLatency(current.Shape),
 					FileNodeViews =
 						new ReadOnlyDictionary<string, MetricsNodeView>(
 							fileViews),
@@ -117,12 +115,32 @@ namespace Aerospike.Client
 			}
 		}
 
-		private long[] CopyTend(MetricsHistogramShape expected)
+		/// <summary>
+		/// Copy a histogram without reshaping it. A histogram of another shape than
+		/// <paramref name="expected"/> reads as empty buckets of the expected shape, which is what
+		/// the shape change leaves after it completes.
+		/// </summary>
+		private static long[] CopyBuckets(
+			LatencyBuckets buckets,
+			MetricsHistogramShape expected)
 		{
-			HistogramState current = tendDuration;
-			return current.Shape.CanBeReadAs(expected)
-				? current.Histogram.CopyBuckets()
+			return buckets.Matches(expected)
+				? buckets.CopyBuckets()
 				: new long[expected.Columns];
+		}
+
+		private IReadOnlyDictionary<LatencyType, IReadOnlyList<long>> CopyCallLatency(
+			MetricsHistogramShape expected)
+		{
+			LatencyBuckets[] current = callLatency;
+			Dictionary<LatencyType, IReadOnlyList<long>> latency = new(current.Length);
+
+			for (int i = 0; i < current.Length; i++)
+			{
+				latency[(LatencyType)i] =
+					Array.AsReadOnly(CopyBuckets(current[i], expected));
+			}
+			return new ReadOnlyDictionary<LatencyType, IReadOnlyList<long>>(latency);
 		}
 
 		internal void ReadProcess(out double cpuPercent, out long memoryBytes)

@@ -1488,7 +1488,7 @@ namespace Aerospike.Test
 				""");
 
 			MetricsHistogramShape shape = store.RuntimeConfig.Shape;
-			Assert.AreEqual(previous.Generation + 1, shape.Generation);
+			Assert.AreNotEqual(previous, shape);
 			Assert.AreEqual(5, shape.Columns);
 			MetricsTestState.AssertShape(store, shape);
 			Assert.AreSame(metrics, node.GetMetrics());

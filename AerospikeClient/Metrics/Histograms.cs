@@ -28,7 +28,6 @@ namespace Aerospike.Client
 		private readonly int columnCount;
 		private readonly MetricsLatencyUnit latencyUnit;
 		private readonly static string noNsLabel = "";
-		private readonly int max = Latency.GetMax();
 		private bool disposedValue;
 
 		/// <summary>
@@ -54,17 +53,7 @@ namespace Aerospike.Client
 
 		private LatencyBuckets[] CreateBuckets()
 		{
-			LatencyBuckets[] buckets = new LatencyBuckets[max];
-
-			for (int i = 0; i < max; i++)
-			{
-				buckets[i] = new LatencyBuckets(
-					columnCount,
-					histoShift,
-					latencyUnit);
-			}
-
-			return buckets;
+			return GetShape().CreateBucketsPerType();
 		}
 
 		/// <summary>
@@ -143,13 +132,9 @@ namespace Aerospike.Client
 				latencyUnit == shape.Unit;
 		}
 
-		internal MetricsHistogramShape GetShape(long generation)
+		internal MetricsHistogramShape GetShape()
 		{
-			return new MetricsHistogramShape(
-				generation,
-				latencyUnit,
-				columnCount,
-				histoShift);
+			return new MetricsHistogramShape(latencyUnit, columnCount, histoShift);
 		}
 
 		public LatencyBuckets[] GetBuckets(string ns)
@@ -175,6 +160,42 @@ namespace Aerospike.Client
 			// Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
 			Dispose(disposing: true);
 			GC.SuppressFinalize(this);
+		}
+	}
+
+	/// <summary>
+	/// The columns, shift and unit that decide the buckets of a histogram. A histogram of one
+	/// shape cannot be read as another: a shape change resets the buckets.
+	/// </summary>
+	internal sealed record MetricsHistogramShape(
+		MetricsLatencyUnit Unit,
+		int Columns,
+		int Shift)
+	{
+		internal bool Matches(MetricsPolicy policy)
+		{
+			return Unit == policy.LatencyUnit &&
+				Columns == policy.LatencyColumns &&
+				Shift == policy.LatencyShift;
+		}
+
+		internal LatencyBuckets CreateBuckets()
+		{
+			return new LatencyBuckets(Columns, Shift, Unit);
+		}
+
+		/// <summary>
+		/// One empty histogram per latency type.
+		/// </summary>
+		internal LatencyBuckets[] CreateBucketsPerType()
+		{
+			LatencyBuckets[] buckets = new LatencyBuckets[Latency.GetMax()];
+
+			for (int i = 0; i < buckets.Length; i++)
+			{
+				buckets[i] = CreateBuckets();
+			}
+			return buckets;
 		}
 	}
 }

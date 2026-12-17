@@ -24,26 +24,6 @@ namespace Aerospike.Client
 	{
 		private const int MaximumDepartureNames = 256;
 
-		internal sealed class HistogramState
-		{
-			internal readonly MetricsHistogramShape Shape;
-			internal readonly MetricsHistogram Histogram;
-
-			internal HistogramState(MetricsHistogramShape shape)
-			{
-				Shape = shape;
-				Histogram = new MetricsHistogram(shape);
-			}
-
-			internal HistogramState(
-				MetricsHistogramShape shape,
-				MetricsHistogram histogram)
-			{
-				Shape = shape;
-				Histogram = histogram;
-			}
-		}
-
 		private sealed class DepartedEntry
 		{
 			internal readonly string Name;
@@ -68,11 +48,9 @@ namespace Aerospike.Client
 			new(StringComparer.Ordinal);
 		private long departureRevision;
 		private long departureTruncationGeneration;
-		private MetricsNamespaceCollector callCollector;
 		private volatile MetricsRuntimeConfig config;
 		private readonly IMetricsRandom random;
 		private readonly object processLock = new();
-		private readonly object tendLock = new();
 		private DateTime processTimestamp;
 		private TimeSpan processCpu;
 		private readonly object createLock = new();
@@ -102,7 +80,8 @@ namespace Aerospike.Client
 
 		internal readonly IMetricsClock Clock;
 		internal readonly DateTimeOffset StartedAt;
-		private volatile HistogramState tendDuration;
+		private volatile LatencyBuckets[] callLatency;
+		private volatile LatencyBuckets tendDuration;
 
 		/// <summary>
 		/// A frozen store ignores every write and every new call. A call or attempt that holds a
@@ -121,10 +100,10 @@ namespace Aerospike.Client
 		{
 			StartedAt = DateTimeOffset.UtcNow;
 			config = new MetricsRuntimeConfig(policy);
-			callCollector = new MetricsNamespaceCollector(config.Shape);
+			callLatency = config.Shape.CreateBucketsPerType();
 			Clock = clock ?? SystemMetricsClock.Instance;
 			this.random = random ?? ThreadMetricsRandom.Instance;
-			tendDuration = new HistogramState(config.Shape);
+			tendDuration = config.Shape.CreateBuckets();
 			frozen = !active;
 			using Process process = Process.GetCurrentProcess();
 			processTimestamp = DateTime.UtcNow;
@@ -165,21 +144,14 @@ namespace Aerospike.Client
 			{
 				MetricsHistogramShape shape = replacement.Shape;
 
-				if (!ReferenceEquals(config.Shape, shape))
+				if (config.Shape != shape)
 				{
-					callCollector.EnsureShape(shape);
+					callLatency = shape.CreateBucketsPerType();
+					tendDuration = shape.CreateBuckets();
 
 					foreach (NodeMetrics entry in nodes.Values)
 					{
 						entry.Reshape(shape);
-					}
-
-					lock (tendLock)
-					{
-						if (tendDuration.Shape.ShouldReplaceWith(shape))
-						{
-							tendDuration = new HistogramState(shape);
-						}
 					}
 				}
 				config = replacement;
