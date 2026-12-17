@@ -32,9 +32,6 @@ namespace Aerospike.Test
 		internal static MetricsNamespaceCollector CallCollector(MetricsStore store) =>
 			Get<MetricsNamespaceCollector>(store, "callCollector");
 
-		internal static MetricsNodeCollector RemovedNodeCollector(MetricsStore store) =>
-			Get<MetricsNodeCollector>(store, "removedNodeCollector");
-
 		internal static MetricsStore.HistogramState Tend(MetricsStore store) =>
 			Get<MetricsStore.HistogramState>(store, "tendDuration");
 
@@ -42,20 +39,11 @@ namespace Aerospike.Test
 			MetricsNamespaceCollector collector) =>
 			Get<MetricsNamespaceCollector.HistogramBank>(collector, "histogramBank");
 
-		internal static MetricsNodeCollector.ConnectionHistogram Connection(
-			MetricsNodeCollector collector) =>
-			Get<MetricsNodeCollector.ConnectionHistogram>(collector, "connection");
-
-		internal static IReadOnlyDictionary<string, MetricsNamespaceCollector> Namespaces(
-			MetricsNodeCollector collector) =>
-			Get<ConcurrentDictionary<string, MetricsNamespaceCollector>>(
-				collector,
-				"namespaces");
-
-		internal static IReadOnlyList<MetricsNodeGeneration> Generations(
+		internal static IReadOnlyList<NodeMetrics> NodeEntries(
 			MetricsStore store) =>
-			Get<ConcurrentDictionary<Node, MetricsNodeGeneration>>(store, "nodes")
-				.Values
+			Get<ConcurrentDictionary<string, NodeMetrics>>(store, "nodes")
+				.OrderBy(item => item.Key, StringComparer.Ordinal)
+				.Select(item => item.Value)
 				.ToArray();
 
 		/// <summary>
@@ -67,22 +55,13 @@ namespace Aerospike.Test
 			{
 				store.RuntimeConfig,
 				Bank(CallCollector(store)),
-				Tend(store),
-				Connection(RemovedNodeCollector(store))
+				Tend(store)
 			};
 
-			foreach (MetricsNodeGeneration generation in Generations(store)
-				.OrderBy(item => item.Name, StringComparer.Ordinal))
+			foreach (NodeMetrics entry in NodeEntries(store))
 			{
-				result.Add(generation.Collector);
-				result.Add(Connection(generation.Collector));
-
-				foreach (KeyValuePair<string, MetricsNamespaceCollector> entry in
-					Namespaces(generation.Collector)
-						.OrderBy(item => item.Key, StringComparer.Ordinal))
-				{
-					result.Add(Bank(entry.Value));
-				}
+				result.Add(entry);
+				result.Add(entry.Histograms);
 			}
 			return result;
 		}
@@ -110,18 +89,10 @@ namespace Aerospike.Test
 			Assert.AreSame(shape, store.RuntimeConfig.Shape);
 			Assert.AreSame(shape, Bank(CallCollector(store)).Shape);
 			Assert.AreSame(shape, Tend(store).Shape);
-			Assert.AreSame(shape, RemovedNodeCollector(store).CurrentShape);
-			Assert.AreSame(shape, Connection(RemovedNodeCollector(store)).Shape);
 
-			foreach (MetricsNodeGeneration generation in Generations(store))
+			foreach (NodeMetrics entry in NodeEntries(store))
 			{
-				Assert.AreSame(shape, generation.Collector.CurrentShape);
-
-				foreach (MetricsNamespaceCollector ns in
-					Namespaces(generation.Collector).Values)
-				{
-					Assert.AreSame(shape, Bank(ns).Shape);
-				}
+				Assert.IsTrue(entry.Histograms.Matches(shape));
 			}
 		}
 

@@ -705,54 +705,10 @@ namespace Aerospike.Client
 				async,
 				node.GetFileNamespaces());
 		}
-
-		/// <summary>
-		/// Add the counts of an earlier departure of the same node name.
-		/// </summary>
-		internal MetricsNodeFile Add(MetricsNodeFile previous)
-		{
-			if (previous == null)
-			{
-				return this;
-			}
-
-			Dictionary<string, MetricsNamespaceFile> sum =
-				new(previous.Namespaces, StringComparer.Ordinal);
-
-			foreach (KeyValuePair<string, MetricsNamespaceFile> entry in Namespaces)
-			{
-				sum[entry.Key] = sum.TryGetValue(entry.Key, out MetricsNamespaceFile other)
-					? entry.Value.Add(other)
-					: entry.Value;
-			}
-
-			return new MetricsNodeFile(
-				AddStats(SyncConnections, previous.SyncConnections),
-				AddStats(AsyncConnections, previous.AsyncConnections),
-				sum);
-		}
-
-		private static ConnectionStats AddStats(ConnectionStats current, ConnectionStats previous)
-		{
-			return new ConnectionStats(
-				current.inPool,
-				current.inUse,
-				(int)Math.Min(int.MaxValue, (long)current.opened + previous.opened),
-				(int)Math.Min(int.MaxValue, (long)current.closed + previous.closed));
-		}
 	}
 
 	internal readonly record struct MetricsNamespaceFile(
 		long Errors,
 		long Timeouts,
-		long KeyBusy)
-	{
-		internal MetricsNamespaceFile Add(MetricsNamespaceFile other)
-		{
-			return new MetricsNamespaceFile(
-				Errors + other.Errors,
-				Timeouts + other.Timeouts,
-				KeyBusy + other.KeyBusy);
-		}
-	}
+		long KeyBusy);
 }

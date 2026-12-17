@@ -145,7 +145,7 @@ namespace Aerospike.Test
 		public void MetricsCommandCommitsSuccessOnceAndReshapesHistograms()
 		{
 			Node node = client.Cluster.Nodes[0];
-			TestMetricsClock clock = new() { ElapsedNanoseconds = 1_999 };
+			TestMetricsClock clock = new() { ElapsedNanoseconds = 1_000 };
 			MetricsPolicy policy = CreateInternalPolicy();
 			policy.LatencyUnit = MetricsLatencyUnit.Microseconds;
 			policy.LatencyColumns = 4;
@@ -225,33 +225,35 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsNamespaceNeverReshapesBackward()
+		public void MetricsNodeWriteAfterReshapeLandsInNewShape()
 		{
+			Node node = client.Cluster.Nodes[0];
 			MetricsPolicy firstPolicy = CreateInternalPolicy();
 			firstPolicy.LatencyColumns = 4;
-			MetricsRuntimeConfig first = new(firstPolicy);
-			MetricsNodeCollector collector = new(first);
-			MetricsPolicy secondPolicy = new(firstPolicy) { LatencyColumns = 5 };
-			MetricsRuntimeConfig second =
-				new(secondPolicy, 2, first.Shape);
-
-			collector.EnsureShape(second.Shape);
-			MetricsNamespaceCollector ns =
-				collector.GetNamespace(SuiteHelpers.ns, first.Shape);
-			ns.AddLatency(
+			MetricsStore store = new(
+				firstPolicy,
+				new TestMetricsClock(),
+				new TestMetricsRandom());
+			store.AddLatency(
+				node,
+				SuiteHelpers.ns,
 				Latency.LatencyType.READ,
-				1_000_000,
-				first.Shape);
+				1_000_000);
 
-			MetricsNodeView view = collector.Read("node", second);
+			store.ApplyPolicy(new MetricsPolicy(firstPolicy) { LatencyColumns = 5 });
+			store.AddLatency(
+				node,
+				SuiteHelpers.ns,
+				Latency.LatencyType.READ,
+				1_000_000);
+
+			MetricsNamespaceView view = GetNamespace(store.Read(), node);
 			Assert.AreEqual(
 				5,
-				view.Namespaces[SuiteHelpers.ns]
-					.Latency[Latency.LatencyType.READ].Count);
+				view.Latency[Latency.LatencyType.READ].Count);
 			Assert.AreEqual(
 				1L,
-				view.Namespaces[SuiteHelpers.ns]
-					.Latency[Latency.LatencyType.READ].Sum());
+				view.Latency[Latency.LatencyType.READ].Sum());
 		}
 
 		[TestMethod]
@@ -278,7 +280,7 @@ namespace Aerospike.Test
 			Assert.AreNotSame(before, after);
 			Assert.AreEqual(before.Generation + 1, after.Generation);
 			Assert.AreEqual(5, after.Columns);
-			Assert.AreEqual(1, MetricsTestState.Generations(store).Count);
+			Assert.AreEqual(1, MetricsTestState.NodeEntries(store).Count);
 			MetricsTestState.AssertShape(store, after);
 		}
 
@@ -340,21 +342,20 @@ namespace Aerospike.Test
 				new MetricsPolicy(firstPolicy) { LatencyColumns = 6 },
 				2,
 				first.Shape);
-			MetricsNodeCollector collector = new(first);
-			collector.AddOpened();
-			collector.AddConnectionLatency(1_000_000, first.Shape);
-			MetricsNamespaceCollector ns =
-				collector.GetNamespace(SuiteHelpers.ns, first.Shape);
-			ns.AddLatency(Latency.LatencyType.READ, 1_000_000, first.Shape);
-			ns.AddFailure(MetricsFailure.Error);
-			object connection = MetricsTestState.Connection(collector);
-			object bank = MetricsTestState.Bank(ns);
+			NodeMetrics metrics = new(null, first.Shape);
+			metrics.AddOpened();
+			metrics.AddConnectionLatency(1_000_000);
+			metrics.AddLatencyNanoseconds(
+				SuiteHelpers.ns,
+				Latency.LatencyType.READ,
+				1_000_000);
+			metrics.AddFailure(SuiteHelpers.ns, MetricsFailure.Error);
+			Histograms histograms = metrics.Histograms;
 
-			MetricsNodeView stale = collector.Read("node", second);
+			MetricsNodeView stale = metrics.Read("node", second.Shape);
 
-			Assert.AreSame(first.Shape, collector.CurrentShape);
-			Assert.AreSame(connection, MetricsTestState.Connection(collector));
-			Assert.AreSame(bank, MetricsTestState.Bank(ns));
+			Assert.AreSame(histograms, metrics.Histograms);
+			Assert.IsTrue(metrics.Histograms.Matches(first.Shape));
 			Assert.AreEqual(1L, stale.Opened);
 			CollectionAssert.AreEqual(
 				new long[6],
@@ -366,7 +367,7 @@ namespace Aerospike.Test
 				CollectionAssert.AreEqual(new long[6], buckets.ToArray());
 			}
 
-			MetricsNodeView current = collector.Read("node", first);
+			MetricsNodeView current = metrics.Read("node", first.Shape);
 			Assert.AreEqual(1L, current.ConnectionLatency.Sum());
 			Assert.AreEqual(
 				1L,
@@ -796,23 +797,31 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsLegacySlotDisposesAfterLastLease()
+		public void MetricsRetiredNodeMetricsIgnoresWritesAndKeepsFinalCopy()
 		{
-			NodeMetrics metrics = new(CreateInternalPolicy());
-			NodeMetricsSlot slot = new(metrics);
-			NodeMetricsLease lease = slot.Acquire();
+			MetricsStore store = new(CreateInternalPolicy());
+			NodeMetrics metrics = store.GetOrAddNode("N1");
+			metrics.AddBytes("ns", 5, 6);
+			metrics.AddOpened();
 
-			slot.Retire();
-			Assert.IsNotNull(metrics.BytesInCounter);
-			NodeMetricsLease retiredLease = slot.Acquire();
-			Assert.IsNull(retiredLease.Metrics);
-			retiredLease.Dispose();
+			store.RetireNode("N1", "127.0.0.1", 3000, 0, null);
 
-			lease.Dispose();
-			Assert.IsNull(metrics.BytesInCounter);
-			Assert.IsNull(metrics.BytesOutCounter);
-			Assert.IsNull(metrics.Histograms);
-			slot.Retire();
+			// Q1: a write through a reference that was taken before the removal is ignored.
+			metrics.AddBytes("ns", 7, 8);
+			metrics.AddOpened();
+			metrics.AddLatency("ns", Latency.LatencyType.READ, 1);
+			metrics.AddFailure("ns", MetricsFailure.Error);
+
+			Assert.IsTrue(metrics.Retired);
+			MetricsDepartedNodeCapture departed =
+				store.CaptureDepartures(store.RuntimeConfig).Nodes.Single();
+			Assert.AreEqual(1L, departed.View.Opened);
+			Assert.AreEqual(5L, departed.View.Namespaces["ns"].BytesIn);
+			Assert.AreEqual(6L, departed.View.Namespaces["ns"].BytesOut);
+			Assert.AreEqual(0L, departed.View.Namespaces["ns"].Errors);
+			Assert.AreEqual(
+				0L,
+				departed.View.Namespaces["ns"].Latency[Latency.LatencyType.READ].Sum());
 		}
 
 		[TestMethod]
@@ -1579,83 +1588,82 @@ namespace Aerospike.Test
 				new TestMetricsClock(),
 				new TestMetricsRandom());
 			session.AddConnectionOpened(node);
-			session.RemoveNode(node);
+			session.RetireNode(
+				node.Name,
+				node.address.Address.ToString(),
+				node.address.Port,
+				node.GetErrorRate(),
+				null);
 
 			MetricsStoreSnapshot view = session.Read();
 			Assert.AreEqual(0, view.Nodes.Count);
-			Assert.AreEqual(1L, view.RemovedNodes.Opened);
+			MetricsDepartedNodeCapture departed =
+				session.CaptureDepartures(session.RuntimeConfig).Nodes.Single();
+			Assert.AreEqual(node.Name, departed.Name);
+			Assert.AreEqual(1L, departed.View.Opened);
 		}
 
 		[TestMethod]
-		public void MetricsNodeNameStatePreservesCumulativeRejoinAndLateWrites()
+		public void MetricsNodeNameContinuesCumulativeAfterRejoin()
 		{
-			MetricsRuntimeConfig config = new(CreateInternalPolicy());
 			MetricsStore store = new(CreateInternalPolicy());
-			MetricsNodeNameState state = new();
-			MetricsNodeGeneration first =
-				new(store, "N1", config);
-			MetricsNodeGeneration second =
-				new(store, "N1", config);
 
-			state.Add(first);
-			state.Admit(first);
-			first.Collector.AddOpened();
-			state.Depart(first);
+			NodeMetrics first = store.GetOrAddNode("N1");
+			first.AddOpened();
+			store.RetireNode("N1", "127.0.0.1", 3000, 0, null);
+			NodeMetrics second = store.GetOrAddNode("N1");
+			second.AddOpened();
+			first.AddClosed();
 
-			state.Add(second);
-			state.Admit(second);
-			second.Collector.AddOpened();
-			first.Collector.AddClosed();
-
-			MetricsNodeView active = state.Read("N1", config);
-			Assert.IsTrue(state.IsActive);
+			// The first object is retired: the late close is ignored (Q1). The rejoined
+			// object continues the counts of the first (Q3).
+			MetricsNodeView active = store.Read().Nodes["N1"];
+			Assert.AreNotSame(first, second);
 			Assert.AreEqual(2L, active.Opened);
-			Assert.AreEqual(1L, active.Closed);
+			Assert.AreEqual(0L, active.Closed);
 
-			state.Depart(second);
-			Assert.IsFalse(state.IsActive);
-			MetricsNodeView departed = state.Read("N1", config);
+			store.RetireNode("N1", "127.0.0.1", 3000, 0, null);
+			MetricsNodeView departed =
+				store.CaptureDepartures(store.RuntimeConfig).Nodes.Single().View;
 			Assert.AreEqual(2L, departed.Opened);
-			Assert.AreEqual(1L, departed.Closed);
+			Assert.AreEqual(0L, departed.Closed);
 		}
 
 		[TestMethod]
-		public void MetricsFirstNodeWriteCannotRaceDepartureOwnership()
+		public void MetricsAdmissionAndCloseUseThePrivateObjectOnce()
 		{
-			Node node = client.Cluster.Nodes[0];
-			MetricsStore session = new(
-				CreateInternalPolicy(),
-				new TestMetricsClock(),
-				new TestMetricsRandom());
-			using ManualResetEventSlim collectorResolved = new(false);
-			using ManualResetEventSlim installDeparture = new(false);
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			MetricsStore store = cluster.MetricsStore;
+			Node template = cluster.Nodes[0];
 
-			try
+			// R4-1: admission and Close() race for the private object. Exactly one of them
+			// gets it, so the open failure is either in the node metrics or in validation.
+			for (int i = 0; i < 200; i++)
 			{
-				Task<MetricsNodeDeparture> departureTask = Task.Run(() =>
-					session.BeginNodeDeparture(
-						node,
-						() =>
-						{
-							collectorResolved.Set();
-							installDeparture.Wait();
-						}));
+				Node node = CreateLifecycleNode(cluster, template, "metrics-race-" + i);
+				cluster.StartConnectionMetrics(node).Fail(ConnectionFailurePhase.Open);
+				long validationBefore = store.Read().ConnectionOpenFailures;
+				using ManualResetEventSlim start = new(false);
+				Task admit = Task.Run(() =>
+				{
+					start.Wait();
+					store.AdmitNode(node);
+				});
+				Task close = Task.Run(() =>
+				{
+					start.Wait();
+					node.Close();
+				});
+				start.Set();
+				Task.WaitAll(admit, close);
 
-				Assert.IsTrue(collectorResolved.Wait(TimeSpan.FromSeconds(5)));
-				session.AddConnectionOpened(node);
-				installDeparture.Set();
-				MetricsNodeDeparture departure = departureTask.GetAwaiter().GetResult();
-
-				Assert.AreEqual(
-					1L,
-					departure.Collector.Read(
-						node.Name,
-						session.RuntimeConfig).Opened);
-			}
-			finally
-			{
-				installDeparture.Set();
-				node.InstallMetricsDeparture(null);
+				long inNode = store.GetOrAddNode(node.Name).Read(node.Name).OpenFailures;
+				long inValidation = store.Read().ConnectionOpenFailures - validationBefore;
+				Assert.AreEqual(1L, inNode + inValidation, "iteration " + i);
 			}
 		}
 
@@ -2587,70 +2595,482 @@ namespace Aerospike.Test
 			client.DisableMetrics();
 		}
 
-		[TestMethod]
-		public void MetricsNodeLifecycleAggregatesRejoinAndLateGenerationWrites()
+		private static readonly MethodInfo RemoveNodesMethod = typeof(Cluster).GetMethod(
+			"RemoveNodes",
+			BindingFlags.Instance | BindingFlags.NonPublic);
+
+		private static readonly MethodInfo AddNodesMethod = typeof(Cluster).GetMethod(
+			"AddNodes",
+			BindingFlags.Instance | BindingFlags.NonPublic,
+			[typeof(Dictionary<string, Node>)]);
+
+		private static void RemoveClusterNode(Cluster cluster, Node node)
 		{
-			client.DisableMetrics();
-			MetricsPolicy policy = new()
-			{
-				Exporter = MetricsExporterMode.None,
-				OperationalEnabled = true,
-				Sampler = MetricsSampler.FromProbability(1)
-			};
-			client.EnableMetrics(policy);
-			Cluster cluster = client.Cluster;
+			RemoveNodesMethod.Invoke(
+				cluster,
+				[new HashSet<Node>(ReferenceEqualityComparer.Instance) { node }]);
+		}
+
+		private static void AddClusterNode(Cluster cluster, Node node)
+		{
+			AddNodesMethod.Invoke(
+				cluster,
+				[new Dictionary<string, Node> { [node.Name] = node }]);
+		}
+
+		private static MetricsRpcAttempt BeginLateAttempt(MetricsStore store, string ns)
+		{
+			return store.BeginCommand(ns, Latency.LatencyType.READ, true).BeginAttempt();
+		}
+
+		private static void RecordAttempt(
+			MetricsRpcAttempt attempt,
+			Node node,
+			long bytesIn)
+		{
+			attempt.AddBytes(bytesIn, 0);
+			Assert.IsTrue(attempt.TrySucceed(node));
+		}
+
+		private static NamespaceMetricsSnapshot FindNamespace(
+			NodeMetricsSnapshot node,
+			string ns)
+		{
+			return node.Namespaces.SingleOrDefault(item => item.Name == ns);
+		}
+
+		[TestMethod]
+		public void MetricsLateAttemptAfterRemovalIsNotExported()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
 			MetricsStore store = cluster.MetricsStore;
+			Node node = cluster.Nodes[0];
+			MetricsRpcAttempt inFlight = BeginLateAttempt(store, "late");
+			RecordAttempt(BeginLateAttempt(store, "late"), node, 5);
+
+			RemoveClusterNode(cluster, node);
+
+			NodeMetricsSnapshot before = scripted.GetMetricsSnapshot()
+				.NodesDeparted.Single(item => item.Name == node.Name);
+			Assert.AreEqual(5L, FindNamespace(before, "late").BytesIn);
+
+			// Q1: a write that arrives after the removal is not exported.
+			RecordAttempt(inFlight, node, 7);
+
+			NodeMetricsSnapshot after = scripted.GetMetricsSnapshot()
+				.NodesDeparted.Single(item => item.Name == node.Name);
+			Assert.AreEqual(5L, FindNamespace(after, "late").BytesIn);
+			Assert.AreEqual(
+				before.Namespaces.Single(item => item.Name == "late").Latency.Read.Sum(),
+				after.Namespaces.Single(item => item.Name == "late").Latency.Read.Sum());
+		}
+
+		[TestMethod]
+		public void MetricsLateAttemptAfterRejoinIsNotCounted()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			MetricsStore store = cluster.MetricsStore;
+			Node first = cluster.Nodes[0];
+			string name = first.Name;
+			MetricsRpcAttempt inFlight = BeginLateAttempt(store, "late");
+			RecordAttempt(BeginLateAttempt(store, "late"), first, 5);
+
+			RemoveClusterNode(cluster, first);
+			Node second = CreateLifecycleNode(cluster, first, name);
+			AddClusterNode(cluster, second);
+			RecordAttempt(BeginLateAttempt(store, "late"), second, 11);
+
+			// Q1 and Q3: the rejoined node continues the old count, and the late write of
+			// the removed node is not counted.
+			RecordAttempt(inFlight, first, 7);
+
+			MetricsNodeView active = store.Read().Nodes[name];
+			Assert.AreEqual(16L, active.Namespaces["late"].BytesIn);
+			Assert.AreEqual(2L, active.Namespaces["late"].Latency[Latency.LatencyType.READ].Sum());
+		}
+
+		[TestMethod]
+		public void MetricsNodeRejoinContinuesCountersBeforeAndAfterExport()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			MetricsStore store = cluster.MetricsStore;
+			Node first = cluster.Nodes[0];
+			string name = first.Name;
+			RecordAttempt(BeginLateAttempt(store, "rejoin"), first, 5);
+
+			RemoveClusterNode(cluster, first);
+			NodeMetricsSnapshot departed = scripted.GetMetricsSnapshot()
+				.NodesDeparted.Single(item => item.Name == name);
+			Assert.AreEqual(5L, FindNamespace(departed, "rejoin").BytesIn);
+
+			Node second = CreateLifecycleNode(cluster, first, name);
+			AddClusterNode(cluster, second);
+			Assert.AreEqual(
+				0,
+				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == name),
+				"An active node of the same name hides the departed line.");
+			RecordAttempt(BeginLateAttempt(store, "rejoin"), second, 11);
+
+			Assert.AreEqual(16L, store.Read().Nodes[name].Namespaces["rejoin"].BytesIn);
+		}
+
+		[TestMethod]
+		public void MetricsNeverAdmittedNodeCloseMovesFailuresToValidationOnce()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
 			Node template = cluster.Nodes[0];
-			Node first = CreateLifecycleNode(cluster, template, "metrics-rejoin");
-			Node second = null;
+			Node never = CreateLifecycleNode(cluster, template, "metrics-never-admitted");
+			ConnectionMetricsHandle failed = cluster.StartConnectionMetrics(never);
+			failed.Fail(ConnectionFailurePhase.Tls);
+			MetricsSnapshot before = scripted.GetMetricsSnapshot();
+
+			never.Close();
+			never.Close();
+
+			// D2: the failures of a node that was never admitted move to the validation
+			// counters exactly once, and the node name does not appear in the snapshot.
+			MetricsSnapshot after = scripted.GetMetricsSnapshot();
+			Assert.AreEqual(
+				before.Cluster.Validation.OpenFailures + 1,
+				after.Cluster.Validation.OpenFailures);
+			Assert.AreEqual(
+				before.Cluster.Validation.TlsHandshakeFailures + 1,
+				after.Cluster.Validation.TlsHandshakeFailures);
+			Assert.AreEqual(
+				before.Cluster.Validation.AuthFailures,
+				after.Cluster.Validation.AuthFailures);
+			Assert.IsFalse(after.Nodes.Any(item => item.Name == never.Name));
+			Assert.IsFalse(after.NodesDeparted.Any(item => item.Name == never.Name));
+			Assert.IsFalse(cluster.ReadMetrics().Nodes.ContainsKey(never.Name));
+		}
+
+		[TestMethod]
+		public void MetricsAdmittedNodeCloseDoesNotTransferToValidation()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Node node = cluster.Nodes[0];
+			cluster.StartConnectionMetrics(node).Fail(ConnectionFailurePhase.Tls);
+			MetricsSnapshot before = scripted.GetMetricsSnapshot();
+
+			RemoveClusterNode(cluster, node);
+
+			MetricsSnapshot after = scripted.GetMetricsSnapshot();
+			Assert.AreEqual(
+				before.Cluster.Validation.OpenFailures,
+				after.Cluster.Validation.OpenFailures);
+			Assert.AreEqual(
+				before.Cluster.Validation.TlsHandshakeFailures,
+				after.Cluster.Validation.TlsHandshakeFailures);
+			NodeMetricsSnapshot departed =
+				after.NodesDeparted.Single(item => item.Name == node.Name);
+			Assert.AreEqual(1L, departed.Connections.OpenFailures);
+			Assert.AreEqual(1L, departed.Connections.TlsHandshakeFailures);
+		}
+
+		[TestMethod]
+		public void MetricsValidatePeersDiscardMovesFailuresToValidation()
+		{
+			Dictionary<string, string> orphanScript = ScriptedInfo("metrics-expected-cluster");
+			orphanScript["node"] = "BB9ORPHAN000001";
+			orphanScript["peers-clear-std"] = "1,3000,[]";
+			Dictionary<string, string> validScript = ScriptedInfo("metrics-expected-cluster");
+			validScript["node"] = "BB9VALID0000001";
+			validScript["peers-clear-std"] = "1,3000,[[BB9PEER00000001,,[127.0.0.1]]]";
+			using MetricsInfoTestServer first =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using MetricsInfoTestServer orphan = new(orphanScript);
+			using MetricsInfoTestServer valid = new(validScript);
+			using AerospikeClient scripted = CreateScriptedClient(first);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Peers peers = new(4);
+			NodeValidator validator = new();
+
+			// The first seed has no peers: its node is kept as a suspect fallback.
+			Assert.IsNull(validator.SeedNode(cluster, new Host("127.0.0.1", orphan.Port), peers));
+			Node fallback = validator.fallback;
+			Assert.IsNotNull(fallback);
+			cluster.StartConnectionMetrics(fallback).Fail(ConnectionFailurePhase.Auth);
+			MetricsSnapshot before = scripted.GetMetricsSnapshot();
+
+			// The next seed has peers: the fallback node is closed and discarded.
+			Node accepted = validator.SeedNode(cluster, new Host("127.0.0.1", valid.Port), peers);
+			Assert.IsNotNull(accepted);
+			Assert.IsNull(validator.fallback);
 
 			try
 			{
-				store.AdmitNode(first);
-				first.EnableMetrics(policy);
-				first.CompleteAdmissionMetrics();
-				first.GetMetrics().BytesInCounter.Increment("historical", 5);
-				first.AddError("counter-only");
-
-				CommandMetricsHandle command = store.BeginCommand(
-					"late",
-					Latency.LatencyType.READ,
-					true);
-				MetricsRpcAttempt late = command.BeginAttempt();
-				cluster.TransferNodeDeparture(first);
-				late.AddBytes(7, 0);
-				Assert.IsTrue(late.TrySucceed(first));
-
-				second = CreateLifecycleNode(
-					cluster,
-					template,
-					"metrics-rejoin");
-				store.AdmitNode(second);
-				second.EnableMetrics(policy);
-				second.CompleteAdmissionMetrics();
-				second.GetMetrics().BytesInCounter.Increment("current", 11);
-				second.AddError("counter-only");
-
-				MetricsNodeView active =
-					store.Read().Nodes["metrics-rejoin"];
+				MetricsSnapshot after = scripted.GetMetricsSnapshot();
 				Assert.AreEqual(
-					5L,
-					active.Namespaces["historical"].BytesIn);
-				Assert.AreEqual(7L, active.Namespaces["late"].BytesIn);
-				Assert.AreEqual(11L, active.Namespaces["current"].BytesIn);
-
-				// The Node counters restart on a rejoin and stay readable after departure.
-				Assert.AreEqual(1L, first.GetErrorCountByNS("counter-only"));
-				Assert.AreEqual(1L, second.GetErrorCountByNS("counter-only"));
+					before.Cluster.Validation.OpenFailures + 1,
+					after.Cluster.Validation.OpenFailures);
+				Assert.AreEqual(
+					before.Cluster.Validation.AuthFailures + 1,
+					after.Cluster.Validation.AuthFailures);
+				Assert.IsFalse(cluster.ReadMetrics().Nodes.ContainsKey(fallback.Name));
 			}
 			finally
 			{
-				if (second != null && second.Active)
-				{
-					cluster.TransferNodeDeparture(second);
-				}
-				client.DisableMetrics();
+				accepted.Close();
 			}
+		}
+
+		[TestMethod]
+		public void MetricsNodeDiscardedBeforeAdmissionDoesNotLeakIntoSameName()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Node active = cluster.Nodes[0];
+			MetricsSnapshot before = scripted.GetMetricsSnapshot();
+			NodeMetricsSnapshot activeBefore =
+				before.Nodes.Single(item => item.Name == active.Name);
+
+			// A second object with the name of an active node fails before it is admitted.
+			Node discarded = CreateLifecycleNode(cluster, active, active.Name);
+			cluster.StartConnectionMetrics(discarded).Fail(ConnectionFailurePhase.Open);
+			discarded.Close();
+
+			MetricsSnapshot after = scripted.GetMetricsSnapshot();
+			NodeMetricsSnapshot activeAfter =
+				after.Nodes.Single(item => item.Name == active.Name);
+			Assert.AreEqual(
+				activeBefore.Connections.OpenFailures,
+				activeAfter.Connections.OpenFailures);
+			Assert.AreEqual(
+				before.Cluster.Validation.OpenFailures + 1,
+				after.Cluster.Validation.OpenFailures);
+		}
+
+		[TestMethod]
+		public void MetricsRemoveAndAddKeepsNodesMapAndArrayConsistent()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Node first = cluster.Nodes[0];
+
+			RemoveClusterNode(cluster, first);
+			Assert.AreEqual(0, cluster.Nodes.Length);
+			Assert.AreEqual(0, cluster.nodesMap.Count);
+
+			Node second = CreateLifecycleNode(cluster, first, first.Name);
+			AddClusterNode(cluster, second);
+
+			Assert.AreEqual(1, cluster.Nodes.Length);
+			Assert.AreSame(second, cluster.Nodes[0]);
+			Assert.AreSame(second, cluster.nodesMap[first.Name]);
+			Assert.AreSame(
+				cluster.MetricsStore.GetOrAddNode(first.Name),
+				second.GetMetrics());
+		}
+
+		[TestMethod]
+		public void MetricsRemovedNodeIsClosedAndCloseCountersAreInFinalCopy()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Node node = cluster.Nodes[0];
+			cluster.StartConnectionMetrics(node).Fail(ConnectionFailurePhase.Open);
+			// One pooled connection: Close() closes it and counts it.
+			node.PutConnection(node.GetConnection(1_000, 0, SuiteHelpers.ns));
+			node.AddError(SuiteHelpers.ns);
+			Assert.IsTrue(node.Active);
+
+			RemoveClusterNode(cluster, node);
+
+			// N1: Close() runs before the final copy, so what Close() counts is in the copy.
+			// The always-on error count must survive Close() and Dispose.
+			Assert.IsFalse(node.Active);
+			NodeMetricsSnapshot departed = scripted.GetMetricsSnapshot()
+				.NodesDeparted.Single(item => item.Name == node.Name);
+			Assert.AreEqual(1L, departed.Connections.OpenFailures);
+			Assert.IsTrue(departed.Connections.Closed > 0);
+			Assert.AreEqual(
+				departed.Connections.Opened,
+				departed.Connections.Closed);
+			Assert.AreEqual(1L, departed.FileNamespaces[SuiteHelpers.ns].Errors);
+		}
+
+		[TestMethod]
+		public void MetricsFailedPeerHostCountsNodesInvalidOncePerTend()
+		{
+			int closedPort;
+			using (System.Net.Sockets.TcpListener probe = new(System.Net.IPAddress.Loopback, 0))
+			{
+				probe.Start();
+				closedPort = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+			}
+
+			// The seed node lists one peer with the same closed host twice. Each tend
+			// refreshes the peers again, because the peer is not validated.
+			Dictionary<string, string> script = ScriptedInfo("metrics-expected-cluster");
+			script["peers-generation"] = "1";
+			script["peers-clear-std"] = "1," + closedPort +
+				",[[BB9PEER00000001,,[127.0.0.1,127.0.0.1]]]";
+			using MetricsInfoTestServer server = new(script);
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			Cluster cluster = scripted.Cluster;
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			MetricsSnapshot before = scripted.GetMetricsSnapshot();
+			int legacyBefore = cluster.InvalidNodeCount;
+
+			TendMethod.Invoke(cluster, new object[] { false });
+
+			// The failed host counts once for the tend, not once per listed address.
+			MetricsSnapshot first = scripted.GetMetricsSnapshot();
+			Assert.IsTrue(server.Requests.Any(item => item.Contains("peers-clear-std")));
+			Assert.AreEqual(before.Cluster.InvalidNodes + 1, first.Cluster.InvalidNodes);
+			Assert.AreEqual(legacyBefore + 1, cluster.InvalidNodeCount);
+			Assert.AreEqual(1, cluster.Nodes.Length);
+
+			TendMethod.Invoke(cluster, new object[] { false });
+
+			// The next tend counts the host again.
+			MetricsSnapshot second = scripted.GetMetricsSnapshot();
+			Assert.AreEqual(before.Cluster.InvalidNodes + 2, second.Cluster.InvalidNodes);
+			Assert.AreEqual(legacyBefore + 2, cluster.InvalidNodeCount);
+			Assert.AreEqual(
+				before.File.InvalidNodeCount + 2,
+				second.File.InvalidNodeCount);
+		}
+
+		private static readonly MethodInfo RemoveNodesInternalMethod = typeof(Cluster).GetMethod(
+			"RemoveNodesInternal",
+			BindingFlags.Instance | BindingFlags.NonPublic);
+
+		/// <summary>
+		/// Remove a node and add its replacement in one publish, as a tend does. The
+		/// scripted client has no tend thread, so the peers argument is null.
+		/// </summary>
+		private static void ReplaceClusterNode(Cluster cluster, Node oldNode, Node newNode)
+		{
+			RemoveNodesInternalMethod.Invoke(
+				cluster,
+				[
+					new HashSet<Node>(ReferenceEqualityComparer.Instance) { oldNode },
+					new Dictionary<string, Node> { [newNode.Name] = newNode },
+					null
+				]);
+		}
+
+		[TestMethod]
+		public void MetricsSameTendReplacementRetiresOldNodeAndSeedsNewNode()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			MetricsStore store = cluster.MetricsStore;
+			Node first = cluster.Nodes[0];
+			string name = first.Name;
+			MetricsRpcAttempt inFlight = BeginLateAttempt(store, "replace");
+			RecordAttempt(BeginLateAttempt(store, "replace"), first, 5);
+
+			Node second = CreateLifecycleNode(cluster, first, name);
+			ReplaceClusterNode(cluster, first, second);
+			Assert.AreSame(second, cluster.Nodes.Single());
+			RecordAttempt(BeginLateAttempt(store, "replace"), second, 11);
+
+			// Q1 and Q3: the replacement continues the counters of the old node. A late
+			// write of the old node goes to its retired object and is not counted.
+			RecordAttempt(inFlight, first, 7);
+
+			Assert.AreNotSame(first.GetMetrics(), second.GetMetrics());
+			Assert.IsTrue(first.GetMetrics().Retired);
+			MetricsNodeView active = store.Read().Nodes[name];
+			Assert.AreEqual(16L, active.Namespaces["replace"].BytesIn);
+			Assert.AreEqual(2L, active.Namespaces["replace"].Latency[Latency.LatencyType.READ].Sum());
+			Assert.AreEqual(
+				0,
+				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == name),
+				"An active node of the same name hides the departed line.");
+		}
+
+		[TestMethod]
+		public void MetricsRetiredFlagDoesNotSurviveDisableAndReenable()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			Node node = cluster.Nodes[0];
+			typeof(Node).GetField("active", BindingFlags.Instance | BindingFlags.NonPublic)
+				.SetValue(node, false);
+
+			// Disable retires the inactive node in the first store and marks the node.
+			scripted.DisableMetrics();
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			MetricsStore second = cluster.MetricsStore;
+			node.GetMetrics().AddOpened();
+			Assert.IsTrue(second.Read().Nodes.ContainsKey(node.Name));
+
+			// The tend removes the node later. The new store gets its departed line and no
+			// live entry stays.
+			RemoveClusterNode(cluster, node);
+
+			Assert.IsFalse(second.Read().Nodes.ContainsKey(node.Name));
+			Assert.AreEqual(
+				1,
+				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == node.Name));
+		}
+
+		[TestMethod]
+		public void MetricsWriteOfClosedNeverAdmittedNodeKeepsPendingDepartedLine()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			MetricsStore store = cluster.MetricsStore;
+			Node first = cluster.Nodes[0];
+			string name = first.Name;
+			RemoveClusterNode(cluster, first);
+			Assert.AreEqual(
+				1,
+				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == name));
+
+			// A node of the same name closes before it is admitted. A late write through the
+			// store must not create a live entry or take the pending departed line.
+			Node ghost = CreateLifecycleNode(cluster, first, name);
+			ghost.Close();
+			Assert.IsNull(ghost.GetMetrics());
+			RecordAttempt(BeginLateAttempt(store, "ghost"), ghost, 9);
+
+			Assert.IsFalse(store.Read().Nodes.ContainsKey(name));
+			Assert.AreEqual(
+				1,
+				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == name));
 		}
 
 		private static readonly MethodInfo TendMethod = typeof(Cluster).GetMethod(

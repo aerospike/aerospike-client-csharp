@@ -113,6 +113,17 @@ namespace Aerospike.Client
 			buckets[(int)type].AddNanoseconds(elapsedNanoseconds);
 		}
 
+		internal LatencyBuckets[] GetOrCreateBuckets(string ns)
+		{
+			ns ??= noNsLabel;
+
+			if (!histoMap.ContainsKey(ns))
+			{
+				histoMap.SetValueIfNotNull(ns, CreateBuckets());
+			}
+			return histoMap[ns];
+		}
+
 		internal IReadOnlyList<string> GetNamespaces()
 		{
 			return Array.AsReadOnly(histoMap.Keys.ToArray());

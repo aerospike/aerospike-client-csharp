@@ -83,20 +83,7 @@ namespace Aerospike.Client
 			{
 				long elapsedNanoseconds =
 					Clock.GetElapsedNanoseconds(startTimestamp);
-				using NodeMetricsLease lease = node.AcquireMetrics();
-				if (lease.Metrics != null)
-				{
-					lease.Metrics.AddLatency(
-						string.Empty,
-						LatencyType.CONN,
-						elapsedNanoseconds / 1_000_000.0);
-				}
-				else
-				{
-					GetNode(node, runtimeConfig).AddConnectionLatency(
-						elapsedNanoseconds,
-						runtimeConfig.Shape);
-				}
+				ResolveNode(node)?.AddConnectionLatency(elapsedNanoseconds);
 			}
 		}
 
@@ -188,7 +175,7 @@ namespace Aerospike.Client
 		{
 			if (config.OperationalEnabled && node != null)
 			{
-				GetNode(node).AddConnectionFailure(phase, opening);
+				ResolveNode(node)?.AddConnectionFailure(phase, opening);
 			}
 		}
 
@@ -297,16 +284,28 @@ namespace Aerospike.Client
 
 		internal void AddConnectionOpenedAdmitted(Node node)
 		{
-			Interlocked.Increment(ref connectionsOpened);
-			GetNode(node).AddOpened();
+			NodeMetrics target = ResolveNode(node);
+
+			// A node that is not admitted keeps its opens in its private object. They reach the
+			// cluster counters when the node is admitted.
+			if (target?.Detached != true)
+			{
+				Interlocked.Increment(ref connectionsOpened);
+			}
+			target?.AddOpened();
 		}
 
 		internal void AddConnectionClosed(Node node)
 		{
 			if (!Frozen)
 			{
-				Interlocked.Increment(ref connectionsClosed);
-				GetNode(node).AddClosed();
+				NodeMetrics target = ResolveNode(node);
+
+				if (target?.Detached != true)
+				{
+					Interlocked.Increment(ref connectionsClosed);
+				}
+				target?.AddClosed();
 			}
 		}
 
@@ -314,7 +313,7 @@ namespace Aerospike.Client
 		{
 			if (!Frozen && config.OperationalEnabled)
 			{
-				GetNode(node).AddPoolExhausted();
+				ResolveNode(node)?.AddPoolExhausted();
 			}
 		}
 

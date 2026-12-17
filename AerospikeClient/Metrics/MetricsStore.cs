@@ -44,36 +44,30 @@ namespace Aerospike.Client
 			}
 		}
 
-		private sealed class DepartureEntry
+		private sealed class DepartedEntry
 		{
 			internal readonly string Name;
-			internal readonly MetricsNodeNameState State;
+			internal NodeMetrics Final;
 			internal string Address;
 			internal int Port;
 			internal int ErrorRate;
-			internal long Generation;
-			internal MetricsNodeView Acknowledged;
+			internal long Revision;
+			internal bool Pending;
 			internal MetricsNodeFile File;
 
-			internal DepartureEntry(
-				string name,
-				MetricsNodeNameState state)
+			internal DepartedEntry(string name)
 			{
 				Name = name;
-				State = state;
 			}
 		}
 
-		private readonly ConcurrentDictionary<Node, MetricsNodeGeneration> nodes =
-			new(ReferenceEqualityComparer.Instance);
-		private readonly ConcurrentDictionary<string, MetricsNodeNameState> nodeNames =
+		private readonly ConcurrentDictionary<string, NodeMetrics> nodes =
 			new(StringComparer.Ordinal);
-		private readonly object departureLock = new();
-		private readonly Dictionary<string, DepartureEntry> departures =
+		private readonly object departedLock = new();
+		private readonly Dictionary<string, DepartedEntry> departed =
 			new(StringComparer.Ordinal);
-		private long departureGeneration;
+		private long departureRevision;
 		private long departureTruncationGeneration;
-		private MetricsNodeCollector removedNodeCollector;
 		private MetricsNamespaceCollector callCollector;
 		private volatile MetricsRuntimeConfig config;
 		private readonly IMetricsRandom random;
@@ -127,7 +121,6 @@ namespace Aerospike.Client
 		{
 			StartedAt = DateTimeOffset.UtcNow;
 			config = new MetricsRuntimeConfig(policy);
-			removedNodeCollector = new MetricsNodeCollector(config);
 			callCollector = new MetricsNamespaceCollector(config.Shape);
 			Clock = clock ?? SystemMetricsClock.Instance;
 			this.random = random ?? ThreadMetricsRandom.Instance;
@@ -175,11 +168,10 @@ namespace Aerospike.Client
 				if (!ReferenceEquals(config.Shape, shape))
 				{
 					callCollector.EnsureShape(shape);
-					removedNodeCollector.EnsureShape(shape);
 
-					foreach (MetricsNodeGeneration generation in nodes.Values)
+					foreach (NodeMetrics entry in nodes.Values)
 					{
-						generation.Collector.EnsureShape(shape);
+						entry.Reshape(shape);
 					}
 
 					lock (tendLock)

@@ -88,6 +88,16 @@ namespace Aerospike.Client
 			Interlocked.Increment(ref buckets[index]);
 		}
 
+		internal void AddBuckets(IReadOnlyList<long> source)
+		{
+			int count = Math.Min(buckets.Length, source.Count);
+
+			for (int i = 0; i < count; i++)
+			{
+				Interlocked.Add(ref buckets[i], (int)source[i]);
+			}
+		}
+
 		private int GetIndex(double elapsed)
 		{
 			// Round up elapsed to nearest millisecond.

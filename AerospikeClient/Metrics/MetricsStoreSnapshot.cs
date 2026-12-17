@@ -46,294 +46,6 @@ namespace Aerospike.Client
 		IReadOnlyList<long> ConnectionLatency,
 		IReadOnlyDictionary<string, MetricsNamespaceView> Namespaces);
 
-	internal sealed record MetricsNodeCapture(
-		MetricsNodeView Public,
-		bool Active);
-
-	internal sealed class MetricsNodeGeneration
-	{
-		private readonly object metricsLock = new();
-		private NodeMetrics nodeMetrics;
-
-		internal readonly MetricsStore Store;
-		internal readonly string Name;
-		internal MetricsNodeCollector Collector;
-
-		internal MetricsNodeGeneration(
-			MetricsStore store,
-			string name,
-			MetricsRuntimeConfig config)
-		{
-			Store = store;
-			Name = name ?? string.Empty;
-			Collector = new MetricsNodeCollector(config);
-		}
-
-		internal void ResetOperational(MetricsRuntimeConfig config)
-		{
-			lock (metricsLock)
-			{
-				Collector = new MetricsNodeCollector(config);
-				nodeMetrics = null;
-			}
-		}
-
-		internal void InstallMetrics(NodeMetrics metrics)
-		{
-			lock (metricsLock)
-			{
-				nodeMetrics = metrics;
-			}
-		}
-
-		internal bool OwnsMetrics(NodeMetrics metrics)
-		{
-			lock (metricsLock)
-			{
-				return ReferenceEquals(nodeMetrics, metrics);
-			}
-		}
-
-		internal void DetachMetrics(
-			NodeMetrics metrics,
-			MetricsRuntimeConfig config)
-		{
-			lock (metricsLock)
-			{
-				if (!ReferenceEquals(nodeMetrics, metrics))
-				{
-					return;
-				}
-
-				Collector.Merge(metrics.Read(Name, config.Shape), config);
-				nodeMetrics = null;
-			}
-		}
-
-		internal MetricsNodeView Read(MetricsRuntimeConfig config)
-		{
-			return Read(config.Shape);
-		}
-
-		internal MetricsNodeView Read(MetricsHistogramShape shape)
-		{
-			return Capture(shape).Public;
-		}
-
-		internal MetricsNodeCapture Capture(MetricsHistogramShape shape)
-		{
-			lock (metricsLock)
-			{
-				MetricsHistogramShape collectorShape = Collector.CurrentShape;
-				MetricsNodeView collected =
-					MetricsNodeNameState.NormalizeShape(
-						Collector.Read(Name, collectorShape),
-						collectorShape,
-						shape);
-
-				MetricsNodeView operational = collected;
-
-				if (nodeMetrics != null)
-				{
-					MetricsNodeViewAggregate aggregate = new(shape);
-					aggregate.Add(collected);
-					aggregate.Add(nodeMetrics.Read(Name, shape));
-					operational = aggregate.ToView(Name);
-				}
-
-				return new MetricsNodeCapture(operational, false);
-			}
-		}
-	}
-
-	internal sealed class MetricsNodeNameState
-	{
-		private readonly object sync = new();
-		private readonly List<MetricsNodeGeneration> generations = new();
-		private readonly HashSet<MetricsNodeGeneration> active =
-			new(ReferenceEqualityComparer.Instance);
-
-		internal void Add(MetricsNodeGeneration generation)
-		{
-			lock (sync)
-			{
-				generations.Add(generation);
-			}
-		}
-
-		internal void Admit(MetricsNodeGeneration generation)
-		{
-			lock (sync)
-			{
-				active.Add(generation);
-			}
-		}
-
-		internal void Depart(MetricsNodeGeneration generation)
-		{
-			lock (sync)
-			{
-				active.Remove(generation);
-			}
-		}
-
-		internal bool IsActive
-		{
-			get
-			{
-				lock (sync)
-				{
-					return active.Count != 0;
-				}
-			}
-		}
-
-		internal MetricsNodeView Read(
-			string name,
-			MetricsRuntimeConfig config)
-		{
-			return Read(name, config.Shape);
-		}
-
-		internal MetricsNodeView Read(
-			string name,
-			MetricsHistogramShape shape)
-		{
-			return Capture(name, shape).Public;
-		}
-
-		internal MetricsNodeCapture Capture(
-			string name,
-			MetricsRuntimeConfig config)
-		{
-			return Capture(name, config.Shape);
-		}
-
-		internal MetricsNodeCapture Capture(
-			string name,
-			MetricsHistogramShape shape)
-		{
-			lock (sync)
-			{
-				MetricsNodeViewAggregate publicAggregate = new(shape);
-
-				foreach (MetricsNodeGeneration generation in generations)
-				{
-					publicAggregate.Add(generation.Capture(shape).Public);
-				}
-				return new MetricsNodeCapture(
-					publicAggregate.ToView(name),
-					active.Count != 0);
-			}
-		}
-
-		internal static IReadOnlyDictionary<LatencyType, IReadOnlyList<long>>
-			EmptyLatency(int columns)
-		{
-			Dictionary<LatencyType, IReadOnlyList<long>> latency = new();
-
-			for (int i = 0; i < Latency.GetMax(); i++)
-			{
-				latency[(LatencyType)i] =
-					Array.AsReadOnly(new long[columns]);
-			}
-			return new ReadOnlyDictionary<
-				LatencyType,
-				IReadOnlyList<long>>(latency);
-		}
-
-		internal static MetricsNodeView NormalizeShape(
-			MetricsNodeView source,
-			MetricsHistogramShape sourceShape,
-			MetricsHistogramShape targetShape)
-		{
-			if (sourceShape.Matches(targetShape))
-			{
-				return source;
-			}
-
-			Dictionary<string, MetricsNamespaceView> namespaces =
-				new(StringComparer.Ordinal);
-
-			foreach (KeyValuePair<string, MetricsNamespaceView> entry in
-				source.Namespaces)
-			{
-				MetricsNamespaceView ns = entry.Value;
-				Dictionary<LatencyType, IReadOnlyList<long>> latency = new();
-
-				for (int i = 0; i < Latency.GetMax(); i++)
-				{
-					latency[(LatencyType)i] = Array.AsReadOnly(
-						new long[targetShape.Columns]);
-				}
-
-				namespaces[entry.Key] = new MetricsNamespaceView(
-					ns.Namespace,
-					ns.Errors,
-					ns.Timeouts,
-					ns.ClientTimeouts,
-					ns.ServerTimeouts,
-					ns.KeyBusy,
-					ns.RecordTooBig,
-					ns.DeviceOverload,
-					ns.BytesIn,
-					ns.BytesOut,
-					new ReadOnlyDictionary<
-						LatencyType,
-						IReadOnlyList<long>>(latency));
-			}
-
-			return new MetricsNodeView(
-				source.Name,
-				source.Opened,
-				source.Closed,
-				source.PoolExhausted,
-				source.OpenFailures,
-				source.TlsHandshakeFailures,
-				source.AuthFailures,
-				Array.AsReadOnly(new long[targetShape.Columns]),
-				new ReadOnlyDictionary<string, MetricsNamespaceView>(
-					namespaces));
-		}
-
-		internal static bool IsZero(MetricsNodeView view)
-		{
-			return view.Opened == 0 &&
-				view.Closed == 0 &&
-				view.PoolExhausted == 0 &&
-				view.OpenFailures == 0 &&
-				view.TlsHandshakeFailures == 0 &&
-				view.AuthFailures == 0 &&
-				view.ConnectionLatency.All(value => value == 0) &&
-				view.Namespaces.Values.All(ns =>
-					ns.Errors == 0 &&
-					ns.Timeouts == 0 &&
-					ns.ClientTimeouts == 0 &&
-					ns.ServerTimeouts == 0 &&
-					ns.KeyBusy == 0 &&
-					ns.RecordTooBig == 0 &&
-					ns.DeviceOverload == 0 &&
-					ns.BytesIn == 0 &&
-					ns.BytesOut == 0 &&
-					ns.Latency.Values.All(
-						buckets => buckets.All(value => value == 0)));
-		}
-	}
-
-	internal sealed class MetricsNodeDeparture
-	{
-		internal readonly MetricsStore Store;
-		internal readonly MetricsNodeCollector Collector;
-
-		internal MetricsNodeDeparture(
-			MetricsStore store,
-			MetricsNodeCollector collector)
-		{
-			Store = store;
-			Collector = collector;
-		}
-	}
-
 	internal sealed record MetricsStoreSnapshot(
 		DateTimeOffset StartedAt,
 		long ConfigGeneration,
@@ -369,8 +81,7 @@ namespace Aerospike.Client
 		long ApiBlocking,
 		long ApiDeferred,
 		long ApiBackground,
-		IReadOnlyDictionary<string, MetricsNodeView> Nodes,
-		MetricsNodeView RemovedNodes)
+		IReadOnlyDictionary<string, MetricsNodeView> Nodes)
 	{
 		internal MetricsRuntimeView Runtime { get; init; }
 		internal MetricsRuntimeConfig Config { get; init; }
@@ -424,39 +135,19 @@ namespace Aerospike.Client
 		Auth
 	}
 
-	internal sealed class MetricsDepartureWatermark
-	{
-		internal readonly string Name;
-		internal readonly long Generation;
-		internal readonly MetricsNodeView Captured;
-		internal readonly MetricsHistogramShape SourceShape;
-
-		internal MetricsDepartureWatermark(
-			string name,
-			long generation,
-			MetricsNodeView captured,
-			MetricsHistogramShape sourceShape)
-		{
-			Name = name;
-			Generation = generation;
-			Captured = captured;
-			SourceShape = sourceShape;
-		}
-	}
-
 	internal sealed class MetricsDepartureToken
 	{
 		internal readonly MetricsStore Store;
-		internal readonly IReadOnlyList<MetricsDepartureWatermark> Watermarks;
+		internal readonly IReadOnlyList<(string Name, long Revision)> Revisions;
 		internal readonly long TruncationGeneration;
 
 		internal MetricsDepartureToken(
 			MetricsStore store,
-			IEnumerable<MetricsDepartureWatermark> watermarks,
+			IEnumerable<(string Name, long Revision)> revisions,
 			long truncationGeneration)
 		{
 			Store = store;
-			Watermarks = Array.AsReadOnly(watermarks.ToArray());
+			Revisions = Array.AsReadOnly(revisions.ToArray());
 			TruncationGeneration = truncationGeneration;
 		}
 	}

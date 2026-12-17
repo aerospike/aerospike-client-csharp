@@ -209,7 +209,6 @@ namespace Aerospike.Client
 			set => metricsManager.Publication = value;
 		}
 		internal bool metricsStopping;
-		private long metricsTopologyVersion;
 		[ThreadStatic]
 		private static MetricsCallContext apiMetricsContext;
 		[ThreadStatic]
@@ -358,9 +357,15 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal MetricsNodeGeneration RegisterMetricsNode(Node node)
+		/// <summary>
+		/// The private metrics of a node that is created now. None when metrics are off.
+		/// </summary>
+		internal NodeMetrics CreatePrivateMetrics()
 		{
-			return metricsStore.RegisterNode(node);
+			MetricsStore store = metricsStore;
+			return store != null && !store.Frozen
+				? store.CreateDetached()
+				: null;
 		}
 
 		public void StartTendThread(ClientPolicy policy)
@@ -1260,6 +1265,11 @@ namespace Aerospike.Client
 			nodesMap[node.Name] = node;
 		}
 
+		/// <summary>
+		/// Publish the node array, close and retire the removed nodes, and attach the added
+		/// nodes. No step after the node map changed can fail: the steps only move objects
+		/// between dictionaries.
+		/// </summary>
 		private void PublishAddedNodes(
 			Node[] nodeArray,
 			IEnumerable<Node> addedNodes,
@@ -1267,60 +1277,36 @@ namespace Aerospike.Client
 		{
 			lock (metricsLock)
 			{
-				List<Node> added = [.. addedNodes];
-				NodeMetrics[] staged = MetricsEnabled
-					? new NodeMetrics[added.Count]
-					: null;
-
-				try
+				if (removedNodes != null)
 				{
-					if (staged != null)
+					foreach (Node node in removedNodes)
 					{
-						for (int i = 0; i < added.Count; i++)
-						{
-							staged[i] = metricsStore.CreateNodeMetrics(
-								added[i],
-								MetricsPolicy);
-						}
+						CloseRemovedNode(node);
 					}
 				}
-				catch
-				{
-					DisposeNodeMetrics(staged);
-					throw;
-				}
-
-				Interlocked.Increment(ref metricsTopologyVersion);
-
-				try
-				{
-					if (removedNodes != null)
-					{
-						foreach (Node node in removedNodes)
-						{
-							TransferNodeDeparture(node);
-						}
-					}
-
-					for (int i = 0; i < added.Count; i++)
-					{
-						added[i].BindMetricsStore(metricsStore);
-						metricsStore.AdmitNode(added[i]);
-						added[i].ResetMetricsDepartureTransfer();
-						added[i].ReplaceMetrics(staged?[i]);
-					}
-					nodes = nodeArray;
-
-					foreach (Node node in added)
-					{
-						node.CompleteAdmissionMetrics();
-					}
-				}
-				finally
-				{
-					Interlocked.Increment(ref metricsTopologyVersion);
-				}
+				nodes = nodeArray;
+				metricsManager.OnNodesAdded(this, addedNodes);
 			}
+		}
+
+		/// <summary>
+		/// Close a removed node, then retire its metrics so the close counters are in the
+		/// final copy. A node that another node of the same name replaces is retired too.
+		/// The replacement is admitted after this and continues from the final copy, so a late
+		/// write of the old node is not counted.
+		/// </summary>
+		private void CloseRemovedNode(Node node)
+		{
+			try
+			{
+				node.Close();
+			}
+			catch (Exception e)
+			{
+				Log.Warn("Close node failed on " + node + ": " + Util.GetErrorMessage(e));
+			}
+
+			metricsManager.OnNodeRemoved(node);
 		}
 
 		private void RemoveNodes(HashSet<Node> nodesToRemove)
@@ -1388,7 +1374,7 @@ namespace Aerospike.Client
 			}
 
 			// Remove and add in one copy-on-write so nodes never holds both.
-			// The removed nodes are closed when their departure is transferred.
+			// The removed nodes are closed and retired when the array is published.
 			Node[] nodeArray = CreateNodesAfterRemoval(nodesToRemove, nodesToAdd);
 			PublishAddedNodes(nodeArray, nodesToAdd.Values, nodesToRemove);
 
@@ -1397,11 +1383,6 @@ namespace Aerospike.Client
 				peers.removeNodes.Clear();
 				nodesToRemove.Clear();
 			}
-		}
-
-		internal void TransferNodeDeparture(Node node)
-		{
-			metricsManager.TransferNodeDeparture(this, node);
 		}
 
 		/// <summary>
@@ -1746,14 +1727,6 @@ namespace Aerospike.Client
 				return false;
 			}
 			return true;
-		}
-
-		private static void DisposeNodeMetrics(NodeMetrics[] metrics)
-		{
-			foreach (NodeMetrics item in metrics)
-			{
-				item?.Dispose();
-			}
 		}
 
 		internal void PublishMetrics(
@@ -2605,14 +2578,7 @@ namespace Aerospike.Client
 				{
 					try
 					{
-						Node[] currentNodes = nodes;
-						foreach (Node node in currentNodes)
-						{
-							if (!node.Active)
-							{
-								TransferNodeDeparture(node);
-							}
-						}
+						metricsManager.RetireInactiveNodes(this);
 
 						if (MetricsEnabled)
 						{

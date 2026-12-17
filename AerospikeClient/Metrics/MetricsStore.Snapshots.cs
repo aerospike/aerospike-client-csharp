@@ -38,38 +38,28 @@ namespace Aerospike.Client
 				}
 				Dictionary<string, MetricsNodeView> nodeViews = new();
 				Dictionary<string, MetricsNodeView> fileViews = new();
-				Dictionary<string, MetricsNodeCapture> nodeCaptures = new();
-				MetricsNodeViewAggregate removedAggregate = new(current.Shape);
+				MetricsDepartureCapture departureCapture;
 
-				foreach (KeyValuePair<string, MetricsNodeNameState> entry in nodeNames)
+				// Retire moves a name from the live map to the departed map under this lock,
+				// so a read sees the name in one place.
+				lock (createLock)
 				{
-					MetricsNodeCapture capture =
-						entry.Value.Capture(entry.Key, current);
-					MetricsNodeView nodeView = capture.Public;
-					nodeCaptures[entry.Key] = capture;
-					fileViews[entry.Key] = nodeView;
+					foreach (KeyValuePair<string, NodeMetrics> entry in nodes)
+					{
+						MetricsNodeView nodeView =
+							entry.Value.Read(entry.Key, current.Shape);
+						fileViews[entry.Key] = nodeView;
 
-					if (capture.Active &&
-						!MetricsNodeNameState.IsZero(nodeView))
-					{
-						nodeViews[entry.Key] = nodeView;
+						if (!NodeMetrics.IsZero(nodeView))
+						{
+							nodeViews[entry.Key] = nodeView;
+						}
 					}
-					if (!capture.Active)
-					{
-						removedAggregate.Add(nodeView);
-					}
+					departureCapture = CaptureDepartures(current);
 				}
 
-				removedAggregate.Add(
-					removedNodeCollector.Read(string.Empty, current));
-
-				MetricsNodeView removedNodeView =
-					removedAggregate.ToView(string.Empty);
 				IReadOnlyList<long> tendBuckets =
 					Array.AsReadOnly(CopyTend(current.Shape));
-				MetricsDepartureCapture departureCapture =
-					CaptureDepartures(current, nodeCaptures);
-
 				if (!ReferenceEquals(config, current))
 				{
 					if (expected != null)
@@ -114,8 +104,7 @@ namespace Aerospike.Client
 				Volatile.Read(ref apiBlocking),
 				Volatile.Read(ref apiDeferred),
 				Volatile.Read(ref apiBackground),
-				new ReadOnlyDictionary<string, MetricsNodeView>(nodeViews),
-				removedNodeView)
+				new ReadOnlyDictionary<string, MetricsNodeView>(nodeViews))
 				{
 					CallLatency = callCollector.Read(
 						string.Empty,

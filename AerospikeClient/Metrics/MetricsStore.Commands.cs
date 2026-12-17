@@ -289,43 +289,13 @@ namespace Aerospike.Client
 				return;
 			}
 
-			MetricsRuntimeConfig current = config;
-			MetricsNodeGeneration generation = RegisterNode(node);
-			if (node.Active && node.MetricsWasAdmitted)
-			{
-				nodeNames[generation.Name].Admit(generation);
-			}
-			using NodeMetricsLease lease = node.AcquireMetrics();
-			NodeMetrics metrics = lease.Metrics;
-
-			if (metrics != null && generation.OwnsMetrics(metrics))
-			{
-				metrics.RecordSuccess(
-					namespaces,
-					bytesNamespace,
-					type,
-					elapsedNanoseconds,
-					bytesIn,
-					bytesOut);
-			}
-			else
-			{
-				if (bytesNamespace != null)
-				{
-					generation.Collector.GetNamespace(
-						bytesNamespace,
-						current.Shape).AddBytes(bytesIn, bytesOut);
-				}
-				foreach (string ns in namespaces)
-				{
-					generation.Collector.GetNamespace(
-						ns,
-						current.Shape).AddLatency(
-							type,
-							elapsedNanoseconds,
-							current.Shape);
-				}
-			}
+			ResolveNode(node)?.RecordSuccess(
+				namespaces,
+				bytesNamespace,
+				type,
+				elapsedNanoseconds,
+				bytesIn,
+				bytesOut);
 		}
 
 		internal void RecordCallSuccess(
@@ -370,13 +340,11 @@ namespace Aerospike.Client
 			if (failure == MetricsFailure.Timeout)
 			{
 				AddTimeoutAdmitted(clientTimeout);
-				MetricsRuntimeConfig current = config;
-				MetricsNodeCollector collector = GetNode(node, current);
+				NodeMetrics target = ResolveNode(node);
 
 				foreach (string ns in namespaces)
 				{
-					collector.GetNamespace(ns, current.Shape)
-						.AddTimeoutSplit(clientTimeout);
+					target?.AddTimeoutSplit(ns, clientTimeout);
 				}
 			}
 
@@ -399,10 +367,7 @@ namespace Aerospike.Client
 			if (failure == MetricsFailure.Timeout)
 			{
 				AddTimeoutAdmitted(false);
-				MetricsRuntimeConfig current = config;
-				GetNode(node, current)
-					.GetNamespace(ns, current.Shape)
-					.AddTimeoutSplit(false);
+				ResolveNode(node)?.AddTimeoutSplit(ns, false);
 			}
 			AddCapturedFailureAdmitted(node, ns, failure);
 		}
@@ -443,10 +408,7 @@ namespace Aerospike.Client
 			long bytesIn,
 			long bytesOut)
 		{
-			MetricsRuntimeConfig current = config;
-			GetNode(node, current).GetNamespace(ns, current.Shape).AddBytes(
-				bytesIn,
-				bytesOut);
+			ResolveNode(node)?.AddBytes(ns, bytesIn, bytesOut);
 		}
 
 		internal void AddLatency(
@@ -481,11 +443,10 @@ namespace Aerospike.Client
 			LatencyType type,
 			long elapsedNanoseconds)
 		{
-			MetricsRuntimeConfig current = config;
-			GetNode(node, current).GetNamespace(ns, current.Shape).AddLatency(
+			ResolveNode(node)?.AddLatencyNanoseconds(
+				ns,
 				type,
-				elapsedNanoseconds,
-				current.Shape);
+				elapsedNanoseconds);
 		}
 
 		internal void AddFailure(Node node, string ns, MetricsFailure failure)
@@ -514,8 +475,7 @@ namespace Aerospike.Client
 			string ns,
 			MetricsFailure failure)
 		{
-			MetricsRuntimeConfig current = config;
-			GetNode(node, current).GetNamespace(ns, current.Shape).AddFailure(failure);
+			ResolveNode(node)?.AddFailure(ns, failure);
 		}
 	}
 }

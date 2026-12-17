@@ -156,7 +156,7 @@ namespace Aerospike.Client
 			{
 				DecrAsyncConnTotal();
 				IncrAsyncConnClosed();
-				RecordConnectionClosedIfAdmitted();
+				RecordConnectionClosed();
 				conn.Close();
 			}
 		}
@@ -171,7 +171,7 @@ namespace Aerospike.Client
 		{
 			DecrAsyncConnTotal();
 			IncrAsyncConnClosed();
-			RecordConnectionClosedIfAdmitted();
+			RecordConnectionClosed();
 			conn.Close();
 		}
 

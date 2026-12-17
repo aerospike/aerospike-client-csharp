@@ -313,7 +313,7 @@ namespace Aerospike.Client
 
 			foreach (Node node in nodeArray)
 			{
-				if (node.MetricsDepartureTransferred)
+				if (node.MetricsRetired)
 				{
 					// A departed node is listed as a departed line only.
 					continue;

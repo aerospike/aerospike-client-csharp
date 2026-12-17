@@ -331,13 +331,12 @@ namespace Aerospike.Test
 				frozen.NodesDeparted.Count(
 					current => current.Name == node.Name));
 
-			MethodInfo transfer = typeof(Cluster).GetMethod(
-				"TransferNodeDeparture",
+			FieldInfo managerField = typeof(Cluster).GetField(
+				"metricsManager",
 				BindingFlags.Instance | BindingFlags.NonPublic);
-			Assert.IsNotNull(transfer);
-			transfer.Invoke(
-				scope.Client.Cluster,
-				[node]);
+			Assert.IsNotNull(managerField);
+			((MetricsManager)managerField.GetValue(scope.Client.Cluster))
+				.OnNodeRemoved(node);
 			NodeMetricsSnapshot after =
 				scope.Client.GetMetricsSnapshot()
 					.NodesDeparted.Single(
@@ -1160,11 +1159,13 @@ namespace Aerospike.Test
 				{
 					for (int i = 0; i < 500; i++)
 					{
-						metrics.BytesInCounter.Increment(ns);
+						// The file skips a namespace without latency, so the latency sample
+						// comes before the bytes.
 						metrics.AddLatency(
 							ns,
 							Latency.LatencyType.READ,
 							1);
+						metrics.BytesInCounter.Increment(ns);
 						metrics.AddLatency(
 							ns,
 							Latency.LatencyType.CONN,
@@ -1319,10 +1320,13 @@ namespace Aerospike.Test
 
 			client.DisableMetrics();
 
+			// The frozen store keeps the node counters readable, so Disable does not
+			// dispose them.
 			Assert.IsNull(node.GetMetrics());
-			Assert.IsNull(metrics.BytesInCounter);
-			Assert.IsNull(metrics.BytesOutCounter);
-			Assert.IsNull(metrics.Histograms);
+			Assert.AreEqual(
+				17L,
+				metrics.BytesInCounter.GetCountByNS(SuiteHelpers.ns));
+			Assert.IsNotNull(metrics.Histograms);
 		}
 
 		[TestMethod]
@@ -2205,229 +2209,156 @@ namespace Aerospike.Test
 			}
 		}
 
-		private static MetricsNodeGeneration AddDeparture(
+		/// <summary>
+		/// Record one departure of the node name, as the cluster does on a removal.
+		/// </summary>
+		private static void AddDeparture(
 			MetricsStore store,
-			MetricsRuntimeConfig config,
-			MetricsNodeNameState state,
 			string name,
 			string address,
 			int port,
 			int errorRate,
-			MetricsNodeCollector collector,
+			Action<NodeMetrics> write,
 			MetricsNodeFile file)
 		{
-			MetricsNodeGeneration generation =
-				new(store, name, config)
-				{
-					Collector = collector
-				};
-			state.Add(generation);
-			store.RecordNodeDeparture(
-				name,
-				address,
-				port,
-				errorRate,
-				state,
-				file);
-			return generation;
+			write(store.GetOrAddNode(name));
+			store.RetireNode(name, address, port, errorRate, file);
 		}
 
 		[TestMethod]
-		public void MetricsStoreDepartureAcknowledgePreservesLateWrites()
+		public void MetricsStoreAcknowledgeDrainsDepartureAndKeepsSeed()
 		{
 			MetricsPolicy policy = new();
-			MetricsRuntimeConfig config = new(policy);
-			MetricsNodeCollector collector = new(config);
-			collector.AddOpened();
 			MetricsStore store = new(policy);
-			MetricsNodeNameState state = new();
 			AddDeparture(
 				store,
-				config,
-				state,
 				"N1",
 				"127.0.0.1",
 				3000,
 				0,
-				collector,
+				metrics => metrics.AddOpened(),
 				MetricsNodeFile.Empty);
 
-			MetricsDepartureCapture first = store.CaptureDepartures(config);
+			MetricsDepartureCapture first = store.CaptureDepartures(store.RuntimeConfig);
 			Assert.AreEqual(1, first.Nodes.Count);
 			Assert.AreEqual(1L, first.Nodes[0].View.Opened);
 
-			collector.AddClosed();
 			store.AcknowledgeDepartures(first.Token);
+			Assert.AreEqual(
+				0,
+				store.CaptureDepartures(store.RuntimeConfig).Nodes.Count,
+				"An exported departure is not exported again.");
 
-			MetricsDepartureCapture second = store.CaptureDepartures(config);
-			Assert.AreEqual(1, second.Nodes.Count);
-			Assert.AreEqual(0L, second.Nodes[0].View.Opened);
-			Assert.AreEqual(1L, second.Nodes[0].View.Closed);
-			Assert.IsNotNull(
-				second.Nodes[0].File,
-				"Late canonical values must retain their cumulative file payload.");
-
-			store.AcknowledgeDepartures(second.Token);
-			Assert.AreEqual(0, store.CaptureDepartures(config).Nodes.Count);
-
-			collector.AddOpened();
-			MetricsDepartureCapture third = store.CaptureDepartures(config);
-			Assert.AreEqual(1L, third.Nodes.Single().View.Opened);
-			store.AcknowledgeDepartures(third.Token);
-			Assert.AreEqual(0, store.CaptureDepartures(config).Nodes.Count);
-
-			collector.AddClosed();
-			MetricsDepartureCapture fourth = store.CaptureDepartures(config);
-			Assert.AreEqual(0L, fourth.Nodes.Single().View.Opened);
-			Assert.AreEqual(1L, fourth.Nodes.Single().View.Closed);
+			// The final copy stays as the seed of a rejoin (Q3).
+			NodeMetrics rejoined = store.GetOrAddNode("N1");
+			rejoined.AddOpened();
+			Assert.AreEqual(2L, store.Read().Nodes["N1"].Opened);
 		}
 
 		[TestMethod]
 		public void MetricsStoreCapsDepartedNamesAndSignalsTruncation()
 		{
 			MetricsPolicy policy = new();
-			MetricsRuntimeConfig config = new(policy);
 			MetricsStore store = new(policy);
-			MetricsNodeNameState firstState = null;
 
 			for (int i = 0; i < 257; i++)
 			{
-				MetricsNodeCollector collector = new(config);
-				collector.AddOpened();
-				MetricsNodeNameState state = new();
-				firstState ??= state;
 				AddDeparture(
 					store,
-					config,
-					state,
 					"N" + i,
 					"127.0.0.1",
 					3000,
 					0,
-					collector,
+					metrics => metrics.AddOpened(),
 					MetricsNodeFile.Empty);
 			}
 
-			MetricsDepartureCapture capture = store.CaptureDepartures(config);
+			MetricsDepartureCapture capture = store.CaptureDepartures(store.RuntimeConfig);
 			Assert.AreEqual(256, capture.Nodes.Count);
 			Assert.IsTrue(capture.PossiblyTruncated);
 
 			store.AcknowledgeDepartures(capture.Token);
-			MetricsDepartureCapture after = store.CaptureDepartures(config);
+			MetricsDepartureCapture after = store.CaptureDepartures(store.RuntimeConfig);
 			Assert.IsFalse(after.PossiblyTruncated);
 
-			MetricsNodeCollector replacement = new(config);
-			replacement.AddOpened();
 			AddDeparture(
 				store,
-				config,
-				new MetricsNodeNameState(),
 				"N257",
 				"127.0.0.1",
 				3000,
 				0,
-				replacement,
+				metrics => metrics.AddOpened(),
 				MetricsNodeFile.Empty);
 			MetricsDepartureCapture recovered =
-				store.CaptureDepartures(config);
+				store.CaptureDepartures(store.RuntimeConfig);
 			Assert.IsTrue(recovered.Nodes.Any(node => node.Name == "N257"));
-			Assert.IsNotNull(firstState);
-			Assert.AreEqual(
-				1L,
-				firstState.Read("N0", config).Opened,
-				"Acknowledgement must release retention capacity, not cumulative name state.");
+
+			// An exported entry stays as a seed until the map needs the space. The newest
+			// one is still there.
+			store.GetOrAddNode("N255").AddOpened();
+			Assert.AreEqual(2L, store.Read().Nodes["N255"].Opened);
 		}
 
 		[TestMethod]
 		public void MetricsStoreAggregatesRepeatedDepartureNames()
 		{
 			MetricsPolicy policy = new();
-			MetricsRuntimeConfig config = new(policy);
 			MetricsStore store = new(policy);
-			MetricsNodeNameState state = new();
 
 			for (int i = 0; i < 257; i++)
 			{
-				MetricsNodeCollector collector = new(config);
-				collector.AddOpened();
 				AddDeparture(
 					store,
-					config,
-					state,
 					"N1",
 					"127.0.0.1",
 					3000,
 					0,
-					collector,
+					metrics => metrics.AddOpened(),
 					MetricsNodeFile.Empty);
 			}
 
-			MetricsDepartureCapture capture = store.CaptureDepartures(config);
+			MetricsDepartureCapture capture = store.CaptureDepartures(store.RuntimeConfig);
 			Assert.AreEqual(1, capture.Nodes.Count);
 			Assert.AreEqual(257L, capture.Nodes.Single().View.Opened);
 			Assert.IsFalse(capture.PossiblyTruncated);
 
 			store.AcknowledgeDepartures(capture.Token);
-			MetricsDepartureCapture after = store.CaptureDepartures(config);
+			MetricsDepartureCapture after = store.CaptureDepartures(store.RuntimeConfig);
 			Assert.AreEqual(0, after.Nodes.Count);
 			Assert.IsFalse(after.PossiblyTruncated);
 		}
 
 		[TestMethod]
-		public void MetricsStoreRejoinHidesDepartureAndRejectsStaleWatermark()
+		public void MetricsStoreRejoinHidesDepartureAndRejectsStaleToken()
 		{
 			MetricsPolicy policy = new();
-			MetricsRuntimeConfig config = new(policy);
 			MetricsStore store = new(policy);
-			MetricsNodeNameState state = new();
-			MetricsNodeCollector firstCollector = new(config);
-			firstCollector.AddOpened();
 			AddDeparture(
 				store,
-				config,
-				state,
 				"N1",
 				"127.0.0.1",
 				3000,
 				0,
-				firstCollector,
+				metrics => metrics.AddOpened(),
 				MetricsNodeFile.Empty);
 			MetricsDepartureCapture departed =
-				store.CaptureDepartures(config);
+				store.CaptureDepartures(store.RuntimeConfig);
 
-			MetricsNodeCollector secondCollector = new(config);
-			secondCollector.AddOpened();
-			MetricsNodeGeneration second = AddDeparture(
-				store,
-				config,
-				state,
-				"N1",
-				"127.0.0.2",
-				3000,
-				0,
-				secondCollector,
-				MetricsNodeFile.Empty);
-			state.Admit(second);
+			NodeMetrics second = store.GetOrAddNode("N1");
+			second.AddOpened();
 			store.AcknowledgeDepartures(departed.Token);
 
 			Assert.AreEqual(
 				0,
-				store.CaptureDepartures(config).Nodes.Count,
-				"An active same-name generation must hide departed output.");
-			Assert.AreEqual(2L, state.Read("N1", config).Opened);
+				store.CaptureDepartures(store.RuntimeConfig).Nodes.Count,
+				"An active node of the same name hides the departed output.");
+			Assert.AreEqual(2L, store.Read().Nodes["N1"].Opened);
 
-			state.Depart(second);
-			store.RecordNodeDeparture(
-				"N1",
-				"127.0.0.2",
-				3000,
-				0,
-				state,
-				MetricsNodeFile.Empty);
+			store.RetireNode("N1", "127.0.0.2", 3000, 0, MetricsNodeFile.Empty);
 			store.AcknowledgeDepartures(departed.Token);
 
 			MetricsDepartureCapture repeated =
-				store.CaptureDepartures(config);
+				store.CaptureDepartures(store.RuntimeConfig);
 			Assert.AreEqual(1, repeated.Nodes.Count);
 			Assert.AreEqual(2L, repeated.Nodes.Single().View.Opened);
 		}
@@ -2441,33 +2372,21 @@ namespace Aerospike.Test
 				LatencyShift = 1,
 				LatencyUnit = MetricsLatencyUnit.Milliseconds
 			};
-			MetricsRuntimeConfig original = new(
-				originalPolicy,
-				3,
-				new MetricsHistogramShape(
-					2,
-					MetricsLatencyUnit.Microseconds,
-					4,
-					1));
-			MetricsNodeCollector collector = new(original);
-			MetricsNamespaceCollector ns = collector.GetNamespace(
-				"test",
-				original.Shape);
-			ns.AddFailure(MetricsFailure.Error);
-			ns.AddLatency(
-				Latency.LatencyType.READ,
-				5_000_000,
-				original.Shape);
 			MetricsStore store = new(originalPolicy);
 			AddDeparture(
 				store,
-				original,
-				new MetricsNodeNameState(),
 				"N1",
 				"127.0.0.1",
 				3000,
 				0,
-				collector,
+				metrics =>
+				{
+					metrics.AddFailure("test", MetricsFailure.Error);
+					metrics.AddLatencyNanoseconds(
+						"test",
+						Latency.LatencyType.READ,
+						5_000_000);
+				},
 				MetricsNodeFile.Empty);
 
 			MetricsPolicy replacementPolicy = new(originalPolicy)
@@ -2490,54 +2409,34 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsDepartureRepeatedNameSumsFileCounts()
+		public void MetricsDepartureRepeatedNameKeepsFileCountsOfLatestDeparture()
 		{
-			MetricsPolicy oldPolicy = new()
-			{
-				LatencyColumns = 3,
-				LatencyShift = 1
-			};
-			MetricsPolicy currentPolicy = new()
-			{
-				LatencyColumns = 5,
-				LatencyShift = 2
-			};
-			MetricsRuntimeConfig oldConfig = new(oldPolicy);
-			MetricsRuntimeConfig currentConfig = new(currentPolicy);
-			MetricsNodeCollector oldCollector = new(oldConfig);
-			MetricsNodeCollector currentCollector = new(currentConfig);
-			oldCollector.AddOpened();
-			currentCollector.AddOpened();
-			MetricsStore store = new(currentPolicy);
-			MetricsNodeNameState state = new();
+			MetricsStore store = new(new MetricsPolicy());
 
 			AddDeparture(
 				store,
-				oldConfig,
-				state,
 				"N1",
 				"127.0.0.1",
 				3000,
 				0,
-				oldCollector,
+				metrics => metrics.AddOpened(),
 				CreateFileNode(2, 1));
 			AddDeparture(
 				store,
-				currentConfig,
-				state,
 				"N1",
 				"127.0.0.2",
 				3000,
 				0,
-				currentCollector,
+				metrics => metrics.AddOpened(),
 				CreateFileNode(3, 2));
 
-			MetricsNodeFile file =
-				store.CaptureDepartures(
-					currentConfig).Nodes.Single().File;
-
-			Assert.AreEqual(5L, file.Namespaces["test"].Errors);
-			Assert.AreEqual(3, file.SyncConnections.opened);
+			// The always-on node counters restart when a node rejoins (7.6 rule 6), so the
+			// file fields are those of the latest node. The store counts continue.
+			MetricsDepartedNodeCapture departed =
+				store.CaptureDepartures(store.RuntimeConfig).Nodes.Single();
+			Assert.AreEqual(3L, departed.File.Namespaces["test"].Errors);
+			Assert.AreEqual(2, departed.File.SyncConnections.opened);
+			Assert.AreEqual(2L, departed.View.Opened);
 		}
 
 		[TestMethod]

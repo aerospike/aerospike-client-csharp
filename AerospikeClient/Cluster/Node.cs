@@ -60,15 +60,11 @@ namespace Aerospike.Client
 		private byte[] sessionToken;
 		private DateTime? sessionExpiration;
 		internal volatile Dictionary<string, int> racks;
-		private volatile NodeMetricsSlot metricsSlot;
-		private MetricsNodeDeparture metricsDeparture;
-		private int metricsDepartureTransferred;
-		private ConnectionMetricsHandle admissionMetrics;
-		private readonly object admissionMetricsLock = new();
-		private List<(ConnectionMetricsHandle Handle, string Namespace)>
-			pendingConnectionMetrics;
-		private int admissionState;
-		private int wasAdmitted;
+		// The metrics of this node name, once the node is admitted. Before that, the node writes
+		// to a private object that admission merges into the metrics of the name.
+		private volatile NodeMetrics metrics;
+		private NodeMetrics privateMetrics;
+		private int metricsRetired;
 		protected bool metricsEnabled;
 		private readonly Pool<Connection>[] connectionPools;
 		protected uint connectionIter;
@@ -76,10 +72,9 @@ namespace Aerospike.Client
 		protected internal int connsClosed;
 		private volatile int errorRateCount;
 		private volatile int nodeMaxErrorRate;
-		private volatile MetricsNodeGeneration metricsGeneration;
 
 		// Always-on counters. They do not depend on the metrics state, the sampler or the command origin.
-		// Dispose leaves them readable, because the departure capture reads them after Close().
+		// Close and Dispose leave them readable, because the departure capture reads them after Close().
 		private readonly Counter errorCounter = new();
 		private readonly Counter timeoutCounter = new();
 		private readonly Counter keyBusyCounter = new();
@@ -121,13 +116,14 @@ namespace Aerospike.Client
 			this.sessionToken = nv.sessionToken;
 			this.sessionExpiration = nv.sessionExpiration;
 			this.features = nv.features;
-			this.admissionMetrics = nv.connectionMetrics;
 			this.rebalanceChanged = cluster.rackAware;
 			this.racks = cluster.rackAware ? new Dictionary<string, int>() : null;
 			this.errorRateCount = 0;
 			this.nodeMaxErrorRate = cluster.maxErrorRate;
 			this.serverVersion = nv.serverVersion;
-			this.metricsGeneration = cluster.RegisterMetricsNode(this);
+			this.privateMetrics = cluster.CreatePrivateMetrics();
+			this.metricsEnabled = privateMetrics != null;
+			nv.connectionMetrics.Complete(this, null);
 
 			connectionPools = new Pool<Connection>[cluster.connPoolsPerNode];
 			int min = cluster.minConnsPerNode / cluster.connPoolsPerNode;
@@ -1468,10 +1464,7 @@ namespace Aerospike.Client
 			try
 			{
 				Connection conn;
-				using NodeMetricsLease metricsLease = AcquireMetrics();
-				NodeMetrics nodeMetrics = metricsLease.Metrics;
-
-				if (cluster.MetricsOperationalEnabled && nodeMetrics != null)
+				if (cluster.MetricsOperationalEnabled && GetMetrics() != null)
 				{
 					conn = cluster.UseTls() ?
 					new TlsConnection(
@@ -1542,7 +1535,7 @@ namespace Aerospike.Client
 
 			conn.pool.DecrTotal();
 			Interlocked.Increment(ref connsClosed);
-			RecordConnectionClosedIfAdmitted();
+			RecordConnectionClosed();
 			conn.Close();
 			return true;
 		}
@@ -1564,16 +1557,13 @@ namespace Aerospike.Client
 			conn.pool.DecrTotal();
 			Interlocked.Increment(ref connsClosed);
 
-			RecordConnectionClosedIfAdmitted();
+			RecordConnectionClosed();
 			conn.Close();
 		}
 
-		private protected void RecordConnectionClosedIfAdmitted()
+		private protected void RecordConnectionClosed()
 		{
-			if (Volatile.Read(ref wasAdmitted) != 0)
-			{
-				cluster.RecordConnectionClosed(this);
-			}
+			cluster.RecordConnectionClosed(this);
 		}
 
 		public virtual void BalanceConnections()
@@ -1640,114 +1630,65 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
-		/// Move this node to the store of a new metrics session. The caller holds the
-		/// cluster metrics lock.
+		/// Attach metrics to this node. The metrics of the node name come from the current
+		/// session, or from a new object when no session exists.
 		/// </summary>
-		internal void BindMetricsStore(MetricsStore target)
-		{
-			if (!ReferenceEquals(metricsGeneration.Store, target))
-			{
-				metricsGeneration = target.RegisterNode(this);
-			}
-		}
-
 		public void EnableMetrics(MetricsPolicy policy)
 		{
-			ReplaceMetrics(
-				metricsGeneration.Store.CreateNodeMetrics(this, policy));
+			MetricsStore store = cluster.MetricsStore;
+			BindMetrics(store != null && !store.Frozen
+				? store.GetOrAddNode(name)
+				: new NodeMetrics(policy));
 		}
 
 		internal void ReshapeMetrics(MetricsPolicy policy)
 		{
-			using NodeMetricsLease lease = AcquireMetrics();
-			lease.Metrics?.Reshape(policy);
+			GetMetrics()?.Reshape(policy);
 		}
 
 		public NodeMetrics GetMetrics()
 		{
-			return metricsSlot?.Metrics;
+			return metrics ?? Volatile.Read(ref privateMetrics);
 		}
 
 		public void DisableMetrics()
 		{
-			ReplaceMetrics(null);
+			Interlocked.Exchange(ref privateMetrics, null);
+			BindMetrics(null);
 		}
 
-		internal void ReplaceMetrics(NodeMetrics replacement)
+		internal void BindMetrics(NodeMetrics bound)
 		{
-			NodeMetricsSlot replacementSlot =
-				replacement == null ? null : new NodeMetricsSlot(replacement);
-			NodeMetricsSlot previous =
-				Interlocked.Exchange(ref metricsSlot, replacementSlot);
-			this.metricsEnabled = replacement != null;
-
-			if (previous != null &&
-				!ReferenceEquals(previous.Metrics, replacement))
-			{
-				previous.RetireAndCapture(metrics =>
-				{
-					metricsGeneration.DetachMetrics(
-						metrics,
-						metricsGeneration.Store.RuntimeConfig);
-					return true;
-				});
-			}
-			if (replacement != null &&
-				(previous == null ||
-					!ReferenceEquals(previous.Metrics, replacement)))
-			{
-				metricsGeneration.InstallMetrics(replacement);
-			}
+			metrics = bound;
+			metricsEnabled = bound != null || Volatile.Read(ref privateMetrics) != null;
 		}
 
-		internal NodeMetricsLease AcquireMetrics()
+		/// <summary>
+		/// Move the private metrics out of the node. Admission and <c>Close()</c> both call
+		/// this, and only one of them gets the object.
+		/// </summary>
+		internal NodeMetrics TakePrivateMetrics()
 		{
-			return metricsSlot?.Acquire() ?? default;
+			return Interlocked.Exchange(ref privateMetrics, null);
 		}
 
-		internal T DetachMetricsAndCapture<T>(Func<NodeMetrics, T> capture)
+		/// <summary>
+		/// True the first time it is called. A removed node is not listed as a live node again.
+		/// </summary>
+		internal bool TryMarkMetricsRetired()
 		{
-			NodeMetricsSlot slot =
-				Interlocked.Exchange(ref metricsSlot, null);
-			metricsEnabled = false;
-			return slot == null
-				? default
-				: slot.RetireAndCapture(metrics =>
-				{
-					T result = capture(metrics);
-					metricsGeneration.DetachMetrics(
-						metrics,
-						metricsGeneration.Store.RuntimeConfig);
-					return result;
-				});
+			return Interlocked.CompareExchange(ref metricsRetired, 1, 0) == 0;
 		}
 
-		internal MetricsNodeDeparture MetricsDeparture =>
-			Volatile.Read(ref metricsDeparture);
-
-		internal bool MetricsWasAdmitted =>
-			Volatile.Read(ref wasAdmitted) != 0;
-
-		internal void InstallMetricsDeparture(MetricsNodeDeparture departure)
+		/// <summary>
+		/// Admission to a new metrics session clears the mark of an earlier session.
+		/// </summary>
+		internal void ClearMetricsRetired()
 		{
-			Volatile.Write(ref metricsDeparture, departure);
+			Volatile.Write(ref metricsRetired, 0);
 		}
 
-		internal bool TryBeginMetricsDepartureTransfer()
-		{
-			return Interlocked.CompareExchange(
-				ref metricsDepartureTransferred,
-				1,
-				0) == 0;
-		}
-
-		internal bool MetricsDepartureTransferred =>
-			Volatile.Read(ref metricsDepartureTransferred) != 0;
-
-		internal void ResetMetricsDepartureTransfer()
-		{
-			Volatile.Write(ref metricsDepartureTransferred, 0);
-		}
+		internal bool MetricsRetired => Volatile.Read(ref metricsRetired) != 0;
 
 		/// <summary>
 		/// Add elapsed time in milliseconds to latency buckets corresponding to latency type.
@@ -1757,8 +1698,7 @@ namespace Aerospike.Client
 		/// <param name="elapsedMs">elapsed time in milliseconds</param>
 		public void AddLatency(string ns, LatencyType type, double elapsedMs)
 		{
-			using NodeMetricsLease lease = AcquireMetrics();
-			lease.Metrics?.AddLatency(ns, type, elapsedMs);
+			GetMetrics()?.AddLatency(ns, type, elapsedMs);
 		}
 
 		public void IncrErrorRate()
@@ -1855,8 +1795,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddBytesOut(string ns, long count)
 		{
-			using NodeMetricsLease lease = AcquireMetrics();
-			lease.Metrics?.BytesOutCounter?.Increment(ns, count);
+			GetMetrics()?.AddBytesOut(ns, count);
 		}
 
 		/// <summary>
@@ -1864,8 +1803,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddBytesIn(string ns, long count)
 		{
-			using NodeMetricsLease lease = AcquireMetrics();
-			lease.Metrics?.BytesInCounter?.Increment(ns, count);
+			GetMetrics()?.AddBytesIn(ns, count);
 		}
 
 		/// <summary>
@@ -1906,8 +1844,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesInTotal()
 		{
-			using NodeMetricsLease lease = AcquireMetrics();
-			Counter counter = lease.Metrics?.BytesInCounter;
+			Counter counter = GetMetrics()?.BytesInCounter;
 			return counter == null ? 0 : counter.GetTotal();
 		}
 
@@ -1916,8 +1853,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesInByNS(string ns)
 		{
-			using NodeMetricsLease lease = AcquireMetrics();
-			Counter counter = lease.Metrics?.BytesInCounter;
+			Counter counter = GetMetrics()?.BytesInCounter;
 			return counter == null ? 0 : counter.GetCountByNS(ns);
 		}
 
@@ -1926,8 +1862,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesOutTotal()
 		{
-			using NodeMetricsLease lease = AcquireMetrics();
-			Counter counter = lease.Metrics?.BytesOutCounter;
+			Counter counter = GetMetrics()?.BytesOutCounter;
 			return counter == null ? 0 : counter.GetTotal();
 		}
 
@@ -1936,8 +1871,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesOutByNS(string ns)
 		{
-			using NodeMetricsLease lease = AcquireMetrics();
-			Counter counter = lease.Metrics?.BytesOutCounter;
+			Counter counter = GetMetrics()?.BytesOutCounter;
 			return counter == null ? 0 : counter.GetCountByNS(ns);
 		}
 
@@ -2011,73 +1945,11 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal void CompleteAdmissionMetrics()
-		{
-			if (Interlocked.CompareExchange(ref admissionState, 1, 0) == 0)
-			{
-				Volatile.Write(ref wasAdmitted, 1);
-				admissionMetrics.Complete(this, null);
-				CompletePendingConnectionMetrics(true);
-			}
-		}
-
-		internal void CancelAdmissionMetrics()
-		{
-			if (Interlocked.CompareExchange(ref admissionState, 2, 0) == 0)
-			{
-				admissionMetrics.Cancel();
-				CompletePendingConnectionMetrics(false);
-			}
-		}
-
 		internal void CompleteConnectionMetrics(
 			ConnectionMetricsHandle handle,
 			string ns)
 		{
-			lock (admissionMetricsLock)
-			{
-				int state = Volatile.Read(ref admissionState);
-
-				if (state == 0)
-				{
-					pendingConnectionMetrics ??= [];
-					pendingConnectionMetrics.Add((handle, ns));
-					return;
-				}
-				if (state == 1)
-				{
-					handle.Complete(this, ns);
-				}
-				else
-				{
-					handle.Cancel();
-				}
-			}
-		}
-
-		private void CompletePendingConnectionMetrics(bool admitted)
-		{
-			lock (admissionMetricsLock)
-			{
-				if (pendingConnectionMetrics == null)
-				{
-					return;
-				}
-
-				foreach ((ConnectionMetricsHandle handle, string ns) in
-					pendingConnectionMetrics)
-				{
-					if (admitted)
-					{
-						handle.Complete(this, ns);
-					}
-					else
-					{
-						handle.Cancel();
-					}
-				}
-				pendingConnectionMetrics = null;
-			}
+			handle.Complete(this, ns);
 		}
 
 		/// <summary>
@@ -2166,29 +2038,14 @@ namespace Aerospike.Client
 		/// </summary>
 		public void Close()
 		{
-			CloseForDeparture();
-			DisposeAfterDeparture();
-		}
-
-		internal void CloseForDeparture()
-		{
-			int previous = Interlocked.Exchange(ref admissionState, 2);
-
-			if (previous == 0)
-			{
-				admissionMetrics.Cancel();
-				CompletePendingConnectionMetrics(false);
-			}
-			else if (previous == 1)
-			{
-				Volatile.Write(ref wasAdmitted, 1);
-			}
 			active = false;
 			CloseConnections();
-		}
 
-		internal void DisposeAfterDeparture()
-		{
+			// A node that closes before admission hands its connection failures to the
+			// validation counters. Admission takes the same object, so only one of them
+			// gets it.
+			NodeMetrics discarded = TakePrivateMetrics();
+			discarded?.Store?.AddDiscardedNodeFailures(discarded);
 			Dispose();
 		}
 
@@ -2199,7 +2056,7 @@ namespace Aerospike.Client
 			if (conn != null && !conn.IsClosed())
 			{
 				Interlocked.Increment(ref connsClosed);
-				RecordConnectionClosedIfAdmitted();
+				RecordConnectionClosed();
 				conn.Close();
 			}
 
@@ -2211,7 +2068,7 @@ namespace Aerospike.Client
 				{
 					pool.DecrTotal();
 					Interlocked.Increment(ref connsClosed);
-					RecordConnectionClosedIfAdmitted();
+					RecordConnectionClosed();
 					conn.Close();
 				}
 			}
@@ -2241,22 +2098,10 @@ namespace Aerospike.Client
 
 		protected virtual void Dispose(bool disposing)
 		{
+			// The metrics and the always-on counters stay readable after Dispose: the departure
+			// copy reads them after Close().
 			if (!disposedValue)
 			{
-				if (disposing)
-				{
-					NodeMetricsSlot slot =
-						Interlocked.Exchange(ref metricsSlot, null);
-					metricsEnabled = false;
-					slot?.RetireAndCapture(metrics =>
-					{
-						metricsGeneration.DetachMetrics(
-							metrics,
-							metricsGeneration.Store.RuntimeConfig);
-						return true;
-					});
-				}
-
 				disposedValue = true;
 			}
 		}

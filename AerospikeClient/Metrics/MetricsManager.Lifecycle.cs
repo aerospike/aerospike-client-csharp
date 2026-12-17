@@ -131,19 +131,10 @@ namespace Aerospike.Client
 			// earlier session holds that session's frozen store and cannot write here.
 			MetricsStore candidateStore = CreateStore(policy);
 			Node[] nodeArray = cluster.Nodes;
-			NodeMetrics[] candidateNodeMetrics =
-				new NodeMetrics[nodeArray.Length];
 			MetricsPublication candidatePublication;
 
 			try
 			{
-				for (int i = 0; i < nodeArray.Length; i++)
-				{
-					candidateNodeMetrics[i] =
-						candidateStore.CreateNodeMetrics(
-							nodeArray[i],
-							policy);
-				}
 				candidatePublication = publish
 					? PreparePublication(
 						cluster,
@@ -156,7 +147,6 @@ namespace Aerospike.Client
 			}
 			catch
 			{
-				DisposeNodeMetrics(candidateNodeMetrics);
 				AbortDelivery(cluster, deliveryCandidate, true);
 				throw;
 			}
@@ -178,7 +168,6 @@ namespace Aerospike.Client
 				{
 					failures.Add(cleanupException);
 				}
-				DisposeNodeMetrics(candidateNodeMetrics);
 				AbortDelivery(cluster, deliveryCandidate, true);
 				throw failures.Count == 1
 					? enableException
@@ -190,15 +179,7 @@ namespace Aerospike.Client
 			// Memory commit: nothing below can fail.
 			foreach (Node node in nodeArray)
 			{
-				node.BindMetricsStore(candidateStore);
-				if (node.Active && node.MetricsWasAdmitted)
-				{
-					candidateStore.AdmitNode(node);
-				}
-			}
-			for (int i = 0; i < nodeArray.Length; i++)
-			{
-				nodeArray[i].ReplaceMetrics(candidateNodeMetrics[i]);
+				candidateStore.AdmitNode(node);
 			}
 			cluster.metricsListener = listener;
 			cluster.MetricsPolicy = policy;
@@ -254,21 +235,8 @@ namespace Aerospike.Client
 				throw;
 			}
 
-			foreach (Node node in cluster.Nodes)
-			{
-				if (!node.Active)
-				{
-					TransferNodeDeparture(cluster, node);
-				}
-			}
+			RetireInactiveNodes(cluster);
 			currentStore.Freeze();
-			foreach (Node node in cluster.Nodes)
-			{
-				if (node.Active)
-				{
-					node.DetachMetricsAndCapture(_ => true);
-				}
-			}
 			MetricsSnapshot finalSnapshot = BuildSnapshot(
 				cluster,
 				true,
@@ -301,29 +269,11 @@ namespace Aerospike.Client
 			MetricsStore currentStore = store;
 			deliveryCandidate ??=
 				PrepareDelivery(cluster, policy, previousPolicy);
-			Node[] nodeArray = cluster.Nodes;
-			NodeMetrics[] nodeMetrics = new NodeMetrics[nodeArray.Length];
-			Histograms[] candidateHistograms =
-				new Histograms[nodeArray.Length];
-			bool shapeChanged =
-				previousPolicy == null ||
-				previousPolicy.LatencyColumns != policy.LatencyColumns ||
-				previousPolicy.LatencyShift != policy.LatencyShift ||
-				previousPolicy.LatencyUnit != policy.LatencyUnit;
 			MetricsRuntimeConfig replacement;
 			MetricsPublication candidatePublication;
 
 			try
 			{
-				for (int i = 0; i < nodeArray.Length; i++)
-				{
-					nodeMetrics[i] = nodeArray[i].GetMetrics();
-					if (shapeChanged && nodeMetrics[i] != null)
-					{
-						candidateHistograms[i] =
-							NodeMetrics.CreateHistograms(policy);
-					}
-				}
 				replacement = currentStore.CreateConfig(policy);
 				candidatePublication = PreparePublication(
 					cluster,
@@ -335,7 +285,6 @@ namespace Aerospike.Client
 			}
 			catch
 			{
-				DisposeHistograms(candidateHistograms);
 				AbortDelivery(cluster, deliveryCandidate, false);
 				throw;
 			}
@@ -359,7 +308,6 @@ namespace Aerospike.Client
 				{
 					failures.Add(cleanupException);
 				}
-				DisposeHistograms(candidateHistograms);
 				try
 				{
 					previousListener?.OnEnable(cluster, previousPolicy);
@@ -382,15 +330,6 @@ namespace Aerospike.Client
 
 			// Memory commit: nothing below can fail.
 			currentStore.Reshape(replacement);
-			for (int i = 0; i < nodeMetrics.Length; i++)
-			{
-				if (shapeChanged && nodeMetrics[i] != null)
-				{
-					// Do not dispose the previous map: an in-flight command may still record into it.
-					nodeMetrics[i].ReplaceHistograms(candidateHistograms[i]);
-					candidateHistograms[i] = null;
-				}
-			}
 			cluster.metricsListener = listener;
 			cluster.MetricsPolicy = policy;
 			Publish(candidatePublication);
@@ -433,22 +372,6 @@ namespace Aerospike.Client
 			if (candidate != null)
 			{
 				publication = candidate;
-			}
-		}
-
-		private static void DisposeHistograms(Histograms[] histograms)
-		{
-			foreach (Histograms histogram in histograms)
-			{
-				histogram?.Dispose();
-			}
-		}
-
-		private static void DisposeNodeMetrics(NodeMetrics[] metrics)
-		{
-			foreach (NodeMetrics item in metrics)
-			{
-				item?.Dispose();
 			}
 		}
 	}
