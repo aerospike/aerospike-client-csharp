@@ -335,7 +335,6 @@ namespace Aerospike.Client
 	}
 
 	internal sealed record MetricsStoreSnapshot(
-		long SessionId,
 		DateTimeOffset StartedAt,
 		long ConfigGeneration,
 		long ShapeGeneration,

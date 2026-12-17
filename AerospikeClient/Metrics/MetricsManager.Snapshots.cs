@@ -454,7 +454,7 @@ namespace Aerospike.Client
 				long memoryBytes = 0;
 				long fileMemoryBytes = 0;
 
-				if (current.Store.AcceptsWrites ||
+				if (!current.Store.Frozen ||
 					ReferenceEquals(
 						processSampler,
 						ReporterProcessSampler))

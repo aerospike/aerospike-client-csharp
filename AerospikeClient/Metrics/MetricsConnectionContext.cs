@@ -33,7 +33,6 @@ namespace Aerospike.Client
 		private readonly MetricsStore store;
 		private readonly MetricsRuntimeConfig runtimeConfig;
 		private readonly long startTimestamp;
-		private readonly long sessionId;
 		private readonly ConnectionMetricsOrigin origin;
 		private readonly Node node;
 		private int state;
@@ -55,16 +54,13 @@ namespace Aerospike.Client
 			this.store = store;
 			this.runtimeConfig = runtimeConfig;
 			this.startTimestamp = startTimestamp;
-			sessionId = store.SessionId;
 			this.origin = origin;
 			this.node = node;
 		}
 
 		internal void Complete(Node completedNode, string ns)
 		{
-			using MetricsWritePermit permit = store.AcquireWrite(sessionId);
-
-			if (permit.Acquired &&
+			if (!store.Frozen &&
 				TrySetTerminal(Succeeded))
 			{
 				Node target = node ?? completedNode;
@@ -79,9 +75,7 @@ namespace Aerospike.Client
 
 		internal void Fail(ConnectionFailurePhase phase)
 		{
-			using MetricsWritePermit permit = store.AcquireWrite(sessionId);
-
-			if (permit.Acquired && TrySetTerminal(Failed))
+			if (!store.Frozen && TrySetTerminal(Failed))
 			{
 				if (runtimeConfig.OperationalEnabled)
 				{
@@ -93,9 +87,7 @@ namespace Aerospike.Client
 
 		internal void FailPhase(ConnectionFailurePhase phase)
 		{
-			using MetricsWritePermit permit = store.AcquireWrite(sessionId);
-
-			if (permit.Acquired &&
+			if (!store.Frozen &&
 				(Volatile.Read(ref state) & TerminalMask) == 0)
 			{
 				RecordPhase(phase);
@@ -253,9 +245,7 @@ namespace Aerospike.Client
 
 		internal void Enqueue()
 		{
-			using MetricsWritePermit permit = store.AcquireWrite();
-
-			if (permit.Acquired &&
+			if (!store.Frozen &&
 				Interlocked.CompareExchange(ref state, 1, 0) == 0)
 			{
 				store.AddCapturedRecoverEnqueuedAdmitted();
@@ -264,9 +254,7 @@ namespace Aerospike.Client
 
 		internal void Complete()
 		{
-			using MetricsWritePermit permit = store.AcquireWrite();
-
-			if (permit.Acquired &&
+			if (!store.Frozen &&
 				Interlocked.CompareExchange(ref state, 2, 1) == 1)
 			{
 				store.AddCapturedRecoverCompletedAdmitted();
@@ -275,9 +263,7 @@ namespace Aerospike.Client
 
 		internal void Abort()
 		{
-			using MetricsWritePermit permit = store.AcquireWrite();
-
-			if (permit.Acquired)
+			if (!store.Frozen)
 			{
 				while (true)
 				{

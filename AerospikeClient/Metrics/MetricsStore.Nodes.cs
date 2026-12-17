@@ -26,14 +26,17 @@ namespace Aerospike.Client
 				node,
 				key =>
 				{
-					MetricsNodeGeneration created = new(
-						this,
-						key.Name,
-						current);
-					nodeNames.GetOrAdd(
-						created.Name,
-						name => new MetricsNodeNameState()).Add(created);
-					return created;
+					lock (createLock)
+					{
+						MetricsNodeGeneration created = new(
+							this,
+							key.Name,
+							current);
+						nodeNames.GetOrAdd(
+							created.Name,
+							name => new MetricsNodeNameState()).Add(created);
+						return created;
+					}
 				});
 			generation.Collector.EnsureShape(current.Shape);
 			return generation;

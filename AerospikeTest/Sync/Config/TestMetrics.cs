@@ -525,84 +525,6 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsPolicyUpdateRollbackRestoresBucketsForward()
-		{
-			client.DisableMetrics();
-			Node node = client.Cluster.Nodes[0];
-			MetricsPolicy policy = CreateInternalPolicy();
-			policy.LatencyColumns = 4;
-			MetricsStore store = new(
-				policy,
-				new TestMetricsClock(),
-				new TestMetricsRandom());
-			store.AddLatency(
-				node,
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				1_000_000);
-			store.AddFailure(node, SuiteHelpers.ns, MetricsFailure.Error);
-			store.CompleteTend(store.StartTend(), 0);
-			MetricsRuntimeConfig previous = store.RuntimeConfig;
-			IReadOnlyList<object> identities = MetricsTestState.Identities(store);
-			MetricsStoreSnapshot before = store.Read();
-			MetricsPolicy reshaped = new(policy) { LatencyColumns = 5 };
-
-			// Preparation alone publishes nothing.
-			store.PreparePolicyUpdate(reshaped);
-			MetricsTestState.AssertSameIdentities(
-				identities,
-				MetricsTestState.Identities(store));
-
-			MetricsStore.PolicyUpdate update = store.PreparePolicyUpdate(reshaped);
-			store.CommitPolicyUpdate(update);
-			MetricsTestState.AssertShape(store, update.Replacement.Shape);
-			store.AddLatency(
-				node,
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				1_000_000);
-
-			MetricsRuntimeConfig restored = store.RollbackPolicyUpdate(update);
-
-			Assert.AreSame(restored, store.RuntimeConfig);
-			Assert.AreEqual(
-				update.Replacement.PolicyGeneration + 1,
-				restored.PolicyGeneration);
-			Assert.AreEqual(
-				update.Replacement.Shape.Generation + 1,
-				restored.Shape.Generation);
-			Assert.IsTrue(restored.Shape.Matches(previous.Shape));
-			MetricsTestState.AssertShape(store, restored.Shape);
-
-			// A late write that captured the rolled-back shape cannot revert.
-			MetricsNodeGeneration generation = store.RegisterNode(node);
-			generation.Collector.GetNamespace(
-				SuiteHelpers.ns,
-				update.Replacement.Shape).AddLatency(
-					Latency.LatencyType.WRITE,
-					1_000_000,
-					update.Replacement.Shape);
-			MetricsTestState.AssertShape(store, restored.Shape);
-
-			MetricsStoreSnapshot after = store.Read();
-			MetricsNamespaceView beforeNamespace = GetNamespace(before, node);
-			MetricsNamespaceView afterNamespace = GetNamespace(after, node);
-			Assert.AreEqual(beforeNamespace.Errors, afterNamespace.Errors);
-			CollectionAssert.AreEqual(
-				beforeNamespace.Latency[Latency.LatencyType.READ].ToArray(),
-				afterNamespace.Latency[Latency.LatencyType.READ].ToArray());
-			CollectionAssert.AreEqual(
-				new long[] { 1, 0, 0, 0 },
-				afterNamespace.Latency[Latency.LatencyType.WRITE].ToArray());
-			CollectionAssert.AreEqual(
-				before.TendDuration.ToArray(),
-				after.TendDuration.ToArray());
-			Assert.AreSame(
-				restored,
-				store.RollbackPolicyUpdate(update));
-		}
-
-		[TestMethod]
 		public void MetricsConnectionFailurePhasesAreRecordedOnce()
 		{
 			MetricsStore session = new(
@@ -1247,7 +1169,7 @@ namespace Aerospike.Test
 				Latency.LatencyType.READ,
 				true).BeginAttempt();
 
-			store.StartSession();
+			store.Freeze();
 			Assert.IsTrue(attempt.TryFail(
 				node,
 				new AerospikeException(ResultCode.PARAMETER_ERROR),
@@ -1439,61 +1361,101 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsFreezePreservesAlreadyAdmittedWrite()
+		public void MetricsWriteBeforeFreezeIsKeptAndWriteAfterFreezeIsIgnored()
 		{
 			MetricsStore session = new(
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom());
-			MetricsWritePermit permit = session.AcquireWrite();
-			Task freezeTask = null;
 
-			try
-			{
-				Assert.IsTrue(permit.Acquired);
-				freezeTask = Task.Run(session.Freeze);
-				Assert.IsTrue(SpinWait.SpinUntil(
-					() => !session.AcceptsWrites,
-					TimeSpan.FromSeconds(1)));
-				Assert.IsFalse(freezeTask.IsCompleted);
+			session.AddTimeout(true);
+			session.Freeze();
+			session.AddTimeout(true);
 
-				session.AddTimeoutAdmitted(true);
-			}
-			finally
-			{
-				permit.Dispose();
-			}
-
-			Assert.IsTrue(freezeTask.Wait(TimeSpan.FromSeconds(1)));
+			Assert.IsTrue(session.Frozen);
 			Assert.AreEqual(1L, session.Read().ClientTimeouts);
 		}
 
 		[TestMethod]
-		public void MetricsPauseWaitsForAdmittedBegin()
+		public void MetricsReenableStartsNewStoreAndLeavesOldStoreFrozen()
 		{
-			MetricsStore session = new(
-				CreateInternalPolicy(),
-				new TestMetricsClock(),
-				new TestMetricsRandom());
-			MetricsBeginPermit permit = session.AcquireBegin();
-			Task<bool> pauseTask = null;
+			client.DisableMetrics();
+			MetricsPolicy policy = new()
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(1)
+			};
+			Cluster cluster = client.Cluster;
+			Node node = cluster.Nodes[0];
+
+			client.EnableMetrics(policy);
+			MetricsStore first = cluster.MetricsStore;
+			Assert.IsFalse(first.Frozen);
+			MetricsRpcAttempt held = first.BeginCommand(
+				SuiteHelpers.ns,
+				Latency.LatencyType.READ,
+				true).BeginAttempt();
+			held.AddBytes(5, 6);
+			client.DisableMetrics();
+			Assert.IsTrue(first.Frozen);
 
 			try
 			{
-				Assert.IsTrue(permit.Acquired);
-				pauseTask = Task.Run(session.Pause);
-				Assert.IsTrue(SpinWait.SpinUntil(
-					() => !session.CanBegin,
-					TimeSpan.FromSeconds(1)));
-				Assert.IsFalse(pauseTask.IsCompleted);
+				client.EnableMetrics(policy);
+				MetricsStore second = cluster.MetricsStore;
+
+				// A call that holds the first store can never write into the second session.
+				Assert.AreNotSame(first, second);
+				Assert.IsTrue(first.Frozen);
+				Assert.IsFalse(second.Frozen);
+				Assert.IsTrue(held.TrySucceed(node));
+				Assert.IsFalse(second.Read().Nodes.TryGetValue(node.Name, out MetricsNodeView view) &&
+					view.Namespaces.TryGetValue(SuiteHelpers.ns, out MetricsNamespaceView ns) &&
+					(ns.BytesIn != 0 || ns.BytesOut != 0 ||
+						ns.Latency[Latency.LatencyType.READ].Sum() != 0));
 			}
 			finally
 			{
-				permit.Dispose();
+				client.DisableMetrics();
 			}
+		}
 
-			Assert.IsTrue(pauseTask.Result);
-			session.Resume();
+		[TestMethod]
+		public void MetricsCallInsideListenerDisableIsInFinalSnapshot()
+		{
+			client.DisableMetrics();
+			Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "metrics-call-in-disable");
+			client.Put(null, key, new Bin("b", 1));
+			CallInDisableMetricsListener listener = new(client, key);
+			CapturingMetricsExporter finalExport = new();
+			MetricsPolicy policy = new()
+			{
+				Exporter = MetricsExporterMode.Custom,
+				ExportInterval = TimeSpan.FromHours(1),
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(1),
+				Listener = listener
+			};
+			policy.AddExporter(finalExport);
+			client.EnableMetrics(policy);
+
+			try
+			{
+				client.DisableMetrics();
+
+				// No pause step exists: a call made by the listener before the freeze is in the
+				// final export payload and in the frozen store.
+				Assert.AreEqual(1, listener.Calls);
+				Assert.IsNotNull(finalExport.Snapshot);
+				Assert.AreEqual(1L, finalExport.Snapshot.Cluster.CommandCount);
+				Assert.AreEqual(1L, client.GetMetricsSnapshot().Cluster.CommandCount);
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+			}
 		}
 
 		[TestMethod]
@@ -1768,7 +1730,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsReadViewsAreImmutableAndSessionIdentified()
+		public void MetricsReadViewsAreImmutable()
 		{
 			Node node = client.Cluster.Nodes[0];
 			MetricsStore first = new(
@@ -1787,12 +1749,6 @@ namespace Aerospike.Test
 				((IDictionary<string, MetricsNodeView>)view.Nodes).Add("x", view.Nodes[node.Name]));
 			AssertThrows<NotSupportedException>(() =>
 				((IList<long>)ns.Latency[Latency.LatencyType.READ])[0] = 99);
-
-			MetricsStore second = new(
-				CreateInternalPolicy(),
-				new TestMetricsClock(),
-				new TestMetricsRandom());
-			Assert.AreNotEqual(view.SessionId, second.Read().SessionId);
 		}
 
 		[TestMethod]
@@ -3170,6 +3126,42 @@ namespace Aerospike.Test
 			public void OnNodeClose(Node node) { }
 
 			public void OnDisable(Cluster cluster) => DisableCount++;
+		}
+
+		private sealed class CapturingMetricsExporter : IMetricsExporter
+		{
+			internal MetricsSnapshot Snapshot { get; private set; }
+
+			public void Export(MetricsSnapshot snapshot)
+			{
+				Snapshot = snapshot;
+			}
+		}
+
+		private sealed class CallInDisableMetricsListener : IMetricsListener
+		{
+			private readonly IAerospikeClient target;
+			private readonly Key key;
+
+			internal int Calls { get; private set; }
+
+			internal CallInDisableMetricsListener(IAerospikeClient target, Key key)
+			{
+				this.target = target;
+				this.key = key;
+			}
+
+			public void OnEnable(Cluster cluster, MetricsPolicy policy) { }
+
+			public void OnSnapshot(Cluster cluster) { }
+
+			public void OnNodeClose(Node node) { }
+
+			public void OnDisable(Cluster cluster)
+			{
+				target.Get(null, key);
+				Calls++;
+			}
 		}
 
 		private sealed class FailingMetricsListener : IMetricsListener

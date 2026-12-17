@@ -82,7 +82,6 @@ namespace Aerospike.Client
 		private readonly MetricsStore store;
 		private readonly ApiMetricsOperation operation;
 		private readonly long startTimestamp;
-		private readonly long sessionId;
 		private readonly bool sampled;
 		private int completed;
 		private int iteratorOwned;
@@ -97,7 +96,6 @@ namespace Aerospike.Client
 			this.store = store;
 			this.operation = operation;
 			this.sampled = sampled;
-			sessionId = store.SessionId;
 			startTimestamp = sampled && operation != ApiMetricsOperation.CountOnly
 				? store.Clock.GetTimestamp()
 				: 0;
@@ -131,8 +129,7 @@ namespace Aerospike.Client
 			{
 				store.RecordCallSuccess(
 					operation,
-					startTimestamp,
-					sessionId);
+					startTimestamp);
 			}
 		}
 
@@ -411,7 +408,6 @@ namespace Aerospike.Client
 		private readonly LatencyType latencyType;
 		private readonly bool sampled;
 		private readonly long startTimestamp;
-		private readonly long sessionId;
 		private long bytesIn;
 		private long bytesOut;
 		private int terminal;
@@ -430,7 +426,6 @@ namespace Aerospike.Client
 			this.bytesNamespace = bytesNamespace;
 			this.latencyType = latencyType;
 			this.sampled = sampled;
-			sessionId = store?.SessionId ?? 0;
 			startTimestamp = sampled && store != null
 				? store.Clock.GetTimestamp()
 				: 0;
@@ -454,7 +449,7 @@ namespace Aerospike.Client
 
 				if (store != null &&
 					node != null &&
-					store.IsCurrentSession(sessionId))
+					!store.Frozen)
 				{
 					long elapsed = startTimestamp == 0
 						? 0
@@ -467,8 +462,7 @@ namespace Aerospike.Client
 						elapsed,
 						Volatile.Read(ref bytesIn),
 						Volatile.Read(ref bytesOut),
-						sampled,
-						sessionId);
+						sampled);
 				}
 				return true;
 			}
@@ -492,11 +486,6 @@ namespace Aerospike.Client
 				}
 				terminal = 2;
 
-				if (store != null && !store.IsCurrentSession(sessionId))
-				{
-					return true;
-				}
-
 				MetricsFailure failure = Classify(exception);
 
 				if (sampled &&
@@ -509,8 +498,7 @@ namespace Aerospike.Client
 						node,
 						namespaces,
 						failure,
-						clientTimeout,
-						sessionId);
+						clientTimeout);
 				}
 				return true;
 			}
@@ -538,8 +526,7 @@ namespace Aerospike.Client
 					store.RecordBatchRecordFailure(
 						node,
 						ns,
-						failure,
-						sessionId);
+						failure);
 				}
 			}
 		}

@@ -23,9 +23,7 @@ namespace Aerospike.Client
 	{
 		internal long StartTend()
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return long.MinValue;
 			}
@@ -48,9 +46,7 @@ namespace Aerospike.Client
 			out long startTimestamp,
 			out MetricsRuntimeConfig runtimeConfig)
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				startTimestamp = 0;
 				runtimeConfig = null;
@@ -66,15 +62,12 @@ namespace Aerospike.Client
 
 		internal bool TryStartRecover()
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-			return permit.Acquired && config.OperationalEnabled;
+			return !Frozen && config.OperationalEnabled;
 		}
 
 		internal void CompleteConnection(Node node, string ns, long startTimestamp)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				CompleteConnectionAdmitted(node, ns, startTimestamp, config);
 			}
@@ -109,9 +102,7 @@ namespace Aerospike.Client
 
 		internal void CompleteTend(long startTimestamp, int invalidCount)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return;
 			}
@@ -153,9 +144,7 @@ namespace Aerospike.Client
 
 		internal void AddConnectionFailure(ConnectionFailurePhase phase, bool opening)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return;
 			}
@@ -205,9 +194,7 @@ namespace Aerospike.Client
 
 		internal void AddRecoverEnqueued()
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				AddRecoverEnqueuedAdmitted();
 			}
@@ -228,9 +215,7 @@ namespace Aerospike.Client
 
 		internal void AddRecoverCompleted()
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				AddRecoverCompletedAdmitted();
 			}
@@ -251,9 +236,7 @@ namespace Aerospike.Client
 
 		internal void AddRecoverAborted()
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				AddRecoverAbortedAdmitted();
 			}
@@ -274,9 +257,7 @@ namespace Aerospike.Client
 
 		internal void AddImmediateTimeout()
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired && config.OperationalEnabled)
+			if (!Frozen && config.OperationalEnabled)
 			{
 				Interlocked.Increment(ref timeoutImmediate);
 			}
@@ -284,9 +265,7 @@ namespace Aerospike.Client
 
 		internal void AddQueryRecordsQueued(int delta)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				Interlocked.Add(ref queryRecordsQueued, delta);
 			}
@@ -294,9 +273,7 @@ namespace Aerospike.Client
 
 		internal void AddQueryServersConcurrent(int delta)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				Interlocked.Add(ref queryServersConcurrent, delta);
 			}
@@ -304,9 +281,7 @@ namespace Aerospike.Client
 
 		internal void AddQueryAbandoned()
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				Interlocked.Increment(ref queryAbandoned);
 			}
@@ -314,9 +289,7 @@ namespace Aerospike.Client
 
 		internal void AddConnectionOpened(Node node)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				AddConnectionOpenedAdmitted(node);
 			}
@@ -330,9 +303,7 @@ namespace Aerospike.Client
 
 		internal void AddConnectionClosed(Node node)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				Interlocked.Increment(ref connectionsClosed);
 				GetNode(node).AddClosed();
@@ -341,9 +312,7 @@ namespace Aerospike.Client
 
 		internal void AddPoolExhausted(Node node)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired && config.OperationalEnabled)
+			if (!Frozen && config.OperationalEnabled)
 			{
 				GetNode(node).AddPoolExhausted();
 			}
@@ -351,9 +320,7 @@ namespace Aerospike.Client
 
 		internal void AddUsage(ApiExecutionMode mode)
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return;
 			}

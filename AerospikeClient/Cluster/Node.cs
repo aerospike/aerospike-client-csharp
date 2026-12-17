@@ -76,7 +76,7 @@ namespace Aerospike.Client
 		protected internal int connsClosed;
 		private volatile int errorRateCount;
 		private volatile int nodeMaxErrorRate;
-		private readonly MetricsNodeGeneration metricsGeneration;
+		private volatile MetricsNodeGeneration metricsGeneration;
 
 		// Always-on counters. They do not depend on the metrics state, the sampler or the command origin.
 		// Dispose leaves them readable, because the departure capture reads them after Close().
@@ -1637,6 +1637,18 @@ namespace Aerospike.Client
 			}
 
 			return new ConnectionStats(inPool, inUse, connsOpened, connsClosed);
+		}
+
+		/// <summary>
+		/// Move this node to the store of a new metrics session. The caller holds the
+		/// cluster metrics lock.
+		/// </summary>
+		internal void BindMetricsStore(MetricsStore target)
+		{
+			if (!ReferenceEquals(metricsGeneration.Store, target))
+			{
+				metricsGeneration = target.RegisterNode(this);
+			}
 		}
 
 		public void EnableMetrics(MetricsPolicy policy)

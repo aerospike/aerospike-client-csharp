@@ -1304,6 +1304,7 @@ namespace Aerospike.Client
 
 					for (int i = 0; i < added.Count; i++)
 					{
+						added[i].BindMetricsStore(metricsStore);
 						metricsStore.AdmitNode(added[i]);
 						added[i].ResetMetricsDepartureTransfer();
 						added[i].ReplaceMetrics(staged?[i]);
@@ -2410,7 +2411,7 @@ namespace Aerospike.Client
 		{
 			MetricsStore store = metricsStore;
 
-			if (store?.AcceptsWrites == true)
+			if (store is { Frozen: false })
 			{
 				store.AddConnectionClosed(node);
 			}
@@ -2420,7 +2421,7 @@ namespace Aerospike.Client
 		{
 			MetricsStore store = metricsStore;
 
-			if (store?.AcceptsWrites == true)
+			if (store is { Frozen: false })
 			{
 				store.AddPoolExhausted(node);
 			}
@@ -2433,26 +2434,21 @@ namespace Aerospike.Client
 		{
 			MetricsStore store = metricsStore;
 
-			if (store?.AcceptsWrites != true)
+			if (store is not { Frozen: false })
 			{
 				return;
 			}
 
-			using MetricsWritePermit permit = store.AcquireWrite();
-
-			if (permit.Acquired)
+			if (node == null)
 			{
-				if (node == null)
-				{
-					store.AddConnectionFailureAdmitted(phase, opening);
-				}
-				else
-				{
-					store.AddNodeConnectionFailureAdmitted(
-						node,
-						phase,
-						opening);
-				}
+				store.AddConnectionFailureAdmitted(phase, opening);
+			}
+			else
+			{
+				store.AddNodeConnectionFailureAdmitted(
+					node,
+					phase,
+					opening);
 			}
 		}
 

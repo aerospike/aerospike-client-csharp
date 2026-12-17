@@ -176,25 +176,6 @@ namespace Aerospike.Client
 			}
 		}
 
-		/// <summary>
-		/// Replacement bank allocated before a policy cutover. Commit publishes it;
-		/// the bank it replaced is retained so a rollback can re-adopt its buckets.
-		/// </summary>
-		internal sealed class ShapeUpdate
-		{
-			internal readonly MetricsNamespaceCollector Collector;
-			internal readonly HistogramBank Replacement;
-			internal HistogramBank Previous;
-
-			internal ShapeUpdate(
-				MetricsNamespaceCollector collector,
-				MetricsHistogramShape shape)
-			{
-				Collector = collector;
-				Replacement = new HistogramBank(shape);
-			}
-		}
-
 		private long errors;
 		private long timeouts;
 		private long clientTimeouts;
@@ -265,57 +246,6 @@ namespace Aerospike.Client
 					histogramBank = current;
 				}
 				return current;
-			}
-		}
-
-		internal ShapeUpdate PrepareShape(MetricsHistogramShape shape)
-		{
-			return new ShapeUpdate(this, shape);
-		}
-
-		internal void CommitShape(ShapeUpdate update)
-		{
-			lock (configLock)
-			{
-				HistogramBank current = histogramBank;
-
-				if (current.Shape.ShouldReplaceWith(update.Replacement.Shape))
-				{
-					update.Previous = current;
-					histogramBank = update.Replacement;
-				}
-			}
-		}
-
-		/// <summary>
-		/// Move forward to <paramref name="restored"/>, re-adopting the buckets the
-		/// committed update replaced when they were valid for
-		/// <paramref name="previous"/>. Otherwise start an empty bank.
-		/// </summary>
-		internal void RollbackShape(
-			ShapeUpdate update,
-			MetricsHistogramShape previous,
-			MetricsHistogramShape restored)
-		{
-			lock (configLock)
-			{
-				HistogramBank current = histogramBank;
-
-				if (!current.Shape.ShouldReplaceWith(restored))
-				{
-					return;
-				}
-
-				bool reuse = update != null &&
-					ReferenceEquals(update.Collector, this) &&
-					ReferenceEquals(current, update.Replacement) &&
-					update.Previous != null &&
-					update.Previous.Shape.CanBeReadAs(previous) &&
-					update.Previous.Shape.Matches(restored);
-
-				histogramBank = reuse
-					? new HistogramBank(restored, update.Previous.Histograms)
-					: new HistogramBank(restored);
 			}
 		}
 
@@ -458,37 +388,6 @@ namespace Aerospike.Client
 			}
 		}
 
-		/// <summary>
-		/// Replacement connection histogram and namespace banks allocated before a
-		/// policy cutover. Namespaces created after preparation are reshaped by
-		/// the write-time guard during commit.
-		/// </summary>
-		internal sealed class ShapeUpdate
-		{
-			internal readonly MetricsNodeCollector Collector;
-			internal readonly ConnectionHistogram Replacement;
-			internal readonly Dictionary<
-				MetricsNamespaceCollector,
-				MetricsNamespaceCollector.ShapeUpdate> Namespaces;
-			internal ConnectionHistogram Previous;
-
-			internal ShapeUpdate(
-				MetricsNodeCollector collector,
-				MetricsHistogramShape shape)
-			{
-				Collector = collector;
-				Replacement = new ConnectionHistogram(shape);
-				Namespaces = new(ReferenceEqualityComparer.Instance);
-
-				foreach (MetricsNamespaceCollector ns in collector.namespaces.Values)
-				{
-					Namespaces[ns] = ns.PrepareShape(shape);
-				}
-			}
-
-			internal MetricsHistogramShape Shape => Replacement.Shape;
-		}
-
 		private readonly ConcurrentDictionary<string, MetricsNamespaceCollector> namespaces = new();
 		private long opened;
 		private long closed;
@@ -565,77 +464,6 @@ namespace Aerospike.Client
 				}
 			}
 
-		}
-
-		internal ShapeUpdate PrepareShape(MetricsHistogramShape shape)
-		{
-			return new ShapeUpdate(this, shape);
-		}
-
-		internal void CommitShape(ShapeUpdate update)
-		{
-			lock (configLock)
-			{
-				ConnectionHistogram current = connection;
-
-				if (!current.Shape.ShouldReplaceWith(update.Shape))
-				{
-					return;
-				}
-
-				// Same publication order as EnsureShape().
-				update.Previous = current;
-				connection = update.Replacement;
-				foreach (MetricsNamespaceCollector collector in namespaces.Values)
-				{
-					if (update.Namespaces.TryGetValue(
-						collector,
-						out MetricsNamespaceCollector.ShapeUpdate prepared))
-					{
-						collector.CommitShape(prepared);
-					}
-					else
-					{
-						collector.EnsureShape(update.Shape);
-					}
-				}
-			}
-		}
-
-		internal void RollbackShape(
-			ShapeUpdate update,
-			MetricsHistogramShape previous,
-			MetricsHistogramShape restored)
-		{
-			lock (configLock)
-			{
-				ConnectionHistogram current = connection;
-
-				if (!current.Shape.ShouldReplaceWith(restored))
-				{
-					return;
-				}
-
-				bool reuse = update != null &&
-					ReferenceEquals(update.Collector, this) &&
-					ReferenceEquals(current, update.Replacement) &&
-					update.Previous != null &&
-					update.Previous.Shape.CanBeReadAs(previous) &&
-					update.Previous.Shape.Matches(restored);
-
-				connection = reuse
-					? new ConnectionHistogram(restored, update.Previous.Histogram)
-					: new ConnectionHistogram(restored);
-				foreach (MetricsNamespaceCollector collector in namespaces.Values)
-				{
-					MetricsNamespaceCollector.ShapeUpdate prepared = null;
-					if (update != null && ReferenceEquals(update.Collector, this))
-					{
-						update.Namespaces.TryGetValue(collector, out prepared);
-					}
-					collector.RollbackShape(prepared, previous, restored);
-				}
-			}
 		}
 
 		internal void AddOpened()

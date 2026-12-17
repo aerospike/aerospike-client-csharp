@@ -27,10 +27,9 @@ namespace Aerospike.Client
 			LatencyType type,
 			bool countCommand)
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
 			MetricsRuntimeConfig current = config;
 
-			if (!permit.Acquired || !current.OperationalEnabled)
+			if (Frozen || !current.OperationalEnabled)
 			{
 				return default;
 			}
@@ -70,9 +69,7 @@ namespace Aerospike.Client
 				return false;
 			}
 
-			using MetricsBeginPermit permit = AcquireBegin();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return false;
 			}
@@ -96,8 +93,7 @@ namespace Aerospike.Client
 
 		internal CommandMetricsHandle BeginApiCommand(string ns, LatencyType type)
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-			return permit.Acquired
+			return !Frozen
 				? BeginApiCommandAdmitted(ns, type, config)
 				: default;
 		}
@@ -108,9 +104,7 @@ namespace Aerospike.Client
 			ApiExecutionMode mode,
 			out MetricsRuntimeConfig operationalConfig)
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				operationalConfig = null;
 				return default;
@@ -145,8 +139,7 @@ namespace Aerospike.Client
 
 		internal CommandMetricsHandle BeginSampledCommand(string ns, LatencyType type)
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-			return permit.Acquired && config.OperationalEnabled
+			return !Frozen && config.OperationalEnabled
 				? new CommandMetricsHandle(
 					new CommandMetricsState(
 						this,
@@ -159,10 +152,9 @@ namespace Aerospike.Client
 
 		internal bool CountCommand()
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
 			MetricsRuntimeConfig current = config;
 
-			if (permit.Acquired && current.OperationalEnabled && Sample(current))
+			if (!Frozen && current.OperationalEnabled && Sample(current))
 			{
 				Interlocked.Increment(ref commandCount);
 				return true;
@@ -172,17 +164,14 @@ namespace Aerospike.Client
 
 		internal CommandCountMetricsHandle BeginApiCoordinator()
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-			return permit.Acquired
+			return !Frozen
 				? BeginApiCoordinatorAdmitted(config)
 				: default;
 		}
 
 		internal CommandCountMetricsHandle BeginCountOnly()
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return default;
 			}
@@ -205,8 +194,7 @@ namespace Aerospike.Client
 
 		internal QueryMetricsHandle BeginQueryMetrics()
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-			return permit.Acquired && config.OperationalEnabled
+			return !Frozen && config.OperationalEnabled
 				? new QueryMetricsHandle(this)
 				: default;
 		}
@@ -215,9 +203,7 @@ namespace Aerospike.Client
 			ApiExecutionMode mode,
 			out MetricsRuntimeConfig operationalConfig)
 		{
-			using MetricsBeginPermit permit = AcquireBegin();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				operationalConfig = null;
 				return default;
@@ -248,9 +234,7 @@ namespace Aerospike.Client
 
 		internal void AddCommandRetry()
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				Interlocked.Increment(ref commandRetries);
 			}
@@ -258,9 +242,7 @@ namespace Aerospike.Client
 
 		internal void AddDelayQueueTimeout()
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired && config.OperationalEnabled)
+			if (!Frozen && config.OperationalEnabled)
 			{
 				Interlocked.Increment(ref delayQueueTimeouts);
 			}
@@ -268,9 +250,7 @@ namespace Aerospike.Client
 
 		internal void AddTimeout(bool client)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return;
 			}
@@ -297,19 +277,14 @@ namespace Aerospike.Client
 			long elapsedNanoseconds,
 			long bytesIn,
 			long bytesOut,
-			bool sampled = true,
-			long sessionId = 0)
+			bool sampled = true)
 		{
 			if (!sampled)
 			{
 				return;
 			}
 
-			using MetricsWritePermit permit = sessionId == 0
-				? AcquireWrite()
-				: AcquireWrite(sessionId);
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return;
 			}
@@ -355,8 +330,7 @@ namespace Aerospike.Client
 
 		internal void RecordCallSuccess(
 			ApiMetricsOperation operation,
-			long startTimestamp,
-			long sessionId = 0)
+			long startTimestamp)
 		{
 			LatencyType type = operation switch
 			{
@@ -372,11 +346,7 @@ namespace Aerospike.Client
 				return;
 			}
 
-			using MetricsWritePermit permit = sessionId == 0
-				? AcquireWrite()
-				: AcquireWrite(sessionId);
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				MetricsRuntimeConfig current = config;
 				callCollector.AddLatency(
@@ -390,14 +360,9 @@ namespace Aerospike.Client
 			Node node,
 			IReadOnlyList<string> namespaces,
 			MetricsFailure failure,
-			bool clientTimeout,
-			long sessionId = 0)
+			bool clientTimeout)
 		{
-			using MetricsWritePermit permit = sessionId == 0
-				? AcquireWrite()
-				: AcquireWrite(sessionId);
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return;
 			}
@@ -424,12 +389,9 @@ namespace Aerospike.Client
 		internal void RecordBatchRecordFailure(
 			Node node,
 			string ns,
-			MetricsFailure failure,
-			long sessionId)
+			MetricsFailure failure)
 		{
-			using MetricsWritePermit permit = AcquireWrite(sessionId);
-
-			if (!permit.Acquired)
+			if (Frozen)
 			{
 				return;
 			}
@@ -447,9 +409,7 @@ namespace Aerospike.Client
 
 		internal void AddBatchPartialFailure()
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				Interlocked.Increment(ref batchPartialFailures);
 			}
@@ -457,9 +417,7 @@ namespace Aerospike.Client
 
 		internal void AddBytes(Node node, string ns, long bytesIn, long bytesOut)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				AddBytesAdmitted(node, ns, bytesIn, bytesOut);
 			}
@@ -497,9 +455,7 @@ namespace Aerospike.Client
 			LatencyType type,
 			long elapsedNanoseconds)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				AddLatencyAdmitted(node, ns, type, elapsedNanoseconds);
 			}
@@ -534,9 +490,7 @@ namespace Aerospike.Client
 
 		internal void AddFailure(Node node, string ns, MetricsFailure failure)
 		{
-			using MetricsWritePermit permit = AcquireWrite();
-
-			if (permit.Acquired)
+			if (!Frozen)
 			{
 				AddFailureAdmitted(node, ns, failure);
 			}

@@ -24,13 +24,6 @@ namespace Aerospike.Client
 	{
 		private const int MaximumDepartureNames = 256;
 
-		private enum Lifecycle
-		{
-			Frozen,
-			Active,
-			Paused
-		}
-
 		internal sealed class HistogramState
 		{
 			internal readonly MetricsHistogramShape Shape;
@@ -71,7 +64,6 @@ namespace Aerospike.Client
 			}
 		}
 
-		private static long nextSessionId;
 		private readonly ConcurrentDictionary<Node, MetricsNodeGeneration> nodes =
 			new(ReferenceEqualityComparer.Instance);
 		private readonly ConcurrentDictionary<string, MetricsNodeNameState> nodeNames =
@@ -89,9 +81,8 @@ namespace Aerospike.Client
 		private readonly object tendLock = new();
 		private DateTime processTimestamp;
 		private TimeSpan processCpu;
-		private int lifecycleState = (int)Lifecycle.Active;
-		private int activeBegins;
-		private int activeWriters;
+		private readonly object createLock = new();
+		private volatile bool frozen;
 		private long commandCount;
 		private long commandRetries;
 		private long delayQueueTimeouts;
@@ -116,20 +107,17 @@ namespace Aerospike.Client
 		private long apiBackground;
 
 		internal readonly IMetricsClock Clock;
-		internal long SessionId;
-		internal DateTimeOffset StartedAt;
+		internal readonly DateTimeOffset StartedAt;
 		private volatile HistogramState tendDuration;
 
-		internal bool Active =>
-			Volatile.Read(ref lifecycleState) == (int)Lifecycle.Active;
-		internal bool CanBegin =>
-			Volatile.Read(ref lifecycleState) == (int)Lifecycle.Active;
-		internal bool AcceptsWrites =>
-			Volatile.Read(ref lifecycleState) != (int)Lifecycle.Frozen;
-		internal bool OperationalEnabled => CanBegin && config.OperationalEnabled;
+		/// <summary>
+		/// A frozen store ignores every write and every new call. A call or attempt that holds a
+		/// frozen store can complete without effect, so no registry of open calls exists.
+		/// </summary>
+		internal bool Frozen => frozen;
+		internal bool OperationalEnabled => !frozen && config.OperationalEnabled;
 
 		internal MetricsRuntimeConfig RuntimeConfig => config;
-
 
 		internal MetricsStore(
 			MetricsPolicy policy,
@@ -137,7 +125,6 @@ namespace Aerospike.Client
 			IMetricsRandom random = null,
 			bool active = true)
 		{
-			SessionId = Interlocked.Increment(ref nextSessionId);
 			StartedAt = DateTimeOffset.UtcNow;
 			config = new MetricsRuntimeConfig(policy);
 			removedNodeCollector = new MetricsNodeCollector(config);
@@ -145,12 +132,67 @@ namespace Aerospike.Client
 			Clock = clock ?? SystemMetricsClock.Instance;
 			this.random = random ?? ThreadMetricsRandom.Instance;
 			tendDuration = new HistogramState(config.Shape);
-			lifecycleState = active
-				? (int)Lifecycle.Active
-				: (int)Lifecycle.Frozen;
+			frozen = !active;
 			using Process process = Process.GetCurrentProcess();
 			processTimestamp = DateTime.UtcNow;
 			processCpu = process.TotalProcessorTime;
+		}
+
+		internal void Freeze()
+		{
+			frozen = true;
+		}
+
+		/// <summary>
+		/// Apply a policy to the running store. A shape change replaces every histogram with an
+		/// empty one of the new shape and keeps every scalar. The new configuration is published
+		/// last, so a reader that sees it also sees matching histogram shapes. This cannot fail:
+		/// the fallible steps (listener, reporter) run before it.
+		/// </summary>
+		internal MetricsRuntimeConfig ApplyPolicy(MetricsPolicy policy)
+		{
+			return Reshape(CreateConfig(policy));
+		}
+
+		/// <summary>
+		/// Build the configuration of a policy change. It changes nothing in the store.
+		/// </summary>
+		internal MetricsRuntimeConfig CreateConfig(MetricsPolicy policy)
+		{
+			MetricsRuntimeConfig current = config;
+			return new MetricsRuntimeConfig(
+				policy,
+				current.PolicyGeneration + 1,
+				current.Shape);
+		}
+
+		internal MetricsRuntimeConfig Reshape(MetricsRuntimeConfig replacement)
+		{
+			lock (createLock)
+			{
+				MetricsHistogramShape shape = replacement.Shape;
+
+				if (!ReferenceEquals(config.Shape, shape))
+				{
+					callCollector.EnsureShape(shape);
+					removedNodeCollector.EnsureShape(shape);
+
+					foreach (MetricsNodeGeneration generation in nodes.Values)
+					{
+						generation.Collector.EnsureShape(shape);
+					}
+
+					lock (tendLock)
+					{
+						if (tendDuration.Shape.ShouldReplaceWith(shape))
+						{
+							tendDuration = new HistogramState(shape);
+						}
+					}
+				}
+				config = replacement;
+				return replacement;
+			}
 		}
 
 		private bool Sample(MetricsRuntimeConfig current)

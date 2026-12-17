@@ -56,18 +56,16 @@ namespace Aerospike.Client
 				else
 				{
 					MetricsStore currentStore = store;
-					MetricsPublication previousPublication = publication;
-					MetricsStore.PolicyUpdate update;
+					MetricsRuntimeConfig replacement;
 					MetricsPublication candidatePublication;
 
 					try
 					{
-						update = currentStore?.PreparePolicyUpdate(
-							candidatePolicy);
+						replacement = currentStore.CreateConfig(candidatePolicy);
 						candidatePublication = PreparePublication(
 							cluster,
 							currentStore,
-							update,
+							replacement,
 							candidatePolicy,
 							publicationAppId,
 							true);
@@ -78,25 +76,21 @@ namespace Aerospike.Client
 						throw;
 					}
 					QuiesceDelivery(cluster, deliveryCandidate);
+
 					try
 					{
-						CommitPolicyUpdate(currentStore, update);
-						cluster.MetricsPolicy = candidatePolicy;
-						Publish(candidatePublication);
 						CommitDelivery(cluster, deliveryCandidate);
 					}
 					catch
 					{
-						currentStore?.RollbackPolicyUpdate(update);
-						cluster.MetricsPolicy = previousPolicy;
-						RestorePublication(
-							cluster,
-							currentStore,
-							previousPublication,
-							previousPolicy);
 						AbortDelivery(cluster, deliveryCandidate, true);
 						throw;
 					}
+
+					// Memory commit: nothing below can fail.
+					currentStore.Reshape(replacement);
+					cluster.MetricsPolicy = candidatePolicy;
+					Publish(candidatePublication);
 				}
 			}
 			else
@@ -127,23 +121,18 @@ namespace Aerospike.Client
 		{
 			policy.Validate();
 			IMetricsListener listener = policy.Listener;
-			bool wasEnabled = cluster.MetricsEnabled;
-			IMetricsListener previousListener = cluster.metricsListener;
 			MetricsPolicy previousPolicy = cluster.MetricsPolicy;
-			MetricsStore previousSession = store;
-			MetricsStore candidateSession = previousSession;
 			deliveryCandidate ??=
 				PrepareDelivery(cluster, policy, previousPolicy);
 			QuiesceDelivery(cluster, deliveryCandidate);
-			if (!wasEnabled)
-			{
-				ResetProcessSamplers();
-			}
+			ResetProcessSamplers();
 
+			// Every off-to-on edge starts a new store. A call that began in an
+			// earlier session holds that session's frozen store and cannot write here.
+			MetricsStore candidateStore = CreateStore(policy);
 			Node[] nodeArray = cluster.Nodes;
 			NodeMetrics[] candidateNodeMetrics =
 				new NodeMetrics[nodeArray.Length];
-			MetricsStore.PolicyUpdate update;
 			MetricsPublication candidatePublication;
 
 			try
@@ -151,16 +140,15 @@ namespace Aerospike.Client
 				for (int i = 0; i < nodeArray.Length; i++)
 				{
 					candidateNodeMetrics[i] =
-						candidateSession.CreateNodeMetrics(
+						candidateStore.CreateNodeMetrics(
 							nodeArray[i],
 							policy);
 				}
-				update = candidateSession.PreparePolicyUpdate(policy);
 				candidatePublication = publish
 					? PreparePublication(
 						cluster,
-						candidateSession,
-						update,
+						candidateStore,
+						candidateStore.RuntimeConfig,
 						policy,
 						publicationAppId,
 						overridePublicationAppId)
@@ -173,45 +161,14 @@ namespace Aerospike.Client
 				throw;
 			}
 
-			bool paused = wasEnabled && previousSession?.Pause() == true;
-			if (wasEnabled)
-			{
-				try
-				{
-					previousListener?.OnDisable(cluster);
-				}
-				catch (Exception disableException)
-				{
-					DisposeNodeMetrics(candidateNodeMetrics);
-					try
-					{
-						previousListener?.OnEnable(cluster, previousPolicy);
-					}
-					catch (Exception rollbackException)
-					{
-						FailClosed(cluster, previousSession);
-						throw new AggregateException(
-							"Metrics listener disable and rollback both failed.",
-							disableException,
-							rollbackException);
-					}
-					if (paused)
-					{
-						previousSession.Resume();
-					}
-					AbortDelivery(cluster, deliveryCandidate, true);
-					throw;
-				}
-			}
-
 			try
 			{
 				listener?.OnEnable(cluster, policy);
+				CommitDelivery(cluster, deliveryCandidate);
 			}
 			catch (Exception enableException)
 			{
 				List<Exception> failures = [enableException];
-				bool rollbackFailed = false;
 
 				try
 				{
@@ -222,28 +179,7 @@ namespace Aerospike.Client
 					failures.Add(cleanupException);
 				}
 				DisposeNodeMetrics(candidateNodeMetrics);
-
-				if (wasEnabled)
-				{
-					try
-					{
-						previousListener?.OnEnable(cluster, previousPolicy);
-					}
-					catch (Exception rollbackException)
-					{
-						failures.Add(rollbackException);
-						rollbackFailed = true;
-						FailClosed(cluster, previousSession);
-					}
-				}
-				if (!rollbackFailed && paused)
-				{
-					previousSession.Resume();
-				}
-				AbortDelivery(
-					cluster,
-					deliveryCandidate,
-					!rollbackFailed);
+				AbortDelivery(cluster, deliveryCandidate, true);
 				throw failures.Count == 1
 					? enableException
 					: new AggregateException(
@@ -251,10 +187,14 @@ namespace Aerospike.Client
 						failures);
 			}
 
-			candidateSession.CommitPolicyUpdate(update);
-			if (!wasEnabled)
+			// Memory commit: nothing below can fail.
+			foreach (Node node in nodeArray)
 			{
-				candidateSession.StartSession();
+				node.BindMetricsStore(candidateStore);
+				if (node.Active && node.MetricsWasAdmitted)
+				{
+					candidateStore.AdmitNode(node);
+				}
 			}
 			for (int i = 0; i < nodeArray.Length; i++)
 			{
@@ -262,20 +202,12 @@ namespace Aerospike.Client
 			}
 			cluster.metricsListener = listener;
 			cluster.MetricsPolicy = policy;
-			store = candidateSession;
-			CommitDelivery(cluster, deliveryCandidate);
+			store = candidateStore;
 			Publish(candidatePublication);
 			cluster.MetricsEnabled = true;
-			if (!wasEnabled)
-			{
-				ClearFrozenSnapshot();
-				FrozenCpuPercent = 0;
-				FrozenMemoryBytes = 0;
-			}
-			if (paused)
-			{
-				candidateSession.Resume();
-			}
+			ClearFrozenSnapshot();
+			FrozenCpuPercent = 0;
+			FrozenMemoryBytes = 0;
 			cluster.MetricsPolicy.restartRequired = false;
 		}
 
@@ -288,7 +220,6 @@ namespace Aerospike.Client
 
 			MetricsStore currentStore = store;
 			cluster.metricsStopping = true;
-			bool paused = currentStore?.Pause() == true;
 			MetricsReporter reporter = Reporter;
 			if (reporter != null)
 			{
@@ -320,10 +251,6 @@ namespace Aerospike.Client
 				{
 					ScheduleReporterResume(cluster, reporter);
 				}
-				if (paused)
-				{
-					currentStore.Resume();
-				}
 				throw;
 			}
 
@@ -334,7 +261,7 @@ namespace Aerospike.Client
 					TransferNodeDeparture(cluster, node);
 				}
 			}
-			currentStore?.Freeze();
+			currentStore.Freeze();
 			foreach (Node node in cluster.Nodes)
 			{
 				if (node.Active)
@@ -378,15 +305,12 @@ namespace Aerospike.Client
 			NodeMetrics[] nodeMetrics = new NodeMetrics[nodeArray.Length];
 			Histograms[] candidateHistograms =
 				new Histograms[nodeArray.Length];
-			Histograms[] previousHistograms =
-				new Histograms[nodeArray.Length];
 			bool shapeChanged =
 				previousPolicy == null ||
 				previousPolicy.LatencyColumns != policy.LatencyColumns ||
 				previousPolicy.LatencyShift != policy.LatencyShift ||
 				previousPolicy.LatencyUnit != policy.LatencyUnit;
-			MetricsPublication previousPublication = publication;
-			MetricsStore.PolicyUpdate update;
+			MetricsRuntimeConfig replacement;
 			MetricsPublication candidatePublication;
 
 			try
@@ -400,11 +324,11 @@ namespace Aerospike.Client
 							NodeMetrics.CreateHistograms(policy);
 					}
 				}
-				update = currentStore?.PreparePolicyUpdate(policy);
+				replacement = currentStore.CreateConfig(policy);
 				candidatePublication = PreparePublication(
 					cluster,
 					currentStore,
-					update,
+					replacement,
 					policy,
 					publicationAppId,
 					overridePublicationAppId);
@@ -421,6 +345,7 @@ namespace Aerospike.Client
 			{
 				previousListener?.OnDisable(cluster);
 				listener?.OnEnable(cluster, policy);
+				CommitDelivery(cluster, deliveryCandidate);
 			}
 			catch (Exception reconfigureException)
 			{
@@ -455,62 +380,21 @@ namespace Aerospike.Client
 						failures);
 			}
 
-			try
+			// Memory commit: nothing below can fail.
+			currentStore.Reshape(replacement);
+			for (int i = 0; i < nodeMetrics.Length; i++)
 			{
-				CommitPolicyUpdate(currentStore, update);
-				for (int i = 0; i < nodeMetrics.Length; i++)
+				if (shapeChanged && nodeMetrics[i] != null)
 				{
-					if (shapeChanged && nodeMetrics[i] != null)
-					{
-						previousHistograms[i] =
-							nodeMetrics[i].ReplaceHistograms(
-								candidateHistograms[i]);
-						candidateHistograms[i] = null;
-					}
+					// Do not dispose the previous map: an in-flight command may still record into it.
+					nodeMetrics[i].ReplaceHistograms(candidateHistograms[i]);
+					candidateHistograms[i] = null;
 				}
-				cluster.metricsListener = listener;
-				cluster.MetricsPolicy = policy;
-				Publish(candidatePublication);
-				CommitDelivery(cluster, deliveryCandidate);
-				policy.restartRequired = false;
 			}
-			catch (Exception applyException)
-			{
-				DisposeHistograms(candidateHistograms);
-				try
-				{
-					currentStore?.RollbackPolicyUpdate(update);
-					for (int i = 0; i < nodeMetrics.Length; i++)
-					{
-						if (previousHistograms[i] != null)
-						{
-							nodeMetrics[i].ReplaceHistograms(
-								previousHistograms[i]);
-							previousHistograms[i] = null;
-						}
-					}
-					cluster.metricsListener = previousListener;
-					cluster.MetricsPolicy = previousPolicy;
-					listener?.OnDisable(cluster);
-					previousListener?.OnEnable(cluster, previousPolicy);
-					RestorePublication(
-						cluster,
-						currentStore,
-						previousPublication,
-						previousPolicy);
-				}
-				catch (Exception rollbackException)
-				{
-					FailClosed(cluster, currentStore);
-					AbortDelivery(cluster, deliveryCandidate, false);
-					throw new AggregateException(
-						"Metrics reconfiguration and rollback both failed.",
-						applyException,
-						rollbackException);
-				}
-				AbortDelivery(cluster, deliveryCandidate, true);
-				throw;
-			}
+			cluster.metricsListener = listener;
+			cluster.MetricsPolicy = policy;
+			Publish(candidatePublication);
+			policy.restartRequired = false;
 		}
 
 		internal void FailClosed(Cluster cluster, MetricsStore currentStore)
@@ -529,7 +413,7 @@ namespace Aerospike.Client
 		private static MetricsPublication PreparePublication(
 			Cluster cluster,
 			MetricsStore target,
-			MetricsStore.PolicyUpdate update,
+			MetricsRuntimeConfig replacement,
 			MetricsPolicy policy,
 			string publicationAppId,
 			bool overridePublicationAppId)
@@ -538,20 +422,10 @@ namespace Aerospike.Client
 				? null
 				: cluster.CreateMetricsPublication(
 					target,
-					update.Replacement,
+					replacement,
 					policy,
 					publicationAppId,
 					overridePublicationAppId);
-		}
-
-		private static void CommitPolicyUpdate(
-			MetricsStore target,
-			MetricsStore.PolicyUpdate update)
-		{
-			if (target != null)
-			{
-				target.CommitPolicyUpdate(update);
-			}
 		}
 
 		private void Publish(MetricsPublication candidate)
@@ -559,36 +433,6 @@ namespace Aerospike.Client
 			if (candidate != null)
 			{
 				publication = candidate;
-			}
-		}
-
-		/// <summary>
-		/// Republish the previous publication metadata against the configuration
-		/// the store published on rollback.
-		/// </summary>
-		private void RestorePublication(
-			Cluster cluster,
-			MetricsStore target,
-			MetricsPublication previous,
-			MetricsPolicy previousPolicy)
-		{
-			if (target == null)
-			{
-				return;
-			}
-
-			if (previous != null && ReferenceEquals(previous.Store, target))
-			{
-				publication = new MetricsPublication(
-					target,
-					target.RuntimeConfig,
-					previous.Labels,
-					previous.AppId,
-					previous.FileAppId);
-			}
-			else
-			{
-				cluster.PublishMetrics(target, previousPolicy);
 			}
 		}
 

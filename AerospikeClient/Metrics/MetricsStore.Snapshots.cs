@@ -80,11 +80,10 @@ namespace Aerospike.Client
 				}
 
 				return new MetricsStoreSnapshot(
-				SessionId,
 				StartedAt,
 				current.PolicyGeneration,
 				current.Shape.Generation,
-				Active,
+				!Frozen,
 				current.OperationalEnabled,
 				current.UsageEnabled,
 				current.Shape.Unit,

@@ -1609,7 +1609,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsReshapeCommitFailureRestoresPreviousState()
+		public void MetricsDeliveryCommitFailureLeavesStateUnchanged()
 		{
 			client.DisableMetrics();
 			MetricsPolicy originalPolicy = new()
@@ -1649,7 +1649,7 @@ namespace Aerospike.Test
 					LatencyColumns = 5
 				};
 				candidate.restartRequired = true;
-				// Reporter.Reconfigure(null) throws after the store cutover.
+				// Reporter.Reconfigure(null) throws before the memory commit.
 				MetricsManager.DeliveryCandidate failing = new(
 					reporter,
 					manager.FileWriter,
@@ -1677,12 +1677,10 @@ namespace Aerospike.Test
 				}
 
 				MetricsRuntimeConfig restored = store.RuntimeConfig;
+				Assert.AreSame(previousConfig, restored);
 				Assert.IsTrue(cluster.MetricsEnabled);
 				Assert.AreSame(previousPolicy, cluster.MetricsPolicy);
 				Assert.AreSame(reporter, manager.Reporter);
-				Assert.IsTrue(restored.Shape.Matches(previousConfig.Shape));
-				Assert.IsTrue(
-					restored.Shape.Generation > previousConfig.Shape.Generation + 1);
 				MetricsTestState.AssertShape(store, restored.Shape);
 				Assert.AreSame(metrics, node.GetMetrics());
 				Assert.AreSame(histograms, metrics.Histograms);
@@ -1691,6 +1689,7 @@ namespace Aerospike.Test
 					metrics.BytesInCounter.GetCountByNS(SuiteHelpers.ns));
 
 				MetricsPublication publication = manager.Publication;
+				Assert.AreSame(previousPublication, publication);
 				Assert.AreSame(store, publication.Store);
 				Assert.AreSame(restored, publication.Config);
 				Assert.AreEqual(previousPublication.AppId, publication.AppId);
