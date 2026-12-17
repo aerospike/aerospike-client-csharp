@@ -1125,7 +1125,7 @@ namespace Aerospike.Client
 			{
 				IncrErrorRate();
 				Interlocked.Increment(ref connsClosed);
-				cluster.RecordConnectionClosed(this);
+				cluster.MetricsStore?.AddConnectionClosed(this);
 				tendConnection.Close();
 			}
 
@@ -1329,7 +1329,7 @@ namespace Aerospike.Client
 					pool = connectionPools[queueIndex];
 				}
 			}
-			cluster.RecordPoolExhausted(this);
+			cluster.MetricsStore?.AddPoolExhausted(this);
 			throw new AerospikeException.Connection(ResultCode.NO_MORE_CONNECTIONS,
 				"Node " + this + " max connections " + cluster.maxConnsPerNode + " would be exceeded.");
 		}
@@ -1363,7 +1363,7 @@ namespace Aerospike.Client
 				pool.DecrTotal();
 			}
 
-			cluster.RecordPoolExhausted(this);
+			cluster.MetricsStore?.AddPoolExhausted(this);
 			throw new AerospikeException.Connection(ResultCode.NO_MORE_CONNECTIONS,
 				"Node " + this + " max connections " + cluster.maxConnsPerNode + " would be exceeded.");
 		}
@@ -1422,7 +1422,7 @@ namespace Aerospike.Client
 						else
 						{
 							connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
-							cluster.RecordImmediateTimeout();
+							cluster.MetricsStore?.AddImmediateTimeout();
 							CloseConnection(conn);
 						}
 						throw;
@@ -1560,7 +1560,7 @@ namespace Aerospike.Client
 
 		private protected void RecordConnectionClosed()
 		{
-			cluster.RecordConnectionClosed(this);
+			cluster.MetricsStore?.AddConnectionClosed(this);
 		}
 
 		public virtual void BalanceConnections()

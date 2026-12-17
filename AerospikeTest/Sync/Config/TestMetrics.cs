@@ -15,6 +15,8 @@
  * the License.
  */
 using Aerospike.Client;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 
 namespace Aerospike.Test
@@ -61,8 +63,8 @@ namespace Aerospike.Test
 			Assert.IsFalse(rejected.Sampled);
 			Assert.AreEqual(2, random.CallCount);
 			Assert.AreEqual(0, clock.TimestampCallCount);
-			Assert.AreEqual(1L, session.Read().CommandCount);
-			Assert.AreEqual(0, session.Read().Nodes.Count);
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(session).CommandCount);
+			Assert.AreEqual(0, MetricsTestState.ReadNodes(session).Count);
 		}
 
 		[TestMethod]
@@ -79,7 +81,7 @@ namespace Aerospike.Test
 			Assert.IsFalse(handle.Sampled);
 			Assert.AreEqual(0, random.CallCount);
 			Assert.AreEqual(0, clock.TimestampCallCount);
-			Assert.AreEqual(0L, session.Read().CommandCount);
+			Assert.AreEqual(0L, MetricsTestState.ReadCluster(session).CommandCount);
 		}
 
 		[TestMethod]
@@ -90,9 +92,8 @@ namespace Aerospike.Test
 
 			for (int i = 0; i < 100; i++)
 			{
-				using ApiMetricsCall warmup = cluster.BeginPointApiMetrics(
-					SuiteHelpers.ns,
-					Latency.LatencyType.READ,
+				using ApiMetricsCall warmup = cluster.BeginApiMetrics(
+					MetricsOperation.Read,
 					ApiExecutionMode.Blocking);
 			}
 
@@ -100,9 +101,8 @@ namespace Aerospike.Test
 
 			for (int i = 0; i < 1_000; i++)
 			{
-				using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-					SuiteHelpers.ns,
-					Latency.LatencyType.READ,
+				using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+					MetricsOperation.Read,
 					ApiExecutionMode.Blocking);
 			}
 			long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
@@ -135,7 +135,7 @@ namespace Aerospike.Test
 			Assert.AreEqual(1, random.CallCount);
 			// One start timestamp for the call and one for each of the two attempts.
 			Assert.AreEqual(3, clock.TimestampCallCount);
-			Assert.AreEqual(1L, session.Read().CommandCount);
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(session).CommandCount);
 		}
 
 		[TestMethod]
@@ -157,22 +157,22 @@ namespace Aerospike.Test
 			attempt.TrySucceed(node);
 			attempt.TrySucceed(node);
 
-			MetricsNamespaceView before = GetNamespace(session.Read(), node);
+			NamespaceMetricsSnapshot before = GetNamespace(session, node);
 			Assert.AreEqual(12L, before.BytesIn);
 			Assert.AreEqual(34L, before.BytesOut);
 			CollectionAssert.AreEqual(
 				new long[] { 1, 0, 0, 0 },
-				before.Latency[Latency.LatencyType.READ].ToArray());
+				before.Latency.Read.ToArray());
 
 			MetricsPolicy reshaped = new(policy) { LatencyColumns = 5 };
 			session.ApplyPolicy(reshaped);
 
-			MetricsNamespaceView after = GetNamespace(session.Read(), node);
+			NamespaceMetricsSnapshot after = GetNamespace(session, node);
 			Assert.AreEqual(12L, after.BytesIn);
 			Assert.AreEqual(34L, after.BytesOut);
 			CollectionAssert.AreEqual(
 				new long[] { 0, 0, 0, 0, 0 },
-				after.Latency[Latency.LatencyType.READ].ToArray());
+				after.Latency.Read.ToArray());
 		}
 
 		[TestMethod]
@@ -204,7 +204,8 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				null,
 				Latency.LatencyType.READ).TrySucceed(node);
-			MetricsStoreSnapshot before = session.Read();
+			MetricsSettings before = session.Settings;
+			long[] beforeBuckets = GetNamespace(session, node).Latency.Read.ToArray();
 
 			MetricsPolicy replacement = new(policy)
 			{
@@ -212,15 +213,15 @@ namespace Aerospike.Test
 				labels = new Dictionary<string, string> { ["region"] = "test" }
 			};
 			session.ApplyPolicy(replacement);
-			MetricsStoreSnapshot after = session.Read();
+			MetricsSettings after = session.Settings;
 
-			Assert.AreEqual(before.ConfigGeneration + 1, after.ConfigGeneration);
-			Assert.AreEqual(before.LatencyUnit, after.LatencyUnit);
-			Assert.AreEqual(before.LatencyColumns, after.LatencyColumns);
-			Assert.AreEqual(before.LatencyShift, after.LatencyShift);
+			Assert.AreEqual(before.PolicyGeneration + 1, after.PolicyGeneration);
+			Assert.AreEqual(before.Shape.Unit, after.Shape.Unit);
+			Assert.AreEqual(before.Shape.Columns, after.Shape.Columns);
+			Assert.AreEqual(before.Shape.Shift, after.Shape.Shift);
 			CollectionAssert.AreEqual(
-				GetNamespace(before, node).Latency[Latency.LatencyType.READ].ToArray(),
-				GetNamespace(after, node).Latency[Latency.LatencyType.READ].ToArray());
+				beforeBuckets,
+				GetNamespace(session, node).Latency.Read.ToArray());
 		}
 
 		[TestMethod]
@@ -246,13 +247,13 @@ namespace Aerospike.Test
 				Latency.LatencyType.READ,
 				1_000_000);
 
-			MetricsNamespaceView view = GetNamespace(store.Read(), node);
+			NamespaceMetricsSnapshot view = GetNamespace(store, node);
 			Assert.AreEqual(
 				5,
-				view.Latency[Latency.LatencyType.READ].Count);
+				view.Latency.Read.Count);
 			Assert.AreEqual(
 				1L,
-				view.Latency[Latency.LatencyType.READ].Sum());
+				view.Latency.Read.Sum());
 		}
 
 		[TestMethod]
@@ -308,22 +309,29 @@ namespace Aerospike.Test
 			IReadOnlyList<object> identities = MetricsTestState.Identities(store);
 			MetricsHistogramShape shape = store.Settings.Shape;
 
-			MetricsStoreSnapshot first = store.Read();
-			MetricsStoreSnapshot second = store.Read(store.Settings);
-			store.CaptureDepartures(store.Settings);
-			MetricsStoreSnapshot third = store.Read();
+			ClusterMetricsSnapshot first = MetricsTestState.ReadCluster(store);
+			NodeMetricsSnapshot firstNode = MetricsTestState.ReadNodes(store)[node.Name];
+			ClusterMetricsSnapshot second = MetricsTestState.ReadCluster(store);
+			NodeMetricsSnapshot secondNode = MetricsTestState.ReadNodes(store)[node.Name];
+			store.CaptureDepartures();
+			ClusterMetricsSnapshot third = MetricsTestState.ReadCluster(store);
+			NodeMetricsSnapshot thirdNode = MetricsTestState.ReadNodes(store)[node.Name];
 
 			MetricsTestState.AssertSameIdentities(
 				identities,
 				MetricsTestState.Identities(store));
 			MetricsTestState.AssertShape(store, shape);
-			foreach (MetricsStoreSnapshot view in new[] { first, second, third })
+			foreach ((ClusterMetricsSnapshot view, NodeMetricsSnapshot nodeView) in new[]
 			{
-				Assert.AreEqual(shape.Columns, view.LatencyColumns);
+				(first, firstNode),
+				(second, secondNode),
+				(third, thirdNode)
+			})
+			{
 				CollectionAssert.AreEqual(
 					new long[] { 1, 0, 0, 0, 0 },
-					GetNamespace(view, node)
-						.Latency[Latency.LatencyType.WRITE].ToArray());
+					MetricsTestState.FindNamespace(nodeView, SuiteHelpers.ns)
+						.Latency.Write.ToArray());
 				CollectionAssert.AreEqual(
 					new long[5],
 					view.TendDuration.ToArray());
@@ -350,27 +358,40 @@ namespace Aerospike.Test
 			metrics.AddFailure(SuiteHelpers.ns, MetricsFailure.Error);
 			Histograms histograms = metrics.Histograms;
 
-			MetricsNodeView stale = metrics.Read("node", second.Shape);
+			NodeMetricsSnapshot stale = metrics.Snapshot(
+				MetricsTestState.Runtime("node"),
+				second.Shape,
+				true);
 
 			Assert.AreSame(histograms, metrics.Histograms);
 			Assert.IsTrue(metrics.Histograms.Matches(first.Shape));
-			Assert.AreEqual(1L, stale.Opened);
+			Assert.AreEqual(1L, stale.Connections.Opened);
 			CollectionAssert.AreEqual(
 				new long[6],
-				stale.ConnectionLatency.ToArray());
-			MetricsNamespaceView staleNamespace = stale.Namespaces[SuiteHelpers.ns];
+				stale.Latency.Connection.ToArray());
+			NamespaceMetricsSnapshot staleNamespace =
+				MetricsTestState.FindNamespace(stale, SuiteHelpers.ns);
 			Assert.AreEqual(1L, staleNamespace.Errors);
-			foreach (IReadOnlyList<long> buckets in staleNamespace.Latency.Values)
+			foreach (IReadOnlyList<long> buckets in new[]
+			{
+				staleNamespace.Latency.Read,
+				staleNamespace.Latency.Write,
+				staleNamespace.Latency.Batch,
+				staleNamespace.Latency.Query
+			})
 			{
 				CollectionAssert.AreEqual(new long[6], buckets.ToArray());
 			}
 
-			MetricsNodeView current = metrics.Read("node", first.Shape);
-			Assert.AreEqual(1L, current.ConnectionLatency.Sum());
+			NodeMetricsSnapshot current = metrics.Snapshot(
+				MetricsTestState.Runtime("node"),
+				first.Shape,
+				true);
+			Assert.AreEqual(1L, current.Latency.Connection.Sum());
 			Assert.AreEqual(
 				1L,
-				current.Namespaces[SuiteHelpers.ns]
-					.Latency[Latency.LatencyType.READ].Sum());
+				MetricsTestState.FindNamespace(current, SuiteHelpers.ns)
+					.Latency.Read.Sum());
 		}
 
 		[TestMethod]
@@ -391,14 +412,16 @@ namespace Aerospike.Test
 				store.Clock.GetTimestamp());
 			store.CompleteTend(store.StartTend(), 0);
 
-			MetricsStoreSnapshot view = store.Read();
-			long[] nodeBuckets = GetNamespace(view, node)
-				.Latency[Latency.LatencyType.READ].ToArray();
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(store);
+			long[] nodeBuckets = GetNamespace(viewNodes, node)
+				.Latency.Read.ToArray();
 
 			Assert.AreEqual(1L, nodeBuckets.Sum());
 			CollectionAssert.AreEqual(
 				nodeBuckets,
-				view.CallLatency[Latency.LatencyType.READ].ToArray());
+				view.Latency.Read.ToArray());
 			CollectionAssert.AreEqual(nodeBuckets, view.TendDuration.ToArray());
 		}
 
@@ -458,20 +481,24 @@ namespace Aerospike.Test
 					MetricsOperation.Read,
 					store.Clock.GetTimestamp());
 				store.CompleteTend(store.StartTend(), 0);
-				MetricsStoreSnapshot before = store.Read();
+				ClusterMetricsSnapshot before = MetricsTestState.ReadCluster(store);
+				IReadOnlyDictionary<string, NodeMetricsSnapshot> beforeNodes =
+					MetricsTestState.ReadNodes(store);
 				Assert.AreEqual(1L, before.TendDuration.Sum());
-				Assert.AreEqual(1L, before.CallLatency[read].Sum());
-				Assert.IsTrue(GetNamespace(before, node).Latency[read].Sum() > 0);
+				Assert.AreEqual(1L, before.Latency.Read.Sum());
+				Assert.IsTrue(GetNamespace(beforeNodes, node).Latency.Read.Sum() > 0);
 
 				store.ApplyPolicy(change);
-				MetricsStoreSnapshot after = store.Read();
+				ClusterMetricsSnapshot after = MetricsTestState.ReadCluster(store);
+				IReadOnlyDictionary<string, NodeMetricsSnapshot> afterNodes =
+					MetricsTestState.ReadNodes(store);
 
 				Assert.AreEqual(before.CommandCount, after.CommandCount);
 				Assert.AreEqual(0L, after.TendDuration.Sum());
-				Assert.AreEqual(0L, after.CallLatency[read].Sum());
-				Assert.AreEqual(0L, GetNamespace(after, node).Latency[read].Sum());
-				Assert.AreEqual(change.LatencyUnit, after.LatencyUnit);
-				Assert.AreEqual(change.LatencyShift, after.LatencyShift);
+				Assert.AreEqual(0L, after.Latency.Read.Sum());
+				Assert.AreEqual(0L, GetNamespace(afterNodes, node).Latency.Read.Sum());
+				Assert.AreEqual(change.LatencyUnit, store.Settings.Shape.Unit);
+				Assert.AreEqual(change.LatencyShift, store.Settings.Shape.Shift);
 			}
 		}
 
@@ -516,23 +543,27 @@ namespace Aerospike.Test
 				store.StartConnection(),
 				node).Succeed(node);
 			store.CompleteTend(store.StartTend(), 1);
-			MetricsStoreSnapshot before = store.Read();
+			ClusterMetricsSnapshot before = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> beforeNodes =
+				MetricsTestState.ReadNodes(store);
 			Assert.AreEqual(1L, before.TendDuration.Sum());
-			Assert.AreEqual(1L, before.CallLatency[Latency.LatencyType.READ].Sum());
+			Assert.AreEqual(1L, before.Latency.Read.Sum());
 
 			store.ApplyPolicy(new MetricsPolicy(policy) { LatencyColumns = 5 });
-			MetricsStoreSnapshot after = store.Read();
+			ClusterMetricsSnapshot after = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> afterNodes =
+				MetricsTestState.ReadNodes(store);
 
-			MetricsNodeView beforeNode = before.Nodes[node.Name];
-			MetricsNodeView afterNode = after.Nodes[node.Name];
-			MetricsNamespaceView beforeNamespace = GetNamespace(before, node);
-			MetricsNamespaceView afterNamespace = GetNamespace(after, node);
+			NodeMetricsSnapshot beforeNode = beforeNodes[node.Name];
+			NodeMetricsSnapshot afterNode = afterNodes[node.Name];
+			NamespaceMetricsSnapshot beforeNamespace = GetNamespace(beforeNodes, node);
+			NamespaceMetricsSnapshot afterNamespace = GetNamespace(afterNodes, node);
 			Assert.AreEqual(before.CommandCount, after.CommandCount);
 			Assert.AreEqual(before.CommandRetries, after.CommandRetries);
 			Assert.AreEqual(before.ClientTimeouts, after.ClientTimeouts);
 			Assert.AreEqual(before.InvalidNodes, after.InvalidNodes);
 			Assert.AreEqual(before.ConnectionsOpened, after.ConnectionsOpened);
-			Assert.AreEqual(beforeNode.Opened, afterNode.Opened);
+			Assert.AreEqual(beforeNode.Connections.Opened, afterNode.Connections.Opened);
 			Assert.AreEqual(beforeNamespace.Errors, afterNamespace.Errors);
 			Assert.AreEqual(beforeNamespace.Timeouts, afterNamespace.Timeouts);
 			Assert.AreEqual(
@@ -543,13 +574,13 @@ namespace Aerospike.Test
 			CollectionAssert.AreEqual(new long[5], after.TendDuration.ToArray());
 			CollectionAssert.AreEqual(
 				new long[5],
-				after.CallLatency[Latency.LatencyType.READ].ToArray());
+				after.Latency.Read.ToArray());
 			CollectionAssert.AreEqual(
 				new long[5],
-				afterNode.ConnectionLatency.ToArray());
+				afterNode.Latency.Connection.ToArray());
 			CollectionAssert.AreEqual(
 				new long[5],
-				afterNamespace.Latency[Latency.LatencyType.READ].ToArray());
+				afterNamespace.Latency.Read.ToArray());
 		}
 
 		[TestMethod]
@@ -590,24 +621,26 @@ namespace Aerospike.Test
 			call.CompleteSuccess();
 
 			MetricsTestState.AssertShape(store, shape);
-			MetricsStoreSnapshot view = store.Read();
-			MetricsNamespaceView ns = GetNamespace(view, node);
-			Assert.AreEqual(shape.Columns, view.LatencyColumns);
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(store);
+			NamespaceMetricsSnapshot ns = GetNamespace(viewNodes, node);
+			Assert.AreEqual(shape.Columns, store.Settings.Shape.Columns);
 			Assert.AreEqual(3L, ns.BytesIn);
 			Assert.AreEqual(4L, ns.BytesOut);
 			CollectionAssert.AreEqual(
 				new long[] { 1, 0, 0, 0, 0 },
-				ns.Latency[Latency.LatencyType.READ].ToArray());
+				ns.Latency.Read.ToArray());
 			CollectionAssert.AreEqual(
 				new long[] { 1, 0, 0, 0, 0 },
-				view.Nodes[node.Name].ConnectionLatency.ToArray());
+				viewNodes[node.Name].Latency.Connection.ToArray());
 			Assert.AreEqual(1L, view.ConnectionsOpened);
 			CollectionAssert.AreEqual(
 				new long[] { 1, 0, 0, 0, 0 },
 				view.TendDuration.ToArray());
 			CollectionAssert.AreEqual(
 				new long[] { 1, 0, 0, 0, 0 },
-				view.CallLatency[Latency.LatencyType.READ].ToArray());
+				view.Latency.Read.ToArray());
 		}
 
 		[TestMethod]
@@ -624,10 +657,10 @@ namespace Aerospike.Test
 			handle.Fail(ConnectionFailurePhase.Auth);
 			handle.Fail(ConnectionFailurePhase.Tls);
 
-			MetricsStoreSnapshot view = session.Read();
-			Assert.AreEqual(1L, view.ConnectionOpenFailures);
-			Assert.AreEqual(1L, view.ConnectionAuthFailures);
-			Assert.AreEqual(0L, view.ConnectionTlsFailures);
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(session);
+			Assert.AreEqual(1L, view.Validation.OpenFailures);
+			Assert.AreEqual(1L, view.Validation.AuthFailures);
+			Assert.AreEqual(0L, view.Validation.TlsHandshakeFailures);
 		}
 
 		[TestMethod]
@@ -657,17 +690,18 @@ namespace Aerospike.Test
 				node);
 			nodeSuccess.Succeed(node);
 
-			MetricsStoreSnapshot view = store.Read();
-			MetricsNodeView nodeView = view.Nodes[node.Name];
-			Assert.AreEqual(1L, view.ConnectionOpenFailures);
-			Assert.AreEqual(1L, view.ConnectionAuthFailures);
-			Assert.AreEqual(0L, view.ConnectionTlsFailures);
-			Assert.AreEqual(1L, nodeView.OpenFailures);
-			Assert.AreEqual(1L, nodeView.TlsHandshakeFailures);
-			Assert.AreEqual(0L, nodeView.AuthFailures);
-			Assert.AreEqual(1L, nodeView.ConnectionLatency.Sum());
-			Assert.IsFalse(nodeView.Namespaces.Values.Any(
-				ns => ns.Latency[Latency.LatencyType.CONN].Sum() != 0));
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(store);
+			NodeMetricsSnapshot nodeView = viewNodes[node.Name];
+			Assert.AreEqual(1L, view.Validation.OpenFailures);
+			Assert.AreEqual(1L, view.Validation.AuthFailures);
+			Assert.AreEqual(0L, view.Validation.TlsHandshakeFailures);
+			Assert.AreEqual(1L, nodeView.Connections.OpenFailures);
+			Assert.AreEqual(1L, nodeView.Connections.TlsHandshakeFailures);
+			Assert.AreEqual(0L, nodeView.Connections.AuthFailures);
+			Assert.AreEqual(1L, nodeView.Latency.Connection.Sum());
+			Assert.AreEqual(0, nodeView.Namespaces.Count);
 		}
 
 		[TestMethod]
@@ -794,11 +828,13 @@ namespace Aerospike.Test
 				new AerospikeException(ResultCode.TIMEOUT),
 				true));
 
-			MetricsStoreSnapshot view = store.Read();
-			MetricsNodeView nodeView = view.Nodes[node.Name];
-			MetricsNamespaceView firstView = nodeView.Namespaces[first];
-			MetricsNamespaceView secondView = nodeView.Namespaces[second];
-			MetricsNamespaceView unattributed = nodeView.Namespaces[string.Empty];
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(store);
+			NodeMetricsSnapshot nodeView = viewNodes[node.Name];
+			NamespaceMetricsSnapshot firstView = nodeView.Namespaces.Single(row => row.Name == first);
+			NamespaceMetricsSnapshot secondView = nodeView.Namespaces.Single(row => row.Name == second);
+			NamespaceMetricsSnapshot unattributed = nodeView.Namespaces.Single(row => row.Name == string.Empty);
 
 			Assert.AreEqual(1L, firstView.Errors);
 			Assert.AreEqual(1L, secondView.DeviceOverload);
@@ -807,15 +843,15 @@ namespace Aerospike.Test
 			Assert.AreEqual(1L, view.ClientTimeouts);
 			Assert.AreEqual(
 				1L,
-				firstView.Latency[Latency.LatencyType.BATCH].Sum());
+				firstView.Latency.Batch.Sum());
 			Assert.AreEqual(
 				1L,
-				secondView.Latency[Latency.LatencyType.BATCH].Sum());
+				secondView.Latency.Batch.Sum());
 			Assert.AreEqual(12L, unattributed.BytesIn);
 			Assert.AreEqual(34L, unattributed.BytesOut);
 			Assert.AreEqual(
 				0L,
-				unattributed.Latency[Latency.LatencyType.BATCH].Sum());
+				unattributed.Latency.Batch.Sum());
 		}
 
 		[TestMethod]
@@ -833,8 +869,8 @@ namespace Aerospike.Test
 			Assert.IsFalse(timeoutFirst.CheckTimeout());
 			timeoutFirst.Ready();
 
-			MetricsStoreSnapshot timeoutView = timeoutSession.Read();
-			Assert.AreEqual(1L, timeoutView.ConnectionOpenFailures);
+			ClusterMetricsSnapshot timeoutView = MetricsTestState.ReadCluster(timeoutSession);
+			Assert.AreEqual(1L, timeoutView.Validation.OpenFailures);
 			Assert.AreEqual(0L, timeoutView.ConnectionsOpened);
 			Assert.AreEqual(0, timeoutFirst.WriteCount);
 
@@ -848,28 +884,141 @@ namespace Aerospike.Test
 			readyFirst.Ready();
 			readyFirst.Ready();
 
-			MetricsStoreSnapshot readyView = readySession.Read();
-			Assert.AreEqual(0L, readyView.ConnectionOpenFailures);
+			ClusterMetricsSnapshot readyView = MetricsTestState.ReadCluster(readySession);
+			Assert.AreEqual(0L, readyView.Validation.OpenFailures);
 			Assert.AreEqual(1L, readyView.ConnectionsOpened);
 			Assert.AreEqual(1, readyFirst.WriteCount);
 		}
 
 		[TestMethod]
-		public void MetricsRecoveryCountsAdmissionAndTerminalOnce()
+		public void MetricsRecoveryStoreAddsEnqueuedAndAbortedCounters()
 		{
 			MetricsStore session = new(
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
 				new TestMetricsRandom());
 
-			Assert.AreEqual(0L, session.Read().RecoverEnqueued);
+			Assert.AreEqual(0L, MetricsTestState.ReadCluster(session).RecoverEnqueued);
 			session.AddRecoverEnqueued();
 			session.AddRecoverAborted();
 
-			MetricsStoreSnapshot view = session.Read();
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(session);
 			Assert.AreEqual(1L, view.RecoverEnqueued);
 			Assert.AreEqual(0L, view.RecoverCompleted);
 			Assert.AreEqual(1L, view.RecoverAborted);
+		}
+
+		[TestMethod]
+		public void MetricsRecoveryCountsAdmissionAndTerminalOnce()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			MetricsStore store = cluster.MetricsStore;
+			Node node = cluster.Nodes[0];
+			byte[] buffer = new byte[64];
+
+			// Abort twice: one aborted, and the abort of an admitted recovery stays one.
+			using (RecoverFixture first = new())
+			{
+				ConnectionRecover recover = first.Start(node);
+				recover.MarkEnqueued();
+				recover.Abort();
+				recover.Abort();
+			}
+
+			// Abort without an enqueue (admission rejected) counts one aborted.
+			using (RecoverFixture rejected = new())
+			{
+				rejected.Start(node).Abort();
+			}
+
+			// Abort after completion adds nothing.
+			using (RecoverFixture second = new())
+			{
+				ConnectionRecover recover = second.Start(node);
+				recover.MarkEnqueued();
+				second.SendEmptyResponse();
+				Assert.IsTrue(SpinWait.SpinUntil(
+					() => recover.Drain(buffer),
+					TimeSpan.FromSeconds(5)));
+				Assert.IsTrue(recover.IsComplete());
+				recover.Abort();
+			}
+
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			Assert.AreEqual(2L, view.RecoverEnqueued);
+			Assert.AreEqual(1L, view.RecoverCompleted);
+			Assert.AreEqual(2L, view.RecoverAborted);
+		}
+
+		[TestMethod]
+		public void MetricsRecoveryStartedWithOperationalOffIsNotCounted()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			MetricsPolicy off = ScriptedMetricsPolicy();
+			off.OperationalEnabled = false;
+			off.UsageEnabled = true;
+			scripted.EnableMetrics(off);
+			Cluster cluster = scripted.Cluster;
+			MetricsStore store = cluster.MetricsStore;
+			Node node = cluster.Nodes[0];
+			byte[] buffer = new byte[64];
+			using RecoverFixture fixture = new();
+			ConnectionRecover recover = fixture.Start(node);
+			recover.MarkEnqueued();
+
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Assert.AreSame(store, cluster.MetricsStore);
+			fixture.SendEmptyResponse();
+			Assert.IsTrue(SpinWait.SpinUntil(
+				() => recover.Drain(buffer),
+				TimeSpan.FromSeconds(5)));
+			Assert.IsTrue(recover.IsComplete());
+
+			// The enqueue was not counted, so the end is not counted either.
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			Assert.AreEqual(0L, view.RecoverEnqueued);
+			Assert.AreEqual(0L, view.RecoverCompleted);
+			Assert.AreEqual(0L, view.RecoverAborted);
+		}
+
+		[TestMethod]
+		public void MetricsRecoveryEndsInTheStoreThatCountedItsEnqueue()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Cluster cluster = scripted.Cluster;
+			MetricsStore first = cluster.MetricsStore;
+			Node node = cluster.Nodes[0];
+			byte[] buffer = new byte[64];
+			using RecoverFixture fixture = new();
+			ConnectionRecover recover = fixture.Start(node);
+			recover.MarkEnqueued();
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(first).RecoverEnqueued);
+
+			scripted.DisableMetrics();
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			MetricsStore second = cluster.MetricsStore;
+			Assert.AreNotSame(first, second);
+			fixture.SendEmptyResponse();
+			Assert.IsTrue(SpinWait.SpinUntil(
+				() => recover.Drain(buffer),
+				TimeSpan.FromSeconds(5)));
+			Assert.IsTrue(recover.IsComplete());
+
+			// The new store never saw the enqueue, so it counts no end. The old store is frozen.
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(second);
+			Assert.AreEqual(0L, view.RecoverEnqueued);
+			Assert.AreEqual(0L, view.RecoverCompleted);
+			Assert.AreEqual(0L, view.RecoverAborted);
+			Assert.AreEqual(0L, MetricsTestState.ReadCluster(first).RecoverCompleted);
 		}
 
 		[TestMethod]
@@ -1055,7 +1204,7 @@ namespace Aerospike.Test
 			metrics.AddBytes("ns", 5, 6);
 			metrics.AddOpened();
 
-			store.RetireNode("N1", "127.0.0.1", 3000, 0, null);
+			store.RetireNode(MetricsTestState.Runtime("N1"));
 
 			// Q1: a write through a reference that was taken before the removal is ignored.
 			metrics.AddBytes("ns", 7, 8);
@@ -1064,15 +1213,15 @@ namespace Aerospike.Test
 			metrics.AddFailure("ns", MetricsFailure.Error);
 
 			Assert.IsTrue(metrics.Retired);
-			DepartedEntry departed =
-				store.CaptureDepartures(store.Settings).Nodes.Single();
-			Assert.AreEqual(1L, departed.View.Opened);
-			Assert.AreEqual(5L, departed.View.Namespaces["ns"].BytesIn);
-			Assert.AreEqual(6L, departed.View.Namespaces["ns"].BytesOut);
-			Assert.AreEqual(0L, departed.View.Namespaces["ns"].Errors);
-			Assert.AreEqual(
-				0L,
-				departed.View.Namespaces["ns"].Latency[Latency.LatencyType.READ].Sum());
+			NodeMetricsSnapshot departed = MetricsTestState.ReadDeparted(
+				store,
+				store.CaptureDepartures().Nodes.Single());
+			NamespaceMetricsSnapshot row = MetricsTestState.FindNamespace(departed, "ns");
+			Assert.AreEqual(1L, departed.Connections.Opened);
+			Assert.AreEqual(5L, row.BytesIn);
+			Assert.AreEqual(6L, row.BytesOut);
+			Assert.AreEqual(0L, row.Errors);
+			Assert.AreEqual(0L, row.Latency.Read.Sum());
 		}
 
 		[TestMethod]
@@ -1100,8 +1249,8 @@ namespace Aerospike.Test
 			second.TrySucceed(node);
 			Assert.AreEqual(
 				2L,
-				GetNamespace(session.Read(), node)
-					.Latency[Latency.LatencyType.READ].Sum());
+				GetNamespace(session, node)
+					.Latency.Read.Sum());
 		}
 
 		[TestMethod]
@@ -1115,9 +1264,9 @@ namespace Aerospike.Test
 			status.SetCommandMetrics(session.BeginCountOnlyCall());
 
 			status.SetRowError();
-			Assert.AreEqual(1L, session.Read().BatchPartialFailures);
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(session).BatchPartialFailures);
 			status.SetRowError();
-			Assert.AreEqual(1L, session.Read().BatchPartialFailures);
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(session).BatchPartialFailures);
 		}
 
 		[TestMethod]
@@ -1132,7 +1281,7 @@ namespace Aerospike.Test
 			BatchStatus rejectedStatus = new(true);
 			rejectedStatus.SetCommandMetrics(rejected.BeginCountOnlyCall());
 			rejectedStatus.SetRowError();
-			Assert.AreEqual(0L, rejected.Read().BatchPartialFailures);
+			Assert.AreEqual(0L, MetricsTestState.ReadCluster(rejected).BatchPartialFailures);
 
 			MetricsStore sampled = new(
 				CreateInternalPolicy(),
@@ -1141,7 +1290,7 @@ namespace Aerospike.Test
 			BatchStatus earlyStatus = new(true);
 			earlyStatus.SetRowError();
 			earlyStatus.SetCommandMetrics(sampled.BeginCountOnlyCall());
-			Assert.AreEqual(1L, sampled.Read().BatchPartialFailures);
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(sampled).BatchPartialFailures);
 		}
 
 		[TestMethod]
@@ -1160,8 +1309,10 @@ namespace Aerospike.Test
 			CompleteFailure(session, node, new AerospikeException(ResultCode.DEVICE_OVERLOAD), false);
 			CompleteFailure(session, node, new AerospikeException(ResultCode.PARAMETER_ERROR), false);
 
-			MetricsStoreSnapshot view = session.Read();
-			MetricsNamespaceView ns = GetNamespace(view, node);
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(session);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(session);
+			NamespaceMetricsSnapshot ns = GetNamespace(viewNodes, node);
 			Assert.AreEqual(1L, view.ClientTimeouts);
 			Assert.AreEqual(1L, view.ServerTimeouts);
 			Assert.AreEqual(2L, ns.Timeouts);
@@ -1228,7 +1379,7 @@ namespace Aerospike.Test
 						MetricsOperation.Query,
 						ApiExecutionMode.Blocking);
 					query.CompleteAbandoned();
-					Assert.AreEqual(0L, store.Read().QueryAbandoned);
+					Assert.AreEqual(0L, MetricsTestState.ReadCluster(store).QueryAbandoned);
 				}
 			}
 
@@ -1270,16 +1421,18 @@ namespace Aerospike.Test
 			BeginReadAttempt(call).TrySucceed(node);
 			call.CompleteSuccess();
 
-			MetricsStoreSnapshot view = store.Read();
-			MetricsNamespaceView ns = GetNamespace(view, node);
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(store);
+			NamespaceMetricsSnapshot ns = GetNamespace(viewNodes, node);
 			Assert.AreEqual(1L, ns.Timeouts);
 			Assert.AreEqual(1L, ns.ClientTimeouts);
 			Assert.AreEqual(0L, ns.ServerTimeouts);
 			Assert.AreEqual(1L, ns.Errors);
-			Assert.AreEqual(1L, ns.Latency[Latency.LatencyType.READ].Sum());
+			Assert.AreEqual(1L, ns.Latency.Read.Sum());
 			Assert.AreEqual(
 				1L,
-				view.CallLatency[Latency.LatencyType.READ].Sum());
+				view.Latency.Read.Sum());
 			Assert.AreEqual(1L, view.ClientTimeouts);
 			Assert.AreEqual(2L, view.CommandRetries);
 		}
@@ -1306,12 +1459,14 @@ namespace Aerospike.Test
 					new AerospikeException(ResultCode.PARAMETER_ERROR),
 					false));
 
-			MetricsStoreSnapshot view = store.Read();
-			MetricsNamespaceView ns = GetNamespace(view, node);
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(store);
+			NamespaceMetricsSnapshot ns = GetNamespace(viewNodes, node);
 			long terminals =
 				ns.Timeouts +
 				ns.Errors +
-				ns.Latency[Latency.LatencyType.READ].Sum();
+				ns.Latency.Read.Sum();
 			Assert.AreEqual(1L, terminals);
 			Assert.IsTrue(view.ClientTimeouts == 0 || view.ClientTimeouts == 1);
 		}
@@ -1336,12 +1491,12 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				ResultCode.KEY_BUSY);
 
-			MetricsNamespaceView ns = GetNamespace(store.Read(), node);
+			NamespaceMetricsSnapshot ns = GetNamespace(store, node);
 			Assert.AreEqual(0L, ns.KeyBusy);
 			Assert.AreEqual(0L, ns.Errors);
 			Assert.AreEqual(
 				1L,
-				ns.Latency[Latency.LatencyType.BATCH].Sum());
+				ns.Latency.Batch.Sum());
 		}
 
 		[TestMethod]
@@ -1364,13 +1519,13 @@ namespace Aerospike.Test
 				ResultCode.KEY_NOT_FOUND_ERROR);
 			Assert.IsTrue(attempt.TrySucceed(node));
 
-			MetricsNamespaceView ns = GetNamespace(store.Read(), node);
+			NamespaceMetricsSnapshot ns = GetNamespace(store, node);
 			Assert.AreEqual(0L, ns.Errors);
 			Assert.AreEqual(0L, ns.KeyBusy);
 			Assert.AreEqual(0L, ns.DeviceOverload);
 			Assert.AreEqual(
 				1L,
-				ns.Latency[Latency.LatencyType.BATCH].Sum());
+				ns.Latency.Batch.Sum());
 		}
 
 		[TestMethod]
@@ -1394,7 +1549,7 @@ namespace Aerospike.Test
 				new AerospikeException(ResultCode.PARAMETER_ERROR),
 				false));
 
-			Assert.AreEqual(0, store.Read().Nodes.Count);
+			Assert.AreEqual(0, MetricsTestState.ReadNodes(store).Count);
 		}
 
 		[TestMethod]
@@ -1417,10 +1572,12 @@ namespace Aerospike.Test
 				Latency.LatencyType.WRITE));
 			command.AddRetry();
 
-			MetricsStoreSnapshot view = store.Read();
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(store);
 			Assert.AreEqual(1L, view.CommandCount);
 			Assert.AreEqual(1L, view.CommandRetries);
-			Assert.AreEqual(0, view.Nodes.Count);
+			Assert.AreEqual(0, viewNodes.Count);
 			Assert.AreEqual(errors, node.GetErrorCount());
 		}
 
@@ -1561,10 +1718,12 @@ namespace Aerospike.Test
 			session.Freeze();
 			attempt.TrySucceed(node);
 
-			MetricsStoreSnapshot view = session.Read();
-			Assert.IsFalse(view.Active);
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(session);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(session);
+			Assert.IsTrue(session.Frozen);
 			Assert.AreEqual(1L, view.CommandCount);
-			Assert.AreEqual(0, view.Nodes.Count);
+			Assert.AreEqual(0, viewNodes.Count);
 		}
 
 		[TestMethod]
@@ -1580,7 +1739,7 @@ namespace Aerospike.Test
 			session.AddTimeout(true);
 
 			Assert.IsTrue(session.Frozen);
-			Assert.AreEqual(1L, session.Read().ClientTimeouts);
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(session).ClientTimeouts);
 		}
 
 		[TestMethod]
@@ -1615,10 +1774,15 @@ namespace Aerospike.Test
 				Assert.IsTrue(first.Frozen);
 				Assert.IsFalse(second.Frozen);
 				Assert.IsTrue(held.TrySucceed(node));
-				Assert.IsFalse(second.Read().Nodes.TryGetValue(node.Name, out MetricsNodeView view) &&
-					view.Namespaces.TryGetValue(SuiteHelpers.ns, out MetricsNamespaceView ns) &&
+				NamespaceMetricsSnapshot ns =
+					MetricsTestState.ReadNodes(second).TryGetValue(
+						node.Name,
+						out NodeMetricsSnapshot view)
+					? view.Namespaces.FirstOrDefault(row => row.Name == SuiteHelpers.ns)
+					: null;
+				Assert.IsFalse(ns != null &&
 					(ns.BytesIn != 0 || ns.BytesOut != 0 ||
-						ns.Latency[Latency.LatencyType.READ].Sum() != 0));
+						ns.Latency.Read.Sum() != 0));
 			}
 			finally
 			{
@@ -1682,12 +1846,14 @@ namespace Aerospike.Test
 			});
 			attempt.TrySucceed(node);
 
-			MetricsStoreSnapshot view = session.Read();
-			MetricsNamespaceView ns = GetNamespace(view, node);
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(session);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(session);
+			NamespaceMetricsSnapshot ns = GetNamespace(viewNodes, node);
 			Assert.AreEqual(1L, view.CommandCount);
 			Assert.AreEqual(7L, ns.BytesIn);
 			Assert.AreEqual(11L, ns.BytesOut);
-			Assert.AreEqual(1L, ns.Latency[Latency.LatencyType.READ].Sum());
+			Assert.AreEqual(1L, ns.Latency.Read.Sum());
 		}
 
 		[TestMethod]
@@ -1723,13 +1889,15 @@ namespace Aerospike.Test
 			success.Succeed(node);
 			failure.Fail(ConnectionFailurePhase.Auth);
 
-			MetricsStoreSnapshot view = session.Read();
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(session);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(session);
 			Assert.AreEqual(1L, view.ConnectionsOpened);
-			Assert.AreEqual(1L, view.ConnectionOpenFailures);
-			Assert.AreEqual(1L, view.ConnectionAuthFailures);
+			Assert.AreEqual(1L, view.Validation.OpenFailures);
+			Assert.AreEqual(1L, view.Validation.AuthFailures);
 			Assert.AreEqual(
 				1L,
-				view.Nodes[node.Name].ConnectionLatency.Sum());
+				viewNodes[node.Name].Latency.Connection.Sum());
 		}
 
 		[TestMethod]
@@ -1748,7 +1916,7 @@ namespace Aerospike.Test
 			});
 			session.AddRecoverCompleted();
 
-			MetricsStoreSnapshot view = session.Read();
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(session);
 			Assert.AreEqual(1L, view.RecoverEnqueued);
 			Assert.AreEqual(1L, view.RecoverCompleted);
 		}
@@ -1769,7 +1937,7 @@ namespace Aerospike.Test
 			});
 			session.CompleteTend(startTimestamp, 0);
 
-			Assert.AreEqual(1L, session.Read().TendDuration.Sum());
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(session).TendDuration.Sum());
 		}
 
 		[TestMethod]
@@ -1781,19 +1949,22 @@ namespace Aerospike.Test
 				new TestMetricsClock(),
 				new TestMetricsRandom());
 			session.AddConnectionOpened(node);
-			session.RetireNode(
+			session.RetireNode(new NodeMetricsSnapshot(
 				node.Name,
 				node.address.Address.ToString(),
 				node.address.Port,
 				node.GetErrorRate(),
-				null);
+				null,
+				null,
+				null));
 
-			MetricsStoreSnapshot view = session.Read();
-			Assert.AreEqual(0, view.Nodes.Count);
+			Assert.AreEqual(0, MetricsTestState.ReadNodes(session).Count);
 			DepartedEntry departed =
-				session.CaptureDepartures(session.Settings).Nodes.Single();
+				session.CaptureDepartures().Nodes.Single();
 			Assert.AreEqual(node.Name, departed.Name);
-			Assert.AreEqual(1L, departed.View.Opened);
+			Assert.AreEqual(
+				1L,
+				MetricsTestState.ReadDeparted(session, departed).Connections.Opened);
 		}
 
 		[TestMethod]
@@ -1803,23 +1974,24 @@ namespace Aerospike.Test
 
 			NodeMetrics first = store.GetOrAddNode("N1");
 			first.AddOpened();
-			store.RetireNode("N1", "127.0.0.1", 3000, 0, null);
+			store.RetireNode(MetricsTestState.Runtime("N1"));
 			NodeMetrics second = store.GetOrAddNode("N1");
 			second.AddOpened();
 			first.AddClosed();
 
 			// The first object is retired: the late close is ignored (Q1). The rejoined
 			// object continues the counts of the first (Q3).
-			MetricsNodeView active = store.Read().Nodes["N1"];
+			NodeMetricsSnapshot active = MetricsTestState.ReadNodes(store)["N1"];
 			Assert.AreNotSame(first, second);
-			Assert.AreEqual(2L, active.Opened);
-			Assert.AreEqual(0L, active.Closed);
+			Assert.AreEqual(2L, active.Connections.Opened);
+			Assert.AreEqual(0L, active.Connections.Closed);
 
-			store.RetireNode("N1", "127.0.0.1", 3000, 0, null);
-			MetricsNodeView departed =
-				store.CaptureDepartures(store.Settings).Nodes.Single().View;
-			Assert.AreEqual(2L, departed.Opened);
-			Assert.AreEqual(0L, departed.Closed);
+			store.RetireNode(MetricsTestState.Runtime("N1"));
+			NodeMetricsSnapshot departed = MetricsTestState.ReadDeparted(
+				store,
+				store.CaptureDepartures().Nodes.Single());
+			Assert.AreEqual(2L, departed.Connections.Opened);
+			Assert.AreEqual(0L, departed.Connections.Closed);
 		}
 
 		[TestMethod]
@@ -1839,7 +2011,7 @@ namespace Aerospike.Test
 			{
 				Node node = CreateLifecycleNode(cluster, template, "metrics-race-" + i);
 				cluster.StartConnectionMetrics(node).Fail(ConnectionFailurePhase.Open);
-				long validationBefore = store.Read().ConnectionOpenFailures;
+				long validationBefore = MetricsTestState.ReadCluster(store).Validation.OpenFailures;
 				using ManualResetEventSlim start = new(false);
 				Task admit = Task.Run(() =>
 				{
@@ -1854,8 +2026,11 @@ namespace Aerospike.Test
 				start.Set();
 				Task.WaitAll(admit, close);
 
-				long inNode = store.GetOrAddNode(node.Name).Read(node.Name).OpenFailures;
-				long inValidation = store.Read().ConnectionOpenFailures - validationBefore;
+				long inNode = store.GetOrAddNode(node.Name).Snapshot(
+					MetricsTestState.Runtime(node.Name),
+					store.Settings.Shape,
+					true).Connections.OpenFailures;
+				long inValidation = MetricsTestState.ReadCluster(store).Validation.OpenFailures - validationBefore;
 				Assert.AreEqual(1L, inNode + inValidation, "iteration " + i);
 			}
 		}
@@ -1876,11 +2051,11 @@ namespace Aerospike.Test
 				new AerospikeException(ResultCode.KEY_NOT_FOUND_ERROR),
 				false);
 
-			MetricsNamespaceView ns = GetNamespace(session.Read(), node);
+			NamespaceMetricsSnapshot ns = GetNamespace(session, node);
 			Assert.AreEqual(11L, ns.BytesIn);
 			Assert.AreEqual(13L, ns.BytesOut);
 			Assert.AreEqual(0L, ns.Errors);
-			Assert.AreEqual(1L, ns.Latency[Latency.LatencyType.READ].Sum());
+			Assert.AreEqual(1L, ns.Latency.Read.Sum());
 		}
 
 		[TestMethod]
@@ -1937,13 +2112,15 @@ namespace Aerospike.Test
 				new TestMetricsRandom(0));
 			BeginReadAttempt(first.BeginCommandCall(Latency.LatencyType.READ))
 				.TrySucceed(node);
-			MetricsStoreSnapshot view = first.Read();
-			MetricsNamespaceView ns = GetNamespace(view, node);
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(first);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(first);
+			NamespaceMetricsSnapshot ns = GetNamespace(viewNodes, node);
 
 			AssertThrows<NotSupportedException>(() =>
-				((IDictionary<string, MetricsNodeView>)view.Nodes).Add("x", view.Nodes[node.Name]));
+				((IList<NamespaceMetricsSnapshot>)viewNodes[node.Name].Namespaces).Add(ns));
 			AssertThrows<NotSupportedException>(() =>
-				((IList<long>)ns.Latency[Latency.LatencyType.READ])[0] = 99);
+				((IList<long>)ns.Latency.Read)[0] = 99);
 		}
 
 		[TestMethod]
@@ -1958,11 +2135,13 @@ namespace Aerospike.Test
 
 			handle.Succeed(node);
 
-			MetricsStoreSnapshot view = session.Read();
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(session);
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> viewNodes =
+				MetricsTestState.ReadNodes(session);
 			Assert.AreEqual(0, clock.TimestampCallCount);
 			Assert.AreEqual(1L, view.ConnectionsOpened);
-			Assert.AreEqual(1L, view.Nodes[node.Name].Opened);
-			Assert.AreEqual(0, view.Nodes[node.Name].Namespaces.Count);
+			Assert.AreEqual(1L, viewNodes[node.Name].Connections.Opened);
+			Assert.AreEqual(0, viewNodes[node.Name].Namespaces.Count);
 		}
 
 		[TestMethod]
@@ -1979,9 +2158,9 @@ namespace Aerospike.Test
 			session.AddConnectionOpened(node);
 			session.AddConnectionClosed(node);
 
-			MetricsNodeView nodeView = session.Read().Nodes[node.Name];
-			Assert.AreEqual(1L, nodeView.Opened);
-			Assert.AreEqual(1L, nodeView.Closed);
+			NodeMetricsSnapshot nodeView = MetricsTestState.ReadNodes(session)[node.Name];
+			Assert.AreEqual(1L, nodeView.Connections.Opened);
+			Assert.AreEqual(1L, nodeView.Connections.Closed);
 		}
 
 		[TestMethod]
@@ -1998,9 +2177,9 @@ namespace Aerospike.Test
 				client.Put(null, key, new Bin("m", 1));
 				client.Get(null, key);
 
-				MetricsStoreSnapshot view = client.Cluster.ReadMetrics();
-				Assert.AreEqual(0L, view.CommandCount);
-				Assert.AreEqual(2L, view.ApiBlocking);
+				MetricsSnapshot view = client.GetMetricsSnapshot();
+				Assert.AreEqual(0L, view.Cluster.CommandCount);
+				Assert.AreEqual(2L, view.Usage.ApiBlocking);
 				Assert.AreEqual(legacyCommandCount, client.Cluster.GetCommandCount());
 			}
 			finally
@@ -2022,7 +2201,7 @@ namespace Aerospike.Test
 				client.Get(null, key);
 
 				AssertPointMetrics(
-					client.Cluster.ReadMetrics(),
+					client.GetMetricsSnapshot(),
 					ApiExecutionMode.Blocking);
 			}
 			finally
@@ -2041,7 +2220,7 @@ namespace Aerospike.Test
 				await asyncClient.Get(null, CancellationToken.None, key);
 
 				AssertPointMetrics(
-					asyncClient.Cluster.ReadMetrics(),
+					asyncClient.GetMetricsSnapshot(),
 					ApiExecutionMode.Deferred);
 			}
 			finally
@@ -2059,10 +2238,10 @@ namespace Aerospike.Test
 			{
 				client.Get(null, Array.Empty<Key>());
 
-				MetricsStoreSnapshot view = client.Cluster.ReadMetrics();
-				Assert.AreEqual(1L, view.CommandCount);
-				Assert.AreEqual(1L, view.ApiBlocking);
-				Assert.AreEqual(0, view.Nodes.Count);
+				MetricsSnapshot view = client.GetMetricsSnapshot();
+				Assert.AreEqual(1L, view.Cluster.CommandCount);
+				Assert.AreEqual(1L, view.Usage.ApiBlocking);
+				Assert.IsTrue(view.Nodes.All(node => node.Namespaces.Count == 0));
 			}
 			finally
 			{
@@ -2076,10 +2255,10 @@ namespace Aerospike.Test
 			{
 				await asyncClient.Get(null, CancellationToken.None, Array.Empty<Key>());
 
-				MetricsStoreSnapshot view = asyncClient.Cluster.ReadMetrics();
-				Assert.AreEqual(1L, view.CommandCount);
-				Assert.AreEqual(1L, view.ApiDeferred);
-				Assert.AreEqual(0, view.Nodes.Count);
+				MetricsSnapshot view = asyncClient.GetMetricsSnapshot();
+				Assert.AreEqual(1L, view.Cluster.CommandCount);
+				Assert.AreEqual(1L, view.Usage.ApiDeferred);
+				Assert.IsTrue(view.Nodes.All(node => node.Namespaces.Count == 0));
 			}
 			finally
 			{
@@ -2114,7 +2293,7 @@ namespace Aerospike.Test
 				Assert.IsFalse(exists[0]);
 				Assert.AreEqual(
 					0L,
-					asyncClient.Cluster.ReadMetrics().BatchPartialFailures);
+					asyncClient.GetMetricsSnapshot().Cluster.BatchPartialFailures);
 			}
 			finally
 			{
@@ -2195,10 +2374,10 @@ namespace Aerospike.Test
 				AssertThrows<InvalidOperationException>(() => client.DisableMetrics());
 
 				Assert.IsTrue(client.Cluster.MetricsEnabled);
-				Assert.IsTrue(client.Cluster.ReadMetrics().Active);
+				Assert.IsTrue(client.GetMetricsSnapshot().MetricsEnabled);
 
 				client.Put(null, second, new Bin("m", 2));
-				Assert.AreEqual(2L, client.Cluster.ReadMetrics().CommandCount);
+				Assert.AreEqual(2L, client.GetMetricsSnapshot().Cluster.CommandCount);
 			}
 			finally
 			{
@@ -2812,9 +2991,8 @@ namespace Aerospike.Test
 			Cluster cluster = client.Cluster;
 			Node node = cluster.Nodes[0];
 			long errors = node.GetErrorCount();
-			ApiMetricsCall call = cluster.BeginPointApiMetrics(
+			ApiMetricsCall call = cluster.BeginApiMetrics(
 				MetricsOperation.Read,
-				SuiteHelpers.ns,
 				ApiExecutionMode.Blocking);
 			MetricsCall context = cluster.CaptureMetricsCall();
 			MetricsAttempt success = BeginReadAttempt(context);
@@ -2963,9 +3141,9 @@ namespace Aerospike.Test
 			// the removed node is not counted.
 			RecordAttempt(inFlight, first, 7);
 
-			MetricsNodeView active = store.Read().Nodes[name];
-			Assert.AreEqual(16L, active.Namespaces["late"].BytesIn);
-			Assert.AreEqual(2L, active.Namespaces["late"].Latency[Latency.LatencyType.READ].Sum());
+			NodeMetricsSnapshot active = MetricsTestState.ReadNodes(store)[name];
+			Assert.AreEqual(16L, active.Namespaces.Single(row => row.Name == "late").BytesIn);
+			Assert.AreEqual(2L, active.Namespaces.Single(row => row.Name == "late").Latency.Read.Sum());
 		}
 
 		[TestMethod]
@@ -2994,7 +3172,7 @@ namespace Aerospike.Test
 				"An active node of the same name hides the departed line.");
 			RecordAttempt(BeginLateAttempt(store, "rejoin"), second, 11);
 
-			Assert.AreEqual(16L, store.Read().Nodes[name].Namespaces["rejoin"].BytesIn);
+			Assert.AreEqual(16L, MetricsTestState.ReadNodes(store)[name].Namespaces.Single(row => row.Name == "rejoin").BytesIn);
 		}
 
 		[TestMethod]
@@ -3028,7 +3206,7 @@ namespace Aerospike.Test
 				after.Cluster.Validation.AuthFailures);
 			Assert.IsFalse(after.Nodes.Any(item => item.Name == never.Name));
 			Assert.IsFalse(after.NodesDeparted.Any(item => item.Name == never.Name));
-			Assert.IsFalse(cluster.ReadMetrics().Nodes.ContainsKey(never.Name));
+			Assert.IsFalse(MetricsTestState.ReadNodes(cluster.MetricsStore).ContainsKey(never.Name));
 		}
 
 		[TestMethod]
@@ -3146,12 +3324,12 @@ namespace Aerospike.Test
 			CollectionAssert.AreEqual(
 				fieldsBefore,
 				fields.Select(field => field.GetValue(call)).ToArray());
-			MetricsStoreSnapshot view = store.Read();
+			ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(store);
 			Assert.AreEqual(0L, view.CommandCount);
 			Assert.AreEqual(0L, view.CommandRetries);
 			Assert.AreEqual(0L, view.BatchPartialFailures);
 			Assert.AreEqual(0L, view.QueryAbandoned);
-			Assert.AreEqual(0L, view.CallLatency[Latency.LatencyType.READ].Sum());
+			Assert.AreEqual(0L, view.Latency.Read.Sum());
 			Assert.AreEqual(0, clock.TimestampCallCount);
 		}
 
@@ -3193,7 +3371,7 @@ namespace Aerospike.Test
 
 			LatencyBuckets expected = store.Settings.Shape.CreateBuckets();
 			expected.AddNanoseconds(80_000_000);
-			long[] actual = store.Read().Nodes[node.Name].ConnectionLatency.ToArray();
+			long[] actual = MetricsTestState.ReadNodes(store)[node.Name].Latency.Connection.ToArray();
 
 			Assert.AreEqual(1L, actual.Sum());
 
@@ -3270,7 +3448,7 @@ namespace Aerospike.Test
 				Assert.AreEqual(
 					before.Cluster.Validation.AuthFailures + 1,
 					after.Cluster.Validation.AuthFailures);
-				Assert.IsFalse(cluster.ReadMetrics().Nodes.ContainsKey(fallback.Name));
+				Assert.IsFalse(MetricsTestState.ReadNodes(cluster.MetricsStore).ContainsKey(fallback.Name));
 			}
 			finally
 			{
@@ -3449,9 +3627,9 @@ namespace Aerospike.Test
 
 			Assert.AreNotSame(first.GetMetrics(), second.GetMetrics());
 			Assert.IsTrue(first.GetMetrics().Retired);
-			MetricsNodeView active = store.Read().Nodes[name];
-			Assert.AreEqual(16L, active.Namespaces["replace"].BytesIn);
-			Assert.AreEqual(2L, active.Namespaces["replace"].Latency[Latency.LatencyType.READ].Sum());
+			NodeMetricsSnapshot active = MetricsTestState.ReadNodes(store)[name];
+			Assert.AreEqual(16L, active.Namespaces.Single(row => row.Name == "replace").BytesIn);
+			Assert.AreEqual(2L, active.Namespaces.Single(row => row.Name == "replace").Latency.Read.Sum());
 			Assert.AreEqual(
 				0,
 				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == name),
@@ -3475,13 +3653,13 @@ namespace Aerospike.Test
 			scripted.EnableMetrics(ScriptedMetricsPolicy());
 			MetricsStore second = cluster.MetricsStore;
 			node.GetMetrics().AddOpened();
-			Assert.IsTrue(second.Read().Nodes.ContainsKey(node.Name));
+			Assert.IsTrue(MetricsTestState.ReadNodes(second).ContainsKey(node.Name));
 
 			// The tend removes the node later. The new store gets its departed line and no
 			// live entry stays.
 			RemoveClusterNode(cluster, node);
 
-			Assert.IsFalse(second.Read().Nodes.ContainsKey(node.Name));
+			Assert.IsFalse(MetricsTestState.ReadNodes(second).ContainsKey(node.Name));
 			Assert.AreEqual(
 				1,
 				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == node.Name));
@@ -3510,7 +3688,7 @@ namespace Aerospike.Test
 			Assert.IsNull(ghost.GetMetrics());
 			RecordAttempt(BeginLateAttempt(store, "ghost"), ghost, 9);
 
-			Assert.IsFalse(store.Read().Nodes.ContainsKey(name));
+			Assert.IsFalse(MetricsTestState.ReadNodes(store).ContainsKey(name));
 			Assert.AreEqual(
 				1,
 				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == name));
@@ -3637,9 +3815,18 @@ namespace Aerospike.Test
 			return (AsyncCluster)field.GetValue(SuiteHelpers.asyncClient);
 		}
 
-		private static MetricsNamespaceView GetNamespace(MetricsStoreSnapshot view, Node node)
+		private static NamespaceMetricsSnapshot GetNamespace(
+			IReadOnlyDictionary<string, NodeMetricsSnapshot> nodes,
+			Node node)
 		{
-			return view.Nodes[node.Name].Namespaces[SuiteHelpers.ns];
+			return MetricsTestState.FindNamespace(nodes[node.Name], SuiteHelpers.ns);
+		}
+
+		private static NamespaceMetricsSnapshot GetNamespace(MetricsStore store, Node node)
+		{
+			return MetricsTestState.FindNamespace(
+				MetricsTestState.ReadNodes(store)[node.Name],
+				SuiteHelpers.ns);
 		}
 
 		private static void CompleteFailure(
@@ -3653,31 +3840,34 @@ namespace Aerospike.Test
 		}
 
 		private static void AssertPointMetrics(
-			MetricsStoreSnapshot view,
+			MetricsSnapshot view,
 			ApiExecutionMode expectedMode)
 		{
 			Assert.IsNotNull(view);
-			Assert.AreEqual(2L, view.CommandCount);
+			Assert.AreEqual(2L, view.Cluster.CommandCount);
 			Assert.AreEqual(
 				expectedMode == ApiExecutionMode.Blocking ? 2L : 0L,
-				view.ApiBlocking);
+				view.Usage.ApiBlocking);
 			Assert.AreEqual(
 				expectedMode == ApiExecutionMode.Deferred ? 2L : 0L,
-				view.ApiDeferred);
+				view.Usage.ApiDeferred);
 
 			long bytesIn = 0;
 			long bytesOut = 0;
 			long reads = 0;
 			long writes = 0;
 
-			foreach (MetricsNodeView node in view.Nodes.Values)
+			foreach (NodeMetricsSnapshot node in view.Nodes)
 			{
-				if (node.Namespaces.TryGetValue(SuiteHelpers.ns, out MetricsNamespaceView ns))
+				NamespaceMetricsSnapshot ns =
+					node.Namespaces.FirstOrDefault(row => row.Name == SuiteHelpers.ns);
+
+				if (ns != null)
 				{
 					bytesIn += ns.BytesIn;
 					bytesOut += ns.BytesOut;
-					reads += ns.Latency[Latency.LatencyType.READ].Sum();
-					writes += ns.Latency[Latency.LatencyType.WRITE].Sum();
+					reads += ns.Latency.Read.Sum();
+					writes += ns.Latency.Write.Sum();
 				}
 			}
 
@@ -3704,7 +3894,7 @@ namespace Aerospike.Test
 		}
 
 		private static long CallReadLatencyCount(MetricsStore store) =>
-			store.Read().CallLatency[Latency.LatencyType.READ].Sum();
+			MetricsTestState.ReadCluster(store).Latency.Read.Sum();
 
 		[TestMethod]
 		public void MetricsCallCompletesAtMostOnce()
@@ -3778,7 +3968,7 @@ namespace Aerospike.Test
 			call.CompleteAbandoned();
 			call.CompleteAbandoned();
 			call.CompleteSuccess();
-			Assert.AreEqual(1L, store.Read().QueryAbandoned);
+			Assert.AreEqual(1L, MetricsTestState.ReadCluster(store).QueryAbandoned);
 		}
 
 		[TestMethod]
@@ -3790,17 +3980,15 @@ namespace Aerospike.Test
 
 			try
 			{
-				using (ApiMetricsCall done = cluster.BeginPointApiMetrics(
+				using (ApiMetricsCall done = cluster.BeginApiMetrics(
 					MetricsOperation.Read,
-					SuiteHelpers.ns,
 					ApiExecutionMode.Blocking))
 				{
 					cluster.CaptureMetricsCall().CompleteSuccess();
 				}
 
-				using ApiMetricsCall inFlight = cluster.BeginPointApiMetrics(
+				using ApiMetricsCall inFlight = cluster.BeginApiMetrics(
 					MetricsOperation.Read,
-					SuiteHelpers.ns,
 					ApiExecutionMode.Blocking);
 				MetricsCall context = cluster.CaptureMetricsCall();
 				client.DisableMetrics();
@@ -3836,17 +4024,15 @@ namespace Aerospike.Test
 				MetricsSnapshot after;
 
 				// Control: a completion before the close changes the counts.
-				using (ApiMetricsCall done = cluster.BeginPointApiMetrics(
+				using (ApiMetricsCall done = cluster.BeginApiMetrics(
 					MetricsOperation.Read,
-					SuiteHelpers.ns,
 					ApiExecutionMode.Blocking))
 				{
 					cluster.CaptureMetricsCall().CompleteSuccess();
 				}
 
-				using (ApiMetricsCall inFlight = cluster.BeginPointApiMetrics(
+				using (ApiMetricsCall inFlight = cluster.BeginApiMetrics(
 					MetricsOperation.Read,
-					SuiteHelpers.ns,
 					ApiExecutionMode.Blocking))
 				{
 					MetricsCall context = cluster.CaptureMetricsCall();
@@ -3987,6 +4173,51 @@ namespace Aerospike.Test
 			public void Export(MetricsSnapshot snapshot)
 			{
 				Snapshot = snapshot;
+			}
+		}
+
+		/// <summary>
+		/// A connection to a loopback listener, with its own pool, for the recover tests.
+		/// </summary>
+		private sealed class RecoverFixture : IDisposable
+		{
+			private readonly TcpListener listener;
+			private readonly Socket peer;
+			private readonly Connection connection;
+
+			internal RecoverFixture()
+			{
+				listener = new TcpListener(IPAddress.Loopback, 0);
+				listener.Start();
+				Task<Socket> accepted = listener.AcceptSocketAsync();
+				connection = new Connection(
+					new IPEndPoint(
+						IPAddress.Loopback,
+						((IPEndPoint)listener.LocalEndpoint).Port),
+					5000,
+					null,
+					new Pool<Connection>(0, 1));
+				peer = accepted.GetAwaiter().GetResult();
+			}
+
+			internal ConnectionRecover Start(Node node)
+			{
+				Connection.ReadTimeout timeout =
+					new(new byte[8], 0, 8, Command.STATE_READ_HEADER);
+				return new ConnectionRecover(connection, node, 1000, timeout, true);
+			}
+
+			/// <summary>One proto header that announces an empty body.</summary>
+			internal void SendEmptyResponse()
+			{
+				peer.Send(new byte[8]);
+			}
+
+			public void Dispose()
+			{
+				connection.Close();
+				peer.Dispose();
+				listener.Stop();
 			}
 		}
 

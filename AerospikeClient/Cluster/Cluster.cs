@@ -2128,38 +2128,7 @@ namespace Aerospike.Client
 			return ReferenceEquals(scope.Cluster, this) ? scope.Call : null;
 		}
 
-		internal ApiMetricsCall BeginPointApiMetrics(
-			MetricsOperation operation,
-			string ns,
-			ApiExecutionMode mode)
-		{
-			return BeginApiMetrics(operation, mode);
-		}
-
-		internal ApiMetricsCall BeginPointApiMetrics(
-			string ns,
-			Latency.LatencyType latencyType,
-			ApiExecutionMode mode)
-		{
-			MetricsOperation operation = latencyType == Latency.LatencyType.WRITE
-				? MetricsOperation.Write
-				: MetricsOperation.Read;
-			return BeginApiMetrics(operation, mode);
-		}
-
-		internal ApiMetricsCall BeginCoordinatorApiMetrics(
-			MetricsOperation operation,
-			ApiExecutionMode mode)
-		{
-			return BeginApiMetrics(operation, mode);
-		}
-
-		internal ApiMetricsCall BeginCoordinatorApiMetrics(ApiExecutionMode mode)
-		{
-			return BeginApiMetrics(MetricsOperation.Batch, mode);
-		}
-
-		private ApiMetricsCall BeginApiMetrics(
+		internal ApiMetricsCall BeginApiMetrics(
 			MetricsOperation operation,
 			ApiExecutionMode mode)
 		{
@@ -2175,16 +2144,6 @@ namespace Aerospike.Client
 				? default
 				: new MetricsScope(this, owned, false);
 			return new ApiMetricsCall(this, previous, owned);
-		}
-
-		internal void RecordEmptyBatchMetrics(ApiExecutionMode mode)
-		{
-			MetricsScope scope = apiMetricsScope;
-
-			if (ReferenceEquals(scope.Cluster, this))
-			{
-				scope.Call.CompleteSuccess();
-			}
 		}
 
 		internal ApiMetricsCall BeginApiMetricsDelegation()
@@ -2211,11 +2170,6 @@ namespace Aerospike.Client
 			return metricsManager.BuildSnapshot();
 		}
 
-		internal MetricsStoreSnapshot ReadMetrics(
-			MetricsProcessSampler processSampler = null)
-		{
-			return metricsManager.ReadStoreSnapshot(processSampler);
-		}
 
 		/// <summary>
 		/// Start a connection open. The result is null when metrics are off. A node of null
@@ -2246,26 +2200,6 @@ namespace Aerospike.Client
 		/// </summary>
 		internal IMetricsClock MetricsClock => metricsStore?.Clock ?? SystemMetricsClock.Instance;
 
-		internal void RecordConnectionClosed(Node node)
-		{
-			MetricsStore store = metricsStore;
-
-			if (store is { Frozen: false })
-			{
-				store.AddConnectionClosed(node);
-			}
-		}
-
-		internal void RecordPoolExhausted(Node node)
-		{
-			MetricsStore store = metricsStore;
-
-			if (store is { Frozen: false })
-			{
-				store.AddPoolExhausted(node);
-			}
-		}
-
 		internal void RecordConnectionFailure(
 			Node node,
 			ConnectionFailurePhase phase,
@@ -2289,26 +2223,6 @@ namespace Aerospike.Client
 					phase,
 					opening);
 			}
-		}
-
-		internal void RecordRecoverEnqueued()
-		{
-			metricsStore?.AddRecoverEnqueued();
-		}
-
-		internal void RecordRecoverCompleted()
-		{
-			metricsStore?.AddRecoverCompleted();
-		}
-
-		internal void RecordRecoverAborted()
-		{
-			metricsStore?.AddRecoverAborted();
-		}
-
-		internal void RecordImmediateTimeout()
-		{
-			metricsStore?.AddImmediateTimeout();
 		}
 
 		/// <summary>

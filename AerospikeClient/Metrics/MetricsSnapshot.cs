@@ -158,18 +158,34 @@ namespace Aerospike.Client
 			ClientVersion = clientVersion ?? string.Empty;
 			ClusterName = clusterName ?? string.Empty;
 			AppId = appId ?? string.Empty;
-			Labels = SnapshotCollections.Copy(labels);
+			Labels = MetricsSnapshot.Copy(labels);
 			LatencyUnit = latencyUnit;
 			LatencyColumns = latencyColumns;
 			LatencyShift = latencyShift;
 			Cluster = cluster ?? ClusterMetricsSnapshot.Empty;
 			Usage = usage ?? UsageMetricsSnapshot.Empty;
-			Nodes = SnapshotCollections.Copy(nodes);
-			NodesDeparted = SnapshotCollections.Copy(nodesDeparted);
+			Nodes = MetricsSnapshot.Copy(nodes);
+			NodesDeparted = MetricsSnapshot.Copy(nodesDeparted);
 			NodesDepartedPossiblyTruncated = nodesDepartedPossiblyTruncated;
 			File = file ?? MetricsFileFields.Empty;
-			FileNodes = fileNodes == null ? Nodes : SnapshotCollections.Copy(fileNodes);
+			FileNodes = fileNodes == null ? Nodes : MetricsSnapshot.Copy(fileNodes);
 			Departures = departures;
+		}
+
+		internal static IReadOnlyList<T> Copy<T>(IEnumerable<T> source)
+		{
+			return source == null
+				? Array.Empty<T>()
+				: Array.AsReadOnly(source.ToArray());
+		}
+
+		internal static IReadOnlyDictionary<string, string> Copy(
+			IReadOnlyDictionary<string, string> source)
+		{
+			Dictionary<string, string> copy = source == null
+				? new Dictionary<string, string>(StringComparer.Ordinal)
+				: new Dictionary<string, string>(source, StringComparer.Ordinal);
+			return new ReadOnlyDictionary<string, string>(copy);
 		}
 	}
 
@@ -285,7 +301,7 @@ namespace Aerospike.Client
 			QueryAbandoned = queryAbandoned;
 			CpuPercent = cpuPercent;
 			MemoryBytes = memoryBytes;
-			TendDuration = SnapshotCollections.Copy(tendDuration);
+			TendDuration = MetricsSnapshot.Copy(tendDuration);
 		}
 	}
 
@@ -388,6 +404,9 @@ namespace Aerospike.Client
 		/// <summary>Always-on <see cref="Node"/> counts of every namespace (file-only).</summary>
 		internal IReadOnlyDictionary<string, MetricsNamespaceFile> FileNamespaces { get; }
 
+		private static readonly IReadOnlyDictionary<string, MetricsNamespaceFile> EmptyFileNamespaces =
+			new Dictionary<string, MetricsNamespaceFile>(StringComparer.Ordinal);
+
 		internal NodeMetricsSnapshot(
 			string name,
 			string address,
@@ -406,11 +425,10 @@ namespace Aerospike.Client
 			ErrorRate = errorRate;
 			Connections = connections ?? ConnectionMetricsSnapshot.Empty;
 			Latency = latency ?? NodeLatencyMetricsSnapshot.Empty;
-			Namespaces = SnapshotCollections.Copy(namespaces);
+			Namespaces = MetricsSnapshot.Copy(namespaces);
 			FileSyncConnections = fileSyncConnections ?? new ConnectionStats(0, 0, 0, 0);
 			FileAsyncConnections = fileAsyncConnections ?? new ConnectionStats(0, 0, 0, 0);
-			FileNamespaces = fileNamespaces ??
-				MetricsNodeFile.Empty.Namespaces;
+			FileNamespaces = fileNamespaces ?? EmptyFileNamespaces;
 		}
 	}
 
@@ -516,10 +534,10 @@ namespace Aerospike.Client
 			IEnumerable<long> batch = null,
 			IEnumerable<long> query = null)
 		{
-			Read = SnapshotCollections.Copy(read);
-			Write = SnapshotCollections.Copy(write);
-			Batch = SnapshotCollections.Copy(batch);
-			Query = SnapshotCollections.Copy(query);
+			Read = MetricsSnapshot.Copy(read);
+			Write = MetricsSnapshot.Copy(write);
+			Batch = MetricsSnapshot.Copy(batch);
+			Query = MetricsSnapshot.Copy(query);
 		}
 	}
 
@@ -535,7 +553,7 @@ namespace Aerospike.Client
 
 		internal NodeLatencyMetricsSnapshot(IEnumerable<long> connection = null)
 		{
-			Connection = SnapshotCollections.Copy(connection);
+			Connection = MetricsSnapshot.Copy(connection);
 		}
 	}
 
@@ -564,10 +582,10 @@ namespace Aerospike.Client
 			IEnumerable<long> batch = null,
 			IEnumerable<long> query = null)
 		{
-			Read = SnapshotCollections.Copy(read);
-			Write = SnapshotCollections.Copy(write);
-			Batch = SnapshotCollections.Copy(batch);
-			Query = SnapshotCollections.Copy(query);
+			Read = MetricsSnapshot.Copy(read);
+			Write = MetricsSnapshot.Copy(write);
+			Batch = MetricsSnapshot.Copy(batch);
+			Query = MetricsSnapshot.Copy(query);
 		}
 	}
 
@@ -593,25 +611,6 @@ namespace Aerospike.Client
 			ApiBlocking = apiBlocking;
 			ApiDeferred = apiDeferred;
 			ApiBackground = apiBackground;
-		}
-	}
-
-	internal static class SnapshotCollections
-	{
-		internal static IReadOnlyList<T> Copy<T>(IEnumerable<T> source)
-		{
-			return source == null
-				? Array.Empty<T>()
-				: Array.AsReadOnly(source.ToArray());
-		}
-
-		internal static IReadOnlyDictionary<string, string> Copy(
-			IReadOnlyDictionary<string, string> source)
-		{
-			Dictionary<string, string> copy = source == null
-				? new Dictionary<string, string>(StringComparer.Ordinal)
-				: new Dictionary<string, string>(source, StringComparer.Ordinal);
-			return new ReadOnlyDictionary<string, string>(copy);
 		}
 	}
 
@@ -663,47 +662,6 @@ namespace Aerospike.Client
 			DelayQueueTimeoutCount = delayQueueTimeoutCount;
 			AsyncThreadsInUse = asyncThreadsInUse;
 			AsyncCompletionPortsInUse = asyncCompletionPortsInUse;
-		}
-	}
-
-	/// <summary>
-	/// The always-on <see cref="Node"/> values of one node line of the learn-metrics file:
-	/// connection stats and the error, timeout and key busy counts by namespace.
-	/// </summary>
-	internal sealed class MetricsNodeFile
-	{
-		internal static readonly MetricsNodeFile Empty = new(
-			new ConnectionStats(0, 0, 0, 0),
-			new ConnectionStats(0, 0, 0, 0),
-			new Dictionary<string, MetricsNamespaceFile>(StringComparer.Ordinal));
-
-		internal readonly ConnectionStats SyncConnections;
-		internal readonly ConnectionStats AsyncConnections;
-		internal readonly IReadOnlyDictionary<string, MetricsNamespaceFile> Namespaces;
-
-		internal MetricsNodeFile(
-			ConnectionStats syncConnections,
-			ConnectionStats asyncConnections,
-			IReadOnlyDictionary<string, MetricsNamespaceFile> namespaces)
-		{
-			SyncConnections = syncConnections;
-			AsyncConnections = asyncConnections;
-			Namespaces = namespaces;
-		}
-
-		/// <summary>
-		/// Read the always-on values of a node.
-		/// </summary>
-		internal static MetricsNodeFile Capture(Node node)
-		{
-			ConnectionStats sync = node.GetConnectionStats();
-			ConnectionStats async = node is AsyncNode asyncNode
-				? asyncNode.GetAsyncConnectionStats()
-				: new ConnectionStats(0, 0, 0, 0);
-			return new MetricsNodeFile(
-				sync,
-				async,
-				node.GetFileNamespaces());
 		}
 	}
 

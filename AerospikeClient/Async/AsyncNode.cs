@@ -180,7 +180,7 @@ namespace Aerospike.Client
 			if (asyncConnQueue.IncrTotal() > asyncConnQueue.Capacity)
 			{
 				asyncConnQueue.DecrTotal();
-				cluster.RecordPoolExhausted(this);
+				cluster.MetricsStore?.AddPoolExhausted(this);
 				throw new AerospikeException.Connection(ResultCode.NO_MORE_CONNECTIONS,
 					"Async max connections " + cluster.asyncMaxConnsPerNode + " would be exceeded.");
 			}

@@ -257,9 +257,8 @@ namespace Aerospike.Test
 			{
 				using AsyncRaceHarness harness = new();
 
-				using (ApiMetricsCall failed = cluster.BeginPointApiMetrics(
+				using (ApiMetricsCall failed = cluster.BeginApiMetrics(
 					MetricsOperation.Write,
-					SuiteHelpers.ns,
 					ApiExecutionMode.Deferred))
 				{
 					MetricsCall call = cluster.CaptureMetricsCall();
@@ -280,9 +279,8 @@ namespace Aerospike.Test
 					"The internal command completed the call as a success.");
 
 				// Control: the user's own command completes the call.
-				using (ApiMetricsCall succeeded = cluster.BeginPointApiMetrics(
+				using (ApiMetricsCall succeeded = cluster.BeginApiMetrics(
 					MetricsOperation.Write,
-					SuiteHelpers.ns,
 					ApiExecutionMode.Deferred))
 				{
 					AsyncRun write = harness.Start(0, useAmbientCall: true);
@@ -517,16 +515,16 @@ namespace Aerospike.Test
 
 			internal AttemptTotals Read()
 			{
-				MetricsStoreSnapshot view = Store.Read();
-				MetricsNamespaceView ns = null;
+				ClusterMetricsSnapshot view = MetricsTestState.ReadCluster(Store);
+				NamespaceMetricsSnapshot ns = null;
 
-				if (view.Nodes.TryGetValue(Node.Name, out MetricsNodeView nodeView))
+				if (MetricsTestState.ReadNodes(Store).TryGetValue(Node.Name, out NodeMetricsSnapshot nodeView))
 				{
-					nodeView.Namespaces.TryGetValue(SuiteHelpers.ns, out ns);
+					ns = nodeView.Namespaces.FirstOrDefault(row => row.Name == SuiteHelpers.ns);
 				}
 
 				return new AttemptTotals(
-					ns?.Latency[Latency.LatencyType.READ].Sum() ?? 0,
+					ns?.Latency.Read.Sum() ?? 0,
 					ns?.Timeouts ?? 0,
 					ns?.ClientTimeouts ?? 0,
 					ns?.Errors ?? 0,

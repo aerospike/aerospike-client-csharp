@@ -244,7 +244,7 @@ namespace Aerospike.Client
 						}
 						else
 						{
-							cluster.RecordImmediateTimeout();
+							cluster.MetricsStore?.AddImmediateTimeout();
 							// Match Java closeConnection: count toward maxErrorRate (CloseConnection alone does not).
 							node.CloseConnectionOnError(conn);
 						}

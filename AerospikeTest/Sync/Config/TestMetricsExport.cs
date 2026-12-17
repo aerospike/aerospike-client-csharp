@@ -1506,7 +1506,7 @@ namespace Aerospike.Test
 
 			IReadOnlyList<object> identities = MetricsTestState.Identities(store);
 			scope.Client.GetMetricsSnapshot();
-			cluster.ReadMetrics();
+			MetricsTestState.ReadNodes(store);
 			MetricsTestState.AssertSameIdentities(
 				identities,
 				MetricsTestState.Identities(store));
@@ -1572,9 +1572,9 @@ namespace Aerospike.Test
 						metrics.BytesInCounter.GetCountByNS(SuiteHelpers.ns));
 					Assert.AreEqual(
 						1L,
-						cluster.ReadMetrics().Nodes[node.Name]
-							.Namespaces["metrics-prepare-failure"]
-							.Latency[Latency.LatencyType.READ].Sum());
+						MetricsTestState.FindNamespace(
+							MetricsTestState.ReadNodes(store)[node.Name],
+							"metrics-prepare-failure").Latency.Read.Sum());
 				}
 
 				AssertThrows<InvalidOperationException>(() =>
@@ -1652,7 +1652,9 @@ namespace Aerospike.Test
 				MetricsSettings previousConfig = store.Settings;
 				MetricsReporter reporter = manager.Reporter;
 				Assert.IsNotNull(reporter);
-				MetricsStoreSnapshot before = cluster.ReadMetrics();
+				long[] before = MetricsTestState.FindNamespace(
+					MetricsTestState.ReadNodes(store)[node.Name],
+					"metrics-commit-failure").Latency.Read.ToArray();
 				MetricsPolicy candidate = new(previousPolicy)
 				{
 					LatencyColumns = 5
@@ -1688,12 +1690,11 @@ namespace Aerospike.Test
 					41L,
 					metrics.BytesInCounter.GetCountByNS(SuiteHelpers.ns));
 
-				MetricsStoreSnapshot after = cluster.ReadMetrics();
 				CollectionAssert.AreEqual(
-					before.Nodes[node.Name].Namespaces["metrics-commit-failure"]
-						.Latency[Latency.LatencyType.READ].ToArray(),
-					after.Nodes[node.Name].Namespaces["metrics-commit-failure"]
-						.Latency[Latency.LatencyType.READ].ToArray());
+					before,
+					MetricsTestState.FindNamespace(
+						MetricsTestState.ReadNodes(store)[node.Name],
+						"metrics-commit-failure").Latency.Read.ToArray());
 				Assert.AreEqual(3, client.GetMetricsSnapshot().LatencyColumns);
 			}
 			finally
@@ -2145,10 +2146,20 @@ namespace Aerospike.Test
 			int port,
 			int errorRate,
 			Action<NodeMetrics> write,
-			MetricsNodeFile file)
+			NodeMetricsSnapshot file = null)
 		{
 			write(store.GetOrAddNode(name));
-			store.RetireNode(name, address, port, errorRate, file);
+			store.RetireNode(new NodeMetricsSnapshot(
+				name,
+				address,
+				port,
+				errorRate,
+				null,
+				null,
+				null,
+				file?.FileSyncConnections,
+				file?.FileAsyncConnections,
+				file?.FileNamespaces));
 		}
 
 		[TestMethod]
@@ -2162,23 +2173,22 @@ namespace Aerospike.Test
 				"127.0.0.1",
 				3000,
 				0,
-				metrics => metrics.AddOpened(),
-				MetricsNodeFile.Empty);
+				metrics => metrics.AddOpened());
 
-			MetricsDepartureCapture first = store.CaptureDepartures(store.Settings);
+			MetricsDepartureCapture first = store.CaptureDepartures();
 			Assert.AreEqual(1, first.Nodes.Count);
-			Assert.AreEqual(1L, first.Nodes[0].View.Opened);
+			Assert.AreEqual(1L, MetricsTestState.ReadDeparted(store, first.Nodes[0]).Connections.Opened);
 
 			store.AcknowledgeDepartures(first);
 			Assert.AreEqual(
 				0,
-				store.CaptureDepartures(store.Settings).Nodes.Count,
+				store.CaptureDepartures().Nodes.Count,
 				"An exported departure is not exported again.");
 
 			// The final copy stays as the seed of a rejoin (Q3).
 			NodeMetrics rejoined = store.GetOrAddNode("N1");
 			rejoined.AddOpened();
-			Assert.AreEqual(2L, store.Read().Nodes["N1"].Opened);
+			Assert.AreEqual(2L, MetricsTestState.ReadNodes(store)["N1"].Connections.Opened);
 		}
 
 		[TestMethod]
@@ -2195,16 +2205,15 @@ namespace Aerospike.Test
 					"127.0.0.1",
 					3000,
 					0,
-					metrics => metrics.AddOpened(),
-					MetricsNodeFile.Empty);
+					metrics => metrics.AddOpened());
 			}
 
-			MetricsDepartureCapture capture = store.CaptureDepartures(store.Settings);
+			MetricsDepartureCapture capture = store.CaptureDepartures();
 			Assert.AreEqual(256, capture.Nodes.Count);
 			Assert.IsTrue(capture.PossiblyTruncated);
 
 			store.AcknowledgeDepartures(capture);
-			MetricsDepartureCapture after = store.CaptureDepartures(store.Settings);
+			MetricsDepartureCapture after = store.CaptureDepartures();
 			Assert.IsFalse(after.PossiblyTruncated);
 
 			AddDeparture(
@@ -2213,16 +2222,15 @@ namespace Aerospike.Test
 				"127.0.0.1",
 				3000,
 				0,
-				metrics => metrics.AddOpened(),
-				MetricsNodeFile.Empty);
+				metrics => metrics.AddOpened());
 			MetricsDepartureCapture recovered =
-				store.CaptureDepartures(store.Settings);
+				store.CaptureDepartures();
 			Assert.IsTrue(recovered.Nodes.Any(node => node.Name == "N257"));
 
 			// An exported entry stays as a seed until the map needs the space. The newest
 			// one is still there.
 			store.GetOrAddNode("N255").AddOpened();
-			Assert.AreEqual(2L, store.Read().Nodes["N255"].Opened);
+			Assert.AreEqual(2L, MetricsTestState.ReadNodes(store)["N255"].Connections.Opened);
 		}
 
 		[TestMethod]
@@ -2239,17 +2247,18 @@ namespace Aerospike.Test
 					"127.0.0.1",
 					3000,
 					0,
-					metrics => metrics.AddOpened(),
-					MetricsNodeFile.Empty);
+					metrics => metrics.AddOpened());
 			}
 
-			MetricsDepartureCapture capture = store.CaptureDepartures(store.Settings);
+			MetricsDepartureCapture capture = store.CaptureDepartures();
 			Assert.AreEqual(1, capture.Nodes.Count);
-			Assert.AreEqual(257L, capture.Nodes.Single().View.Opened);
+			Assert.AreEqual(
+				257L,
+				MetricsTestState.ReadDeparted(store, capture.Nodes.Single()).Connections.Opened);
 			Assert.IsFalse(capture.PossiblyTruncated);
 
 			store.AcknowledgeDepartures(capture);
-			MetricsDepartureCapture after = store.CaptureDepartures(store.Settings);
+			MetricsDepartureCapture after = store.CaptureDepartures();
 			Assert.AreEqual(0, after.Nodes.Count);
 			Assert.IsFalse(after.PossiblyTruncated);
 		}
@@ -2265,10 +2274,9 @@ namespace Aerospike.Test
 				"127.0.0.1",
 				3000,
 				0,
-				metrics => metrics.AddOpened(),
-				MetricsNodeFile.Empty);
+				metrics => metrics.AddOpened());
 			MetricsDepartureCapture departed =
-				store.CaptureDepartures(store.Settings);
+				store.CaptureDepartures();
 
 			NodeMetrics second = store.GetOrAddNode("N1");
 			second.AddOpened();
@@ -2276,17 +2284,19 @@ namespace Aerospike.Test
 
 			Assert.AreEqual(
 				0,
-				store.CaptureDepartures(store.Settings).Nodes.Count,
+				store.CaptureDepartures().Nodes.Count,
 				"An active node of the same name hides the departed output.");
-			Assert.AreEqual(2L, store.Read().Nodes["N1"].Opened);
+			Assert.AreEqual(2L, MetricsTestState.ReadNodes(store)["N1"].Connections.Opened);
 
-			store.RetireNode("N1", "127.0.0.2", 3000, 0, MetricsNodeFile.Empty);
+			store.RetireNode(MetricsTestState.Runtime("N1"));
 			store.AcknowledgeDepartures(departed);
 
 			MetricsDepartureCapture repeated =
-				store.CaptureDepartures(store.Settings);
+				store.CaptureDepartures();
 			Assert.AreEqual(1, repeated.Nodes.Count);
-			Assert.AreEqual(2L, repeated.Nodes.Single().View.Opened);
+			Assert.AreEqual(
+				2L,
+				MetricsTestState.ReadDeparted(store, repeated.Nodes.Single()).Connections.Opened);
 		}
 
 		[TestMethod]
@@ -2312,8 +2322,7 @@ namespace Aerospike.Test
 						"test",
 						Latency.LatencyType.READ,
 						5_000_000);
-				},
-				MetricsNodeFile.Empty);
+				});
 
 			MetricsPolicy replacementPolicy = new(originalPolicy)
 			{
@@ -2322,16 +2331,24 @@ namespace Aerospike.Test
 				LatencyUnit = MetricsLatencyUnit.Microseconds
 			};
 			MetricsDepartureCapture capture =
-				store.CaptureDepartures(
-					new MetricsSettings(replacementPolicy));
+				store.CaptureDepartures();
 			DepartedEntry departed = capture.Nodes.Single();
-			MetricsNamespaceView canonical =
-				departed.View.Namespaces["test"];
+			NodeMetricsSnapshot node = departed.Final.Snapshot(
+				departed.Runtime,
+				new MetricsSettings(replacementPolicy).Shape,
+				true);
+			NamespaceMetricsSnapshot canonical =
+				MetricsTestState.FindNamespace(node, "test");
 
 			Assert.AreEqual(1L, canonical.Errors);
-			Assert.IsTrue(canonical.Latency.Values.All(
-				buckets => buckets.Count == 5 &&
-					buckets.All(value => value == 0)));
+			Assert.IsTrue(new[]
+			{
+				canonical.Latency.Read,
+				canonical.Latency.Write,
+				canonical.Latency.Batch,
+				canonical.Latency.Query,
+				node.Latency.Connection
+			}.All(buckets => buckets.Count == 5 && buckets.All(value => value == 0)));
 		}
 
 		[TestMethod]
@@ -2359,10 +2376,12 @@ namespace Aerospike.Test
 			// The always-on node counters restart when a node rejoins (7.6 rule 6), so the
 			// file fields are those of the latest node. The store counts continue.
 			DepartedEntry departed =
-				store.CaptureDepartures(store.Settings).Nodes.Single();
-			Assert.AreEqual(3L, departed.File.Namespaces["test"].Errors);
-			Assert.AreEqual(2, departed.File.SyncConnections.opened);
-			Assert.AreEqual(2L, departed.View.Opened);
+				store.CaptureDepartures().Nodes.Single();
+			Assert.AreEqual(3L, departed.Runtime.FileNamespaces["test"].Errors);
+			Assert.AreEqual(2, departed.Runtime.FileSyncConnections.opened);
+			Assert.AreEqual(
+				2L,
+				MetricsTestState.ReadDeparted(store, departed).Connections.Opened);
 		}
 
 		[TestMethod]
@@ -2909,9 +2928,16 @@ namespace Aerospike.Test
 			il.Emit(OpCodes.Ret);
 		}
 
-		private static MetricsNodeFile CreateFileNode(long errors, int opened)
+		private static NodeMetricsSnapshot CreateFileNode(long errors, int opened)
 		{
-			return new MetricsNodeFile(
+			return new NodeMetricsSnapshot(
+				"N1",
+				string.Empty,
+				0,
+				0,
+				null,
+				null,
+				null,
 				new ConnectionStats(0, 0, opened, 0),
 				new ConnectionStats(0, 0, 0, 0),
 				new Dictionary<string, MetricsNamespaceFile>

@@ -1041,7 +1041,7 @@ namespace Aerospike.Client
 					{
 						if (policy.TimeoutDelay == 0)
 						{
-							cluster.RecordImmediateTimeout();
+							cluster.MetricsStore?.AddImmediateTimeout();
 						}
 						node.CloseAsyncConnOnError(conn);
 					}
@@ -1101,7 +1101,7 @@ namespace Aerospike.Client
 					{
 						if (policy.TimeoutDelay == 0)
 						{
-							cluster.RecordImmediateTimeout();
+							cluster.MetricsStore?.AddImmediateTimeout();
 						}
 						node.CloseAsyncConnOnError(conn);
 					}

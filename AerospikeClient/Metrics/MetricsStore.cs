@@ -17,7 +17,6 @@
 
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using static Aerospike.Client.Latency;
 
 namespace Aerospike.Client
@@ -35,9 +34,6 @@ namespace Aerospike.Client
 		private long departureTruncationGeneration;
 		private volatile MetricsSettings config;
 		private readonly IMetricsRandom random;
-		private readonly object processLock = new();
-		private DateTime processTimestamp;
-		private TimeSpan processCpu;
 		private readonly object createLock = new();
 		private volatile bool frozen;
 		private long commandCount;
@@ -91,9 +87,6 @@ namespace Aerospike.Client
 			this.random = random ?? ThreadMetricsRandom.Instance;
 			tendDuration = config.Shape.CreateBuckets();
 			frozen = !active;
-			using Process process = Process.GetCurrentProcess();
-			processTimestamp = DateTime.UtcNow;
-			processCpu = process.TotalProcessorTime;
 		}
 
 		internal void Freeze()
@@ -239,10 +232,10 @@ namespace Aerospike.Client
 			{
 				return;
 			}
-			MetricsNodeView view = detached.Read(string.Empty);
-			Interlocked.Add(ref connectionOpenFailures, view.OpenFailures);
-			Interlocked.Add(ref connectionTlsFailures, view.TlsHandshakeFailures);
-			Interlocked.Add(ref connectionAuthFailures, view.AuthFailures);
+			detached.ReadConnectionFailures(out long open, out long tls, out long auth);
+			Interlocked.Add(ref connectionOpenFailures, open);
+			Interlocked.Add(ref connectionTlsFailures, tls);
+			Interlocked.Add(ref connectionAuthFailures, auth);
 		}
 
 		/// <summary>
@@ -272,16 +265,12 @@ namespace Aerospike.Client
 		/// Retire the object of a node name and keep a copy of its final values in the departed
 		/// map. A write that reaches the retired object later is ignored. The copy seeds a node
 		/// of the same name that joins later. It is exported once, then it stays as a seed until
-		/// the map needs the space.
+		/// the map needs the space. <paramref name="runtime"/> holds the values of the node
+		/// that its object does not (address, port, error rate, file-only members).
 		/// </summary>
-		internal void RetireNode(
-			string name,
-			string address,
-			int port,
-			int errorRate,
-			MetricsNodeFile file)
+		internal void RetireNode(NodeMetricsSnapshot runtime)
 		{
-			name ??= string.Empty;
+			string name = runtime.Name;
 
 			lock (createLock)
 			{
@@ -291,7 +280,7 @@ namespace Aerospike.Client
 				}
 
 				MetricsSettings current = config;
-				NodeMetrics final = entry.RetireAndCopy(name, current.Shape);
+				NodeMetrics final = entry.RetireAndCopy(current.Shape);
 
 				if (final == null)
 				{
@@ -319,10 +308,7 @@ namespace Aerospike.Client
 					departed[name] = new DepartedEntry(name)
 					{
 						Final = final,
-						Address = address ?? string.Empty,
-						Port = port,
-						ErrorRate = errorRate,
-						File = file,
+						Runtime = runtime,
 						Revision = ++departureRevision,
 						Pending = true
 					};
@@ -330,13 +316,8 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal MetricsDepartureCapture CaptureDepartures(MetricsSettings expected)
+		internal MetricsDepartureCapture CaptureDepartures()
 		{
-			if (expected == null)
-			{
-				return MetricsDepartureCapture.Empty;
-			}
-
 			lock (departedLock)
 			{
 				List<DepartedEntry> pending = new();
@@ -349,13 +330,9 @@ namespace Aerospike.Client
 					pending.Add(new DepartedEntry(entry.Name)
 					{
 						Final = entry.Final,
-						Address = entry.Address,
-						Port = entry.Port,
-						ErrorRate = entry.ErrorRate,
-						File = entry.File,
+						Runtime = entry.Runtime,
 						Revision = entry.Revision,
-						Pending = true,
-						View = entry.Final.Read(entry.Name, expected.Shape)
+						Pending = true
 					});
 					revisions.Add((entry.Name, entry.Revision));
 				}
@@ -542,16 +519,16 @@ namespace Aerospike.Client
 			}
 		}
 
+		// A recovery captures its store while operational metrics are on, so these counters do
+		// not check the operational flag again.
 		internal void AddRecoverEnqueued()
 		{
-			if (!Frozen && config.OperationalEnabled)
+			if (!Frozen)
 			{
 				Interlocked.Increment(ref recoverEnqueued);
 			}
 		}
 
-		// A recovery that was enqueued ends even after operational metrics are switched off,
-		// so the end counters do not check the operational flag.
 		internal void AddRecoverCompleted()
 		{
 			if (!Frozen)
@@ -1011,97 +988,85 @@ namespace Aerospike.Client
 			ResolveNode(node)?.AddFailure(ns, failure);
 		}
 
-		internal MetricsStoreSnapshot Read(MetricsSettings expected = null)
+		/// <summary>
+		/// Copy the live entries and the pending departed entries under one lock. A node name
+		/// moves from the live map to the departed map under the same lock, so a name is in
+		/// one of them.
+		/// </summary>
+		internal MetricsDepartureCapture CaptureNodes(
+			out Dictionary<string, NodeMetrics> live)
 		{
-			while (true)
+			lock (createLock)
 			{
-				MetricsSettings current = expected ?? config;
+				live = new Dictionary<string, NodeMetrics>(nodes, StringComparer.Ordinal);
+				return CaptureDepartures();
+			}
+		}
 
-				if (!ReferenceEquals(config, current))
-				{
-					if (expected != null)
-					{
-						return null;
-					}
-					continue;
-				}
-				Dictionary<string, MetricsNodeView> nodeViews = new();
-				Dictionary<string, MetricsNodeView> fileViews = new();
-				MetricsDepartureCapture departureCapture;
+		/// <summary>
+		/// Read the cluster counters. <paramref name="settings"/> decides the histogram shape
+		/// and which counters are on. A counter that operational metrics switch reads zero
+		/// when they are off. The gauges come from the caller.
+		/// </summary>
+		internal ClusterMetricsSnapshot ReadCluster(
+			MetricsSettings settings,
+			int connectionsInUse,
+			int connectionsInPool,
+			int activeNodes,
+			int recoverQueueSize,
+			double cpuPercent,
+			long memoryBytes)
+		{
+			bool operational = settings.OperationalEnabled;
+			MetricsHistogramShape shape = settings.Shape;
+			LatencyBuckets[] latency = callLatency;
 
-				// Retire moves a name from the live map to the departed map under this lock,
-				// so a read sees the name in one place.
-				lock (createLock)
-				{
-					foreach (KeyValuePair<string, NodeMetrics> entry in nodes)
-					{
-						MetricsNodeView nodeView =
-							entry.Value.Read(entry.Key, current.Shape);
-						fileViews[entry.Key] = nodeView;
-
-						if (!NodeMetrics.IsZero(nodeView))
-						{
-							nodeViews[entry.Key] = nodeView;
-						}
-					}
-					departureCapture = CaptureDepartures(current);
-				}
-
-				IReadOnlyList<long> tendBuckets =
-					Array.AsReadOnly(CopyBuckets(tendDuration, current.Shape));
-				if (!ReferenceEquals(config, current))
-				{
-					if (expected != null)
-					{
-						return null;
-					}
-					continue;
-				}
-
-				return new MetricsStoreSnapshot(
-				StartedAt,
-				current.PolicyGeneration,
-				!Frozen,
-				current.OperationalEnabled,
-				current.UsageEnabled,
-				current.Shape.Unit,
-				current.Shape.Columns,
-				current.Shape.Shift,
-				current.SampleRange,
-				current.SampleThreshold,
-				Volatile.Read(ref commandCount),
-				Volatile.Read(ref commandRetries),
-				Volatile.Read(ref delayQueueTimeouts),
-				Volatile.Read(ref clientTimeouts),
-				Volatile.Read(ref serverTimeouts),
-				Volatile.Read(ref batchPartialFailures),
-				Volatile.Read(ref invalidNodes),
-				Volatile.Read(ref connectionOpenFailures),
-				Volatile.Read(ref connectionTlsFailures),
-				Volatile.Read(ref connectionAuthFailures),
+			return new ClusterMetricsSnapshot(
+				connectionsInUse,
+				connectionsInPool,
+				activeNodes,
+				recoverQueueSize,
 				Volatile.Read(ref connectionsOpened),
 				Volatile.Read(ref connectionsClosed),
-				Volatile.Read(ref recoverEnqueued),
-				Volatile.Read(ref recoverCompleted),
-				Volatile.Read(ref recoverAborted),
-				Volatile.Read(ref timeoutImmediate),
-				Volatile.Read(ref queryRecordsQueued),
-				Volatile.Read(ref queryServersConcurrent),
-				Volatile.Read(ref queryAbandoned),
-				tendBuckets,
-				Volatile.Read(ref apiBlocking),
-				Volatile.Read(ref apiDeferred),
-				Volatile.Read(ref apiBackground),
-				new ReadOnlyDictionary<string, MetricsNodeView>(nodeViews))
-				{
-					Config = current,
-					CallLatency = CopyCallLatency(current.Shape),
-					FileNodeViews =
-						new ReadOnlyDictionary<string, MetricsNodeView>(
-							fileViews),
-					Departures = departureCapture
-				};
-			}
+				Volatile.Read(ref invalidNodes),
+				operational ? Volatile.Read(ref commandCount) : 0,
+				operational ? Volatile.Read(ref commandRetries) : 0,
+				operational ? Volatile.Read(ref clientTimeouts) : 0,
+				operational ? Volatile.Read(ref serverTimeouts) : 0,
+				operational ? Volatile.Read(ref batchPartialFailures) : 0,
+				operational
+					? new ClusterLatencyMetricsSnapshot(
+						CopyBuckets(latency[(int)LatencyType.READ], shape),
+						CopyBuckets(latency[(int)LatencyType.WRITE], shape),
+						CopyBuckets(latency[(int)LatencyType.BATCH], shape),
+						CopyBuckets(latency[(int)LatencyType.QUERY], shape))
+					: null,
+				operational
+					? new ValidationMetricsSnapshot(
+						Volatile.Read(ref connectionOpenFailures),
+						Volatile.Read(ref connectionTlsFailures),
+						Volatile.Read(ref connectionAuthFailures))
+					: null,
+				operational ? Volatile.Read(ref recoverEnqueued) : 0,
+				operational ? Volatile.Read(ref recoverCompleted) : 0,
+				operational ? Volatile.Read(ref recoverAborted) : 0,
+				operational ? Volatile.Read(ref timeoutImmediate) : 0,
+				operational ? Volatile.Read(ref queryRecordsQueued) : 0,
+				operational ? Volatile.Read(ref queryServersConcurrent) : 0,
+				operational ? Volatile.Read(ref queryAbandoned) : 0,
+				operational ? cpuPercent : 0,
+				operational ? memoryBytes : 0,
+				operational ? CopyBuckets(tendDuration, shape) : null);
+		}
+
+		internal UsageMetricsSnapshot ReadUsage(MetricsSettings settings)
+		{
+			return settings.UsageEnabled
+				? new UsageMetricsSnapshot(
+					Volatile.Read(ref apiBlocking),
+					Volatile.Read(ref apiDeferred),
+					Volatile.Read(ref apiBackground))
+				: UsageMetricsSnapshot.Empty;
 		}
 
 		/// <summary>
@@ -1117,145 +1082,7 @@ namespace Aerospike.Client
 				? buckets.CopyBuckets()
 				: new long[expected.Columns];
 		}
-
-		private IReadOnlyDictionary<LatencyType, IReadOnlyList<long>> CopyCallLatency(
-			MetricsHistogramShape expected)
-		{
-			LatencyBuckets[] current = callLatency;
-			Dictionary<LatencyType, IReadOnlyList<long>> latency = new(current.Length);
-
-			for (int i = 0; i < current.Length; i++)
-			{
-				latency[(LatencyType)i] =
-					Array.AsReadOnly(CopyBuckets(current[i], expected));
-			}
-			return new ReadOnlyDictionary<LatencyType, IReadOnlyList<long>>(latency);
-		}
-
-		internal void ReadProcess(out double cpuPercent, out long memoryBytes)
-		{
-			lock (processLock)
-			{
-				using Process process = Process.GetCurrentProcess();
-				DateTime timestamp = DateTime.UtcNow;
-				TimeSpan cpu = process.TotalProcessorTime;
-				double elapsedMs = (timestamp - processTimestamp).TotalMilliseconds;
-
-				cpuPercent = elapsedMs <= 0
-					? 0
-					: (cpu - processCpu).TotalMilliseconds /
-						(Environment.ProcessorCount * elapsedMs) * 100;
-				memoryBytes = process.WorkingSet64;
-				processTimestamp = timestamp;
-				processCpu = cpu;
-			}
-		}
 	}
-
-	internal sealed record MetricsNamespaceView(
-		string Namespace,
-		long Errors,
-		long Timeouts,
-		long ClientTimeouts,
-		long ServerTimeouts,
-		long KeyBusy,
-		long RecordTooBig,
-		long DeviceOverload,
-		long BytesIn,
-		long BytesOut,
-		IReadOnlyDictionary<LatencyType, IReadOnlyList<long>> Latency);
-
-	internal sealed record MetricsNodeView(
-		string Name,
-		long Opened,
-		long Closed,
-		long PoolExhausted,
-		long OpenFailures,
-		long TlsHandshakeFailures,
-		long AuthFailures,
-		IReadOnlyList<long> ConnectionLatency,
-		IReadOnlyDictionary<string, MetricsNamespaceView> Namespaces);
-
-	internal sealed record MetricsStoreSnapshot(
-		DateTimeOffset StartedAt,
-		long ConfigGeneration,
-		bool Active,
-		bool OperationalEnabled,
-		bool UsageEnabled,
-		MetricsLatencyUnit LatencyUnit,
-		int LatencyColumns,
-		int LatencyShift,
-		ulong SampleRange,
-		ulong SampleThreshold,
-		long CommandCount,
-		long CommandRetries,
-		long DelayQueueTimeouts,
-		long ClientTimeouts,
-		long ServerTimeouts,
-		long BatchPartialFailures,
-		long InvalidNodes,
-		long ConnectionOpenFailures,
-		long ConnectionTlsFailures,
-		long ConnectionAuthFailures,
-		long ConnectionsOpened,
-		long ConnectionsClosed,
-		long RecoverEnqueued,
-		long RecoverCompleted,
-		long RecoverAborted,
-		long TimeoutImmediate,
-		long QueryRecordsQueued,
-		long QueryServersConcurrent,
-		long QueryAbandoned,
-		IReadOnlyList<long> TendDuration,
-		long ApiBlocking,
-		long ApiDeferred,
-		long ApiBackground,
-		IReadOnlyDictionary<string, MetricsNodeView> Nodes)
-	{
-		internal MetricsRuntimeView Runtime { get; init; }
-		internal MetricsSettings Config { get; init; }
-		/// <summary>
-		/// The view of every node name, active or not, for the lines of the learn-metrics file.
-		/// </summary>
-		internal IReadOnlyDictionary<string, MetricsNodeView>
-			FileNodeViews { get; init; }
-		internal MetricsDepartureCapture Departures { get; init; }
-		internal IReadOnlyDictionary<LatencyType, IReadOnlyList<long>>
-			CallLatency { get; init; }
-	}
-
-	internal sealed record MetricsRuntimeNodeView(
-		string Name,
-		string Address,
-		int Port,
-		int ConnectionsInPool,
-		int ConnectionsInUse,
-		int ErrorRate,
-		ConnectionStats SyncConnections,
-		ConnectionStats AsyncConnections,
-		bool Active,
-		MetricsNodeFile File);
-
-	internal sealed record MetricsRuntimeView(
-		DateTime Timestamp,
-		string ClientType,
-		string ClientVersion,
-		string ClusterName,
-		string AppId,
-		string FileAppId,
-		IReadOnlyDictionary<string, string> Labels,
-		double CpuPercent,
-		long MemoryBytes,
-		long FileMemoryBytes,
-		int ActiveNodes,
-		int InvalidNodes,
-		int RecoverQueueSize,
-		int ConnectionsInPool,
-		int ConnectionsInUse,
-		int AsyncThreadsInUse,
-		int AsyncCompletionPortsInUse,
-		IReadOnlyList<MetricsRuntimeNodeView> Nodes,
-		IReadOnlyList<MetricsRuntimeNodeView> FileNodes);
 
 	/// <summary>
 	/// The immutable settings of a metrics session: sampling, histogram shape, and the labels
@@ -1319,20 +1146,15 @@ namespace Aerospike.Client
 	}
 
 	/// <summary>
-	/// A node that left the cluster: its final counters and file fields. A copy taken by a
-	/// capture also holds the read view.
+	/// A node that left the cluster: its final counters and the runtime values of the node.
 	/// </summary>
 	internal sealed class DepartedEntry
 	{
 		internal readonly string Name;
 		internal NodeMetrics Final;
-		internal string Address;
-		internal int Port;
-		internal int ErrorRate;
+		internal NodeMetricsSnapshot Runtime;
 		internal long Revision;
 		internal bool Pending;
-		internal MetricsNodeFile File;
-		internal MetricsNodeView View;
 
 		internal DepartedEntry(string name)
 		{

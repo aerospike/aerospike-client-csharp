@@ -43,6 +43,63 @@ namespace Aerospike.Test
 				.ToArray();
 
 		/// <summary>
+		/// The stored cluster counters of a store with no cluster gauges. The read ignores the
+		/// operational and usage switches, so it shows a value that the public snapshot hides.
+		/// </summary>
+		internal static ClusterMetricsSnapshot ReadCluster(MetricsStore store) =>
+			store.ReadCluster(RawSettings(store), 0, 0, 0, 0, 0, 0);
+
+		private static MetricsSettings RawSettings(MetricsStore store)
+		{
+			MetricsHistogramShape shape = store.Settings.Shape;
+
+			return new MetricsSettings(
+				new MetricsPolicy
+				{
+					OperationalEnabled = true,
+					UsageEnabled = true,
+					LatencyUnit = shape.Unit,
+					LatencyColumns = shape.Columns,
+					LatencyShift = shape.Shift
+				},
+				store.Settings.PolicyGeneration,
+				shape);
+		}
+
+		/// <summary>
+		/// The snapshot of every store entry that recorded something, with operational
+		/// metrics on, by node name. The identity values are empty.
+		/// </summary>
+		internal static IReadOnlyDictionary<string, NodeMetricsSnapshot> ReadNodes(
+			MetricsStore store)
+		{
+			MetricsHistogramShape shape = store.Settings.Shape;
+
+			return Get<ConcurrentDictionary<string, NodeMetrics>>(store, "nodes")
+				.Where(item => !item.Value.IsEmpty(shape))
+				.ToDictionary(
+					item => item.Key,
+					item => item.Value.Snapshot(Runtime(item.Key), shape, true),
+					StringComparer.Ordinal);
+		}
+
+		/// <summary>
+		/// The node values that the metrics object does not hold.
+		/// </summary>
+		internal static NodeMetricsSnapshot Runtime(string name) =>
+			new(name, string.Empty, 0, 0, null, null, null);
+
+		internal static NodeMetricsSnapshot ReadDeparted(
+			MetricsStore store,
+			DepartedEntry entry) =>
+			entry.Final.Snapshot(entry.Runtime, store.Settings.Shape, true);
+
+		internal static NamespaceMetricsSnapshot FindNamespace(
+			NodeMetricsSnapshot node,
+			string name) =>
+			node.Namespaces.Single(ns => ns.Name == name);
+
+		/// <summary>
 		/// Every store-owned histogram reference, in a stable order.
 		/// </summary>
 		internal static IReadOnlyList<object> Identities(MetricsStore store)

@@ -16,7 +16,6 @@
  */
 
 using static Aerospike.Client.Latency;
-using System.Collections.ObjectModel;
 
 namespace Aerospike.Client
 {
@@ -34,6 +33,15 @@ namespace Aerospike.Client
 			internal long KeyBusy;
 			internal long RecordTooBig;
 			internal long DeviceOverload;
+
+			internal bool HasCount =>
+				Errors != 0 ||
+				Timeouts != 0 ||
+				ClientTimeouts != 0 ||
+				ServerTimeouts != 0 ||
+				KeyBusy != 0 ||
+				RecordTooBig != 0 ||
+				DeviceOverload != 0;
 		}
 
 		public Histograms Histograms { get; private set; }
@@ -331,99 +339,113 @@ namespace Aerospike.Client
 			return counts;
 		}
 
+		/// <summary>
+		/// Add the counters and the histograms of another object. When the histogram shape of
+		/// the source is not the shape of this object, only the scalars are added.
+		/// </summary>
 		internal void AddFrom(NodeMetrics source)
 		{
-			MetricsNodeView view;
-			MetricsHistogramShape sourceShape;
-
 			lock (source.operationalLock)
 			{
-				view = source.ReadUnlocked(string.Empty);
-				sourceShape = source.Histograms?.GetShape();
+				lock (operationalLock)
+				{
+					if (retired)
+					{
+						return;
+					}
+					opened += source.opened;
+					closed += source.closed;
+					poolExhausted += source.poolExhausted;
+					openFailures += source.openFailures;
+					tlsHandshakeFailures += source.tlsHandshakeFailures;
+					authFailures += source.authFailures;
+					Histograms sourceHistograms = source.Histograms;
+					bool histogramsMatch = sourceHistograms != null &&
+						Histograms?.Matches(sourceHistograms.GetShape()) == true;
+					long[] connection = histogramsMatch
+						? new long[sourceHistograms.GetShape().Columns]
+						: null;
+
+					foreach (string ns in source.GetNamespaceNames())
+					{
+						long bytesIn = source.BytesInCounter?.GetCountByNS(ns) ?? 0;
+						long bytesOut = source.BytesOutCounter?.GetCountByNS(ns) ?? 0;
+
+						if (bytesIn != 0 || bytesOut != 0)
+						{
+							BytesInCounter?.Increment(ns, bytesIn);
+							BytesOutCounter?.Increment(ns, bytesOut);
+						}
+
+						if (source.failures.TryGetValue(ns, out NamespaceFailures from) &&
+							from.HasCount)
+						{
+							NamespaceFailures counts = GetFailures(ns);
+							counts.Errors += from.Errors;
+							counts.Timeouts += from.Timeouts;
+							counts.ClientTimeouts += from.ClientTimeouts;
+							counts.ServerTimeouts += from.ServerTimeouts;
+							counts.KeyBusy += from.KeyBusy;
+							counts.RecordTooBig += from.RecordTooBig;
+							counts.DeviceOverload += from.DeviceOverload;
+						}
+
+						if (histogramsMatch && sourceHistograms.histoMap.ContainsKey(ns))
+						{
+							LatencyBuckets[] buckets = sourceHistograms.GetBuckets(ns);
+
+							for (int i = 0; i < buckets.Length; i++)
+							{
+								long[] copy = buckets[i].CopyBuckets();
+
+								if (i == (int)LatencyType.CONN)
+								{
+									for (int bucket = 0; bucket < copy.Length; bucket++)
+									{
+										connection[bucket] += copy[bucket];
+									}
+								}
+								else if (copy.Any(value => value != 0))
+								{
+									Histograms.GetOrCreateBuckets(ns)[i].AddBuckets(copy);
+								}
+							}
+						}
+					}
+
+					// The connection latency of every namespace moves to the empty-name row.
+					if (connection != null && connection.Any(value => value != 0))
+					{
+						Histograms.GetOrCreateBuckets(string.Empty)[(int)LatencyType.CONN]
+							.AddBuckets(connection);
+					}
+				}
 			}
-			ApplyView(view, sourceShape);
 		}
 
 		/// <summary>
-		/// Add the counters and the histograms of a view. When the histogram shape of the
-		/// source is not the shape of this object, only the scalars are added.
+		/// Every namespace that has a byte count, a failure count or a histogram. The caller
+		/// holds the lock.
 		/// </summary>
-		private void ApplyView(MetricsNodeView view, MetricsHistogramShape sourceShape)
+		private HashSet<string> GetNamespaceNames()
 		{
-			lock (operationalLock)
+			HashSet<string> names = new(failures.Keys, StringComparer.Ordinal);
+
+			if (BytesInCounter != null)
 			{
-				if (retired)
-				{
-					return;
-				}
-				opened += view.Opened;
-				closed += view.Closed;
-				poolExhausted += view.PoolExhausted;
-				openFailures += view.OpenFailures;
-				tlsHandshakeFailures += view.TlsHandshakeFailures;
-				authFailures += view.AuthFailures;
-				bool histogramsMatch = sourceShape != null &&
-					Histograms?.Matches(sourceShape) == true;
-
-				foreach (KeyValuePair<string, MetricsNamespaceView> entry in view.Namespaces)
-				{
-					MetricsNamespaceView ns = entry.Value;
-
-					if (ns.BytesIn != 0 || ns.BytesOut != 0)
-					{
-						BytesInCounter?.Increment(entry.Key, ns.BytesIn);
-						BytesOutCounter?.Increment(entry.Key, ns.BytesOut);
-					}
-
-					if (ns.Errors != 0 ||
-						ns.Timeouts != 0 ||
-						ns.ClientTimeouts != 0 ||
-						ns.ServerTimeouts != 0 ||
-						ns.KeyBusy != 0 ||
-						ns.RecordTooBig != 0 ||
-						ns.DeviceOverload != 0)
-					{
-						NamespaceFailures counts = GetFailures(entry.Key);
-						counts.Errors += ns.Errors;
-						counts.Timeouts += ns.Timeouts;
-						counts.ClientTimeouts += ns.ClientTimeouts;
-						counts.ServerTimeouts += ns.ServerTimeouts;
-						counts.KeyBusy += ns.KeyBusy;
-						counts.RecordTooBig += ns.RecordTooBig;
-						counts.DeviceOverload += ns.DeviceOverload;
-					}
-
-					if (histogramsMatch)
-					{
-						AddBuckets(entry.Key, ns.Latency);
-					}
-				}
-
-				if (histogramsMatch &&
-					view.ConnectionLatency.Any(value => value != 0))
-				{
-					AddBuckets(
-						string.Empty,
-						new Dictionary<LatencyType, IReadOnlyList<long>>
-						{
-							[LatencyType.CONN] = view.ConnectionLatency
-						});
-				}
+				names.UnionWith(BytesInCounter.GetNamespaces());
 			}
-		}
 
-		private void AddBuckets(
-			string ns,
-			IReadOnlyDictionary<LatencyType, IReadOnlyList<long>> latency)
-		{
-			foreach (KeyValuePair<LatencyType, IReadOnlyList<long>> entry in latency)
+			if (BytesOutCounter != null)
 			{
-				if (entry.Value.All(value => value == 0))
-				{
-					continue;
-				}
-				Histograms.GetOrCreateBuckets(ns)[(int)entry.Key].AddBuckets(entry.Value);
+				names.UnionWith(BytesOutCounter.GetNamespaces());
 			}
+
+			if (Histograms != null)
+			{
+				names.UnionWith(Histograms.GetNamespaces());
+			}
+			return names;
 		}
 
 		/// <summary>
@@ -431,11 +453,8 @@ namespace Aerospike.Client
 		/// later through a reference to this object is ignored. Returns null if the object
 		/// was already retired.
 		/// </summary>
-		internal NodeMetrics RetireAndCopy(string name, MetricsHistogramShape shape)
+		internal NodeMetrics RetireAndCopy(MetricsHistogramShape shape)
 		{
-			MetricsNodeView view;
-			MetricsHistogramShape ownShape;
-
 			lock (operationalLock)
 			{
 				if (retired)
@@ -443,15 +462,11 @@ namespace Aerospike.Client
 					return null;
 				}
 				retired = true;
-				view = ReadUnlocked(name);
-				ownShape = Histograms?.GetShape();
-			}
 
-			NodeMetrics copy = new(
-				Store,
-				ownShape ?? shape);
-			copy.ApplyView(view, ownShape);
-			return copy;
+				NodeMetrics copy = new(Store, Histograms?.GetShape() ?? shape);
+				copy.AddFrom(this);
+				return copy;
+			}
 		}
 
 		internal void Reshape(MetricsPolicy policy)
@@ -542,202 +557,171 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal MetricsNodeView Read(string name)
+		internal void ReadConnectionFailures(out long open, out long tls, out long auth)
 		{
 			lock (operationalLock)
 			{
-				return ReadUnlocked(name);
-			}
-		}
-
-		private MetricsNodeView ReadUnlocked(string name)
-		{
-			HashSet<string> namespaceNames = new(StringComparer.Ordinal);
-			Counter bytesIn = BytesInCounter;
-			Counter bytesOut = BytesOutCounter;
-			Histograms histograms = Histograms;
-			HashSet<string> bytesInNames = bytesIn == null
-				? new HashSet<string>(StringComparer.Ordinal)
-				: new HashSet<string>(
-					bytesIn.GetNamespaces(),
-					StringComparer.Ordinal);
-			HashSet<string> bytesOutNames = bytesOut == null
-				? new HashSet<string>(StringComparer.Ordinal)
-				: new HashSet<string>(
-					bytesOut.GetNamespaces(),
-					StringComparer.Ordinal);
-
-			namespaceNames.UnionWith(bytesInNames);
-			namespaceNames.UnionWith(bytesOutNames);
-			namespaceNames.UnionWith(failures.Keys);
-			if (histograms != null)
-			{
-				namespaceNames.UnionWith(histograms.GetNamespaces());
-			}
-
-			Dictionary<string, MetricsNamespaceView> namespaces =
-				new(StringComparer.Ordinal);
-			int columns = histograms?.GetShape().Columns ?? 0;
-			long[] connectionLatency = new long[columns];
-
-			foreach (string ns in namespaceNames)
-			{
-				Dictionary<LatencyType, IReadOnlyList<long>> latency = new();
-				LatencyBuckets[] buckets =
-					histograms?.histoMap.ContainsKey(ns) == true
-						? histograms.GetBuckets(ns)
-						: null;
-
-				bool hasNamespaceLatency = false;
-
-				for (int i = 0; i < Latency.GetMax(); i++)
-				{
-					long[] copy = buckets == null
-						? new long[columns]
-						: buckets[i].CopyBuckets();
-
-					if ((LatencyType)i == LatencyType.CONN)
-					{
-						for (int bucket = 0;
-							bucket < Math.Min(connectionLatency.Length, copy.Length);
-							bucket++)
-						{
-							connectionLatency[bucket] += copy[bucket];
-						}
-						latency[(LatencyType)i] =
-							Array.AsReadOnly(new long[columns]);
-					}
-					else
-					{
-						hasNamespaceLatency |= copy.Any(value => value != 0);
-						latency[(LatencyType)i] = Array.AsReadOnly(copy);
-					}
-				}
-				failures.TryGetValue(ns, out NamespaceFailures counts);
-
-				if (bytesInNames.Contains(ns) ||
-					bytesOutNames.Contains(ns) ||
-					counts != null ||
-					hasNamespaceLatency)
-				{
-					namespaces[ns] = new MetricsNamespaceView(
-						ns,
-						counts?.Errors ?? 0,
-						counts?.Timeouts ?? 0,
-						counts?.ClientTimeouts ?? 0,
-						counts?.ServerTimeouts ?? 0,
-						counts?.KeyBusy ?? 0,
-						counts?.RecordTooBig ?? 0,
-						counts?.DeviceOverload ?? 0,
-						bytesIn?.GetCountByNS(ns) ?? 0,
-						bytesOut?.GetCountByNS(ns) ?? 0,
-						new ReadOnlyDictionary<
-							LatencyType,
-							IReadOnlyList<long>>(latency));
-				}
-			}
-
-			return new MetricsNodeView(
-				name,
-				opened,
-				closed,
-				poolExhausted,
-				openFailures,
-				tlsHandshakeFailures,
-				authFailures,
-				Array.AsReadOnly(connectionLatency),
-				new ReadOnlyDictionary<string, MetricsNamespaceView>(
-					namespaces));
-		}
-
-		internal MetricsNodeView Read(
-			string name,
-			MetricsHistogramShape expected)
-		{
-			lock (operationalLock)
-			{
-				MetricsNodeView view = ReadUnlocked(name);
-				return Histograms?.Matches(expected) != false
-					? view
-					: NormalizeShape(
-						view,
-						expected);
+				open = openFailures;
+				tls = tlsHandshakeFailures;
+				auth = authFailures;
 			}
 		}
 
 		/// <summary>
-		/// The view of a node whose histograms have another shape than the one expected.
-		/// Scalars stay. Histograms are empty buckets of the expected shape.
+		/// True when nothing was recorded for the object. A histogram of another shape than
+		/// <paramref name="expected"/> counts as empty, as it reads as zero buckets.
 		/// </summary>
-		internal static MetricsNodeView NormalizeShape(
-			MetricsNodeView source,
-			MetricsHistogramShape targetShape)
+		internal bool IsEmpty(MetricsHistogramShape expected)
 		{
-			Dictionary<string, MetricsNamespaceView> namespaces =
-				new(StringComparer.Ordinal);
-
-			foreach (KeyValuePair<string, MetricsNamespaceView> entry in
-				source.Namespaces)
+			lock (operationalLock)
 			{
-				MetricsNamespaceView ns = entry.Value;
-				Dictionary<LatencyType, IReadOnlyList<long>> latency = new();
-
-				for (int i = 0; i < Latency.GetMax(); i++)
+				if (opened != 0 ||
+					closed != 0 ||
+					poolExhausted != 0 ||
+					openFailures != 0 ||
+					tlsHandshakeFailures != 0 ||
+					authFailures != 0 ||
+					failures.Values.Any(counts => counts.HasCount) ||
+					HasCount(BytesInCounter) ||
+					HasCount(BytesOutCounter))
 				{
-					latency[(LatencyType)i] = Array.AsReadOnly(
-						new long[targetShape.Columns]);
+					return false;
 				}
 
-				namespaces[entry.Key] = new MetricsNamespaceView(
-					ns.Namespace,
-					ns.Errors,
-					ns.Timeouts,
-					ns.ClientTimeouts,
-					ns.ServerTimeouts,
-					ns.KeyBusy,
-					ns.RecordTooBig,
-					ns.DeviceOverload,
-					ns.BytesIn,
-					ns.BytesOut,
-					new ReadOnlyDictionary<
-						LatencyType,
-						IReadOnlyList<long>>(latency));
+				if (Histograms == null || !Histograms.Matches(expected))
+				{
+					return true;
+				}
+				return !Histograms.GetNamespaces().Any(ns =>
+					Histograms.GetBuckets(ns).Any(buckets =>
+						buckets.CopyBuckets().Any(value => value != 0)));
 			}
-
-			return new MetricsNodeView(
-				source.Name,
-				source.Opened,
-				source.Closed,
-				source.PoolExhausted,
-				source.OpenFailures,
-				source.TlsHandshakeFailures,
-				source.AuthFailures,
-				Array.AsReadOnly(new long[targetShape.Columns]),
-				new ReadOnlyDictionary<string, MetricsNamespaceView>(
-					namespaces));
 		}
 
-		internal static bool IsZero(MetricsNodeView view)
+		private static bool HasCount(Counter counter)
 		{
-			return view.Opened == 0 &&
-				view.Closed == 0 &&
-				view.PoolExhausted == 0 &&
-				view.OpenFailures == 0 &&
-				view.TlsHandshakeFailures == 0 &&
-				view.AuthFailures == 0 &&
-				view.ConnectionLatency.All(value => value == 0) &&
-				view.Namespaces.Values.All(ns =>
-					ns.Errors == 0 &&
-					ns.Timeouts == 0 &&
-					ns.ClientTimeouts == 0 &&
-					ns.ServerTimeouts == 0 &&
-					ns.KeyBusy == 0 &&
-					ns.RecordTooBig == 0 &&
-					ns.DeviceOverload == 0 &&
-					ns.BytesIn == 0 &&
-					ns.BytesOut == 0 &&
-					ns.Latency.Values.All(
-						buckets => buckets.All(value => value == 0)));
+			return counter != null &&
+				counter.GetNamespaces().Any(ns => counter.GetCountByNS(ns) != 0);
+		}
+
+		/// <summary>
+		/// Read the values of this object into a node snapshot. <paramref name="runtime"/> holds
+		/// the values of the live node (name, address, gauges, file-only members); this method
+		/// adds the counters and histograms. A histogram of another shape than
+		/// <paramref name="expected"/> reads as zero buckets of the expected shape. The scalars
+		/// stay.
+		/// </summary>
+		internal NodeMetricsSnapshot Snapshot(
+			NodeMetricsSnapshot runtime,
+			MetricsHistogramShape expected,
+			bool operational)
+		{
+			lock (operationalLock)
+			{
+				List<NamespaceMetricsSnapshot> namespaces = new();
+				long[] connection = null;
+
+				if (operational)
+				{
+					Histograms histograms = Histograms;
+					bool matches = histograms?.Matches(expected) != false;
+					int ownColumns = histograms?.GetShape().Columns ?? 0;
+					connection = new long[matches ? ownColumns : expected.Columns];
+					HashSet<string> bytesNames = new(StringComparer.Ordinal);
+
+					if (BytesInCounter != null)
+					{
+						bytesNames.UnionWith(BytesInCounter.GetNamespaces());
+					}
+
+					if (BytesOutCounter != null)
+					{
+						bytesNames.UnionWith(BytesOutCounter.GetNamespaces());
+					}
+
+					foreach (string ns in GetNamespaceNames().OrderBy(
+						name => name,
+						StringComparer.Ordinal))
+					{
+						LatencyBuckets[] buckets =
+							histograms?.histoMap.ContainsKey(ns) == true
+								? histograms.GetBuckets(ns)
+								: null;
+						long[][] latency = new long[Latency.GetMax()][];
+						bool hasLatency = false;
+
+						for (int i = 0; i < latency.Length; i++)
+						{
+							long[] copy = buckets == null
+								? new long[ownColumns]
+								: buckets[i].CopyBuckets();
+
+							if (i == (int)LatencyType.CONN)
+							{
+								for (int bucket = 0;
+									matches && bucket < Math.Min(connection.Length, copy.Length);
+									bucket++)
+								{
+									connection[bucket] += copy[bucket];
+								}
+							}
+							else
+							{
+								hasLatency |= copy.Any(value => value != 0);
+								latency[i] = matches ? copy : new long[expected.Columns];
+							}
+						}
+						failures.TryGetValue(ns, out NamespaceFailures counts);
+						long bytesIn = BytesInCounter?.GetCountByNS(ns) ?? 0;
+						long bytesOut = BytesOutCounter?.GetCountByNS(ns) ?? 0;
+
+						if (counts != null ||
+							hasLatency ||
+							bytesNames.Contains(ns))
+						{
+							runtime.FileNamespaces.TryGetValue(ns, out MetricsNamespaceFile file);
+							namespaces.Add(new NamespaceMetricsSnapshot(
+								ns,
+								counts?.Errors ?? 0,
+								counts?.ClientTimeouts ?? 0,
+								counts?.ServerTimeouts ?? 0,
+								counts?.KeyBusy ?? 0,
+								counts?.RecordTooBig ?? 0,
+								counts?.DeviceOverload ?? 0,
+								bytesIn,
+								bytesOut,
+								new NamespaceLatencyMetricsSnapshot(
+									latency[(int)LatencyType.READ],
+									latency[(int)LatencyType.WRITE],
+									latency[(int)LatencyType.BATCH],
+									latency[(int)LatencyType.QUERY]),
+								file.Errors,
+								file.Timeouts,
+								file.KeyBusy));
+						}
+					}
+				}
+
+				return new NodeMetricsSnapshot(
+					runtime.Name,
+					runtime.Address,
+					runtime.Port,
+					runtime.ErrorRate,
+					new ConnectionMetricsSnapshot(
+						runtime.Connections.InUse,
+						runtime.Connections.InPool,
+						opened,
+						closed,
+						operational ? poolExhausted : 0,
+						operational ? openFailures : 0,
+						operational ? tlsHandshakeFailures : 0,
+						operational ? authFailures : 0),
+					operational ? new NodeLatencyMetricsSnapshot(connection) : null,
+					namespaces,
+					runtime.FileSyncConnections,
+					runtime.FileAsyncConnections,
+					runtime.FileNamespaces);
+			}
 		}
 
 		private void Dispose(bool disposing)

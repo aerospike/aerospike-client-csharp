@@ -650,7 +650,7 @@ namespace Aerospike.Client
 		public CommitStatus.CommitStatusType Commit(Txn txn)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			TxnRoll tr = new(cluster, txn);
@@ -693,7 +693,7 @@ namespace Aerospike.Client
 		public AbortStatus.AbortStatusType Abort(Txn txn)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			TxnRoll tr = new(cluster, txn);
@@ -734,8 +734,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if write fails</exception>
 		public void Put(WritePolicy policy, Key key, params Bin[] bins)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.WRITE, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Write, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedWritePolicyDefault;
@@ -775,8 +775,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if append fails</exception>
 		public void Append(WritePolicy policy, Key key, params Bin[] bins)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.WRITE, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Write, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedWritePolicyDefault;
@@ -811,8 +811,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if prepend fails</exception>
 		public void Prepend(WritePolicy policy, Key key, params Bin[] bins)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.WRITE, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Write, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedWritePolicyDefault;
@@ -846,8 +846,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if add fails</exception>
 		public void Add(WritePolicy policy, Key key, params Bin[] bins)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.WRITE, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Write, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedWritePolicyDefault;
@@ -881,8 +881,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if delete fails</exception>
 		public bool Delete(WritePolicy policy, Key key)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.WRITE, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Write, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedWritePolicyDefault;
@@ -921,10 +921,10 @@ namespace Aerospike.Client
 		public BatchResults Delete(BatchPolicy batchPolicy, BatchDeletePolicy deletePolicy, Key[] keys)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (keys.Length == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return new BatchResults([], true);
 			}
 
@@ -1016,7 +1016,7 @@ namespace Aerospike.Client
 		public void Truncate(InfoPolicy policy, string ns, string set, DateTime? beforeLastUpdate)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 			policy ??= infoPolicyDefault;
@@ -1068,8 +1068,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if touch fails</exception>
 		public void Touch(WritePolicy policy, Key key)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.WRITE, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Write, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedWritePolicyDefault;
@@ -1099,8 +1099,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if touch fails</exception>
 		public bool Touched(WritePolicy policy, Key key)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.WRITE, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Write, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedWritePolicyDefault;
@@ -1136,8 +1136,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if command fails</exception>
 		public bool Exists(Policy policy, Key key)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.READ, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Read, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedReadPolicyDefault;
@@ -1169,10 +1169,10 @@ namespace Aerospike.Client
 		public bool[] Exists(BatchPolicy policy, Key[] keys)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (keys.Length == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return [];
 			}
 
@@ -1246,8 +1246,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if read fails</exception>
 		public Record Get(Policy policy, Key key)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.READ, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Read, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedReadPolicyDefault;
@@ -1276,8 +1276,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if read fails</exception>
 		public Record Get(Policy policy, Key key, params string[] binNames)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.READ, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Read, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedReadPolicyDefault;
@@ -1304,8 +1304,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if read fails</exception>
 		public Record GetHeader(Policy policy, Key key)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.READ, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Read, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedReadPolicyDefault;
@@ -1345,10 +1345,10 @@ namespace Aerospike.Client
 		public bool Get(BatchPolicy policy, List<BatchRead> records)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (records.Count == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return true;
 			}
 
@@ -1400,10 +1400,10 @@ namespace Aerospike.Client
 		public Record[] Get(BatchPolicy policy, Key[] keys)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (keys.Length == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return [];
 			}
 
@@ -1481,10 +1481,10 @@ namespace Aerospike.Client
 		public Record[] Get(BatchPolicy policy, Key[] keys, params string[] binNames)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (keys.Length == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return [];
 			}
 
@@ -1563,10 +1563,10 @@ namespace Aerospike.Client
 		public Record[] Get(BatchPolicy policy, Key[] keys, params Operation[] ops)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (keys.Length == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return new Record[0];
 			}
 
@@ -1636,10 +1636,10 @@ namespace Aerospike.Client
 		public Record[] GetHeader(BatchPolicy policy, Key[] keys)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (keys.Length == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return [];
 			}
 
@@ -1716,7 +1716,7 @@ namespace Aerospike.Client
 		public Record Join(BatchPolicy policy, Key key, string[] binNames, params Join[] joins)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Batch,
 					ApiExecutionMode.Blocking);
 			using ApiMetricsCall delegation = cluster.BeginApiMetricsDelegation();
@@ -1749,7 +1749,7 @@ namespace Aerospike.Client
 		public Record Join(BatchPolicy policy, Key key, params Join[] joins)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Batch,
 					ApiExecutionMode.Blocking);
 			using ApiMetricsCall delegation = cluster.BeginApiMetricsDelegation();
@@ -1793,8 +1793,8 @@ namespace Aerospike.Client
 					}
 				}
 			}
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, latencyType, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				latencyType == Latency.LatencyType.WRITE ? MetricsOperation.Write : MetricsOperation.Read, ApiExecutionMode.Blocking);
 			OperateArgs args = new OperateArgs(policy, mergedWritePolicyDefault, mergedOperatePolicyReadDefault, operations);
 			policy = args.writePolicy;
 			if (configProvider != null)
@@ -1856,10 +1856,10 @@ namespace Aerospike.Client
 		public bool Operate(BatchPolicy policy, List<BatchRecord> records)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (records.Count == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return true;
 			}
 
@@ -2023,10 +2023,10 @@ namespace Aerospike.Client
 		public BatchResults Operate(BatchPolicy batchPolicy, BatchWritePolicy writePolicy, Key[] keys, params Operation[] ops)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (keys.Length == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return new BatchResults(new BatchRecord[0], true);
 			}
 
@@ -2128,7 +2128,7 @@ namespace Aerospike.Client
 		public void ScanAll(ScanPolicy policy, string ns, string setName, ScanCallback callback, params string[] binNames)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
@@ -2165,7 +2165,7 @@ namespace Aerospike.Client
 		public void ScanNode(ScanPolicy policy, string nodeName, string ns, string setName, ScanCallback callback, params string[] binNames)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			using ApiMetricsCall delegation = cluster.BeginApiMetricsDelegation();
@@ -2192,7 +2192,7 @@ namespace Aerospike.Client
 		public void ScanNode(ScanPolicy policy, Node node, string ns, string setName, ScanCallback callback, params string[] binNames)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
@@ -2225,7 +2225,7 @@ namespace Aerospike.Client
 		public void ScanPartitions(ScanPolicy policy, PartitionFilter partitionFilter, string ns, string setName, ScanCallback callback, params string[] binNames)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
@@ -2260,7 +2260,7 @@ namespace Aerospike.Client
 		public RegisterTask Register(Policy policy, string clientPath, string serverPath, Language language)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
@@ -2292,7 +2292,7 @@ namespace Aerospike.Client
 		public RegisterTask Register(Policy policy, Assembly resourceAssembly, string resourcePath, string serverPath, Language language)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
@@ -2347,7 +2347,7 @@ namespace Aerospike.Client
 		public RegisterTask RegisterUdfString(Policy policy, string code, string serverPath, Language language)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
@@ -2374,7 +2374,7 @@ namespace Aerospike.Client
 		public void RemoveUdf(InfoPolicy policy, string serverPath)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			policy ??= infoPolicyDefault;
@@ -2413,8 +2413,8 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if command fails</exception>
 		public object Execute(WritePolicy policy, Key key, string packageName, string functionName, params Value[] args)
 		{
-			using ApiMetricsCall metrics = cluster.BeginPointApiMetrics(
-				key?.ns, Latency.LatencyType.WRITE, ApiExecutionMode.Blocking);
+			using ApiMetricsCall metrics = cluster.BeginApiMetrics(
+				MetricsOperation.Write, ApiExecutionMode.Blocking);
 			if (policy == null)
 			{
 				policy = mergedWritePolicyDefault;
@@ -2482,10 +2482,10 @@ namespace Aerospike.Client
 		)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(ApiExecutionMode.Blocking);
+				cluster.BeginApiMetrics(MetricsOperation.Batch, ApiExecutionMode.Blocking);
 			if (keys.Length == 0)
 			{
-				cluster.RecordEmptyBatchMetrics(ApiExecutionMode.Blocking);
+				cluster.CaptureMetricsCall()?.CompleteSuccess();
 				return new BatchResults([], true);
 			}
 
@@ -2576,7 +2576,7 @@ namespace Aerospike.Client
 		public ExecuteTask Execute(WritePolicy policy, Statement statement, string packageName, string functionName, params Value[] functionArgs)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 			if (policy == null)
@@ -2624,7 +2624,7 @@ namespace Aerospike.Client
 		public ExecuteTask Execute(WritePolicy policy, Statement statement, params Operation[] operations)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 			if (policy == null)
@@ -2691,7 +2691,7 @@ namespace Aerospike.Client
 		public RecordSet Query(QueryPolicy policy, Statement statement)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
@@ -2740,7 +2740,7 @@ namespace Aerospike.Client
 		public void Query(QueryPolicy policy, Statement statement, QueryListener listener)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
@@ -2800,7 +2800,7 @@ namespace Aerospike.Client
 		)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
@@ -2847,7 +2847,7 @@ namespace Aerospike.Client
 		)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
@@ -3039,7 +3039,7 @@ namespace Aerospike.Client
 		public ResultSet QueryAggregate(QueryPolicy policy, Statement statement)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.Query,
 					ApiExecutionMode.Blocking);
 			if (policy == null)
@@ -3197,7 +3197,7 @@ namespace Aerospike.Client
 		)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
@@ -3316,7 +3316,7 @@ namespace Aerospike.Client
 		public IndexTask DropIndex(Policy policy, string ns, string setName, string indexName)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Background);
 
@@ -3372,7 +3372,7 @@ namespace Aerospike.Client
 		public void SetXDRFilter(InfoPolicy policy, string datacenter, string ns, Expression filter)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			policy ??= infoPolicyDefault;
@@ -3405,7 +3405,7 @@ namespace Aerospike.Client
 		public void CreateUser(AdminPolicy policy, string user, string password, IList<string> roles)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			string hash = AdminCommand.HashPassword(password);
@@ -3424,7 +3424,7 @@ namespace Aerospike.Client
 		public void CreatePKIUser(AdminPolicy policy, string user, IList<string> roles)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new();
@@ -3439,7 +3439,7 @@ namespace Aerospike.Client
 		public void DropUser(AdminPolicy policy, string user)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3455,7 +3455,7 @@ namespace Aerospike.Client
 		public void ChangePassword(AdminPolicy policy, string user, string password)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			if (cluster.user == null)
@@ -3507,7 +3507,7 @@ namespace Aerospike.Client
 		public void GrantRoles(AdminPolicy policy, string user, IList<string> roles)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3523,7 +3523,7 @@ namespace Aerospike.Client
 		public void RevokeRoles(AdminPolicy policy, string user, IList<string> roles)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3540,7 +3540,7 @@ namespace Aerospike.Client
 		public void CreateRole(AdminPolicy policy, string roleName, IList<Privilege> privileges)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3561,7 +3561,7 @@ namespace Aerospike.Client
 		public void CreateRole(AdminPolicy policy, string roleName, IList<Privilege> privileges, IList<string> whitelist)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3593,7 +3593,7 @@ namespace Aerospike.Client
 		)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3609,7 +3609,7 @@ namespace Aerospike.Client
 		public void DropRole(AdminPolicy policy, string roleName)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3626,7 +3626,7 @@ namespace Aerospike.Client
 		public void GrantPrivileges(AdminPolicy policy, string roleName, IList<Privilege> privileges)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3643,7 +3643,7 @@ namespace Aerospike.Client
 		public void RevokePrivileges(AdminPolicy policy, string roleName, IList<Privilege> privileges)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3663,7 +3663,7 @@ namespace Aerospike.Client
 		public void SetWhitelist(AdminPolicy policy, string roleName, IList<string> whitelist)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3682,7 +3682,7 @@ namespace Aerospike.Client
 		public void SetQuotas(AdminPolicy policy, string roleName, int readQuota, int writeQuota)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand command = new AdminCommand();
@@ -3697,7 +3697,7 @@ namespace Aerospike.Client
 		public User QueryUser(AdminPolicy policy, string user)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand.UserCommand command = new AdminCommand.UserCommand(1);
@@ -3711,7 +3711,7 @@ namespace Aerospike.Client
 		public List<User> QueryUsers(AdminPolicy policy)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand.UserCommand command = new AdminCommand.UserCommand(100);
@@ -3727,7 +3727,7 @@ namespace Aerospike.Client
 		public Role QueryRole(AdminPolicy policy, string roleName)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand.RoleCommand command = new AdminCommand.RoleCommand(1);
@@ -3742,7 +3742,7 @@ namespace Aerospike.Client
 		public List<Role> QueryRoles(AdminPolicy policy)
 		{
 			using ApiMetricsCall metrics =
-				cluster.BeginCoordinatorApiMetrics(
+				cluster.BeginApiMetrics(
 					MetricsOperation.CountOnly,
 					ApiExecutionMode.Blocking);
 			AdminCommand.RoleCommand command = new AdminCommand.RoleCommand(100);

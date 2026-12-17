@@ -33,6 +33,8 @@ namespace Aerospike.Client
 		private readonly bool checkReturnCode;
 		private bool lastGroup;
 		private byte state;
+		private readonly MetricsStore metrics;
+		private bool enqueueCounted;
 		private readonly ConnectionOpen openingMetrics;
 		private readonly ConnectionFailurePhase? openingFailurePhase;
 
@@ -65,6 +67,9 @@ namespace Aerospike.Client
 			this.node = node;
 			this.timeoutDelay = timeoutDelay;
 			this.isSingle = isSingle;
+			// The recovery counts in the store that was current while operational metrics were on.
+			MetricsStore store = node.cluster.MetricsStore;
+			this.metrics = store != null && store.OperationalEnabled ? store : null;
 			this.openingMetrics = openingMetrics;
 			this.openingFailurePhase = openingFailurePhase;
 			this.offset = crt.offset;
@@ -213,7 +218,11 @@ namespace Aerospike.Client
 
 		internal void MarkEnqueued()
 		{
-			node.cluster.RecordRecoverEnqueued();
+			if (metrics != null)
+			{
+				metrics.AddRecoverEnqueued();
+				enqueueCounted = true;
+			}
 		}
 
 		/// <summary>
@@ -226,7 +235,7 @@ namespace Aerospike.Client
 				return;
 			}
 
-			node.cluster.RecordRecoverAborted();
+			metrics?.AddRecoverAborted();
 
 			if (openingFailurePhase.HasValue)
 			{
@@ -253,12 +262,16 @@ namespace Aerospike.Client
 			if (node.PutConnectionInternal(conn))
 			{
 				openingMetrics?.Succeed(node);
-				node.cluster.RecordRecoverCompleted();
+
+				if (enqueueCounted)
+				{
+					metrics.AddRecoverCompleted();
+				}
 			}
 			else
 			{
 				openingMetrics?.Cancel();
-				node.cluster.RecordRecoverAborted();
+				metrics?.AddRecoverAborted();
 			}
 			state = Command.STATE_COMPLETE;
 		}

@@ -586,12 +586,7 @@ namespace Aerospike.Client
 			// Final counters are copied here. Writes that arrive after this point (commands
 			// still running on the removed node) are not exported. This matches the Java SDK
 			// and the C client.
-			store.RetireNode(
-				node.Name,
-				node.address.Address.ToString(),
-				node.address.Port,
-				node.GetErrorRate(),
-				MetricsNodeFile.Capture(node));
+			store.RetireNode(ReadRuntime(node, true));
 		}
 
 		/// <summary>
@@ -813,131 +808,121 @@ namespace Aerospike.Client
 			return fileAppId ?? string.Empty;
 		}
 
+		/// <summary>
+		/// Build a snapshot from the store and the node objects. It takes no lifecycle lock.
+		/// </summary>
 		internal MetricsSnapshot BuildSnapshot(
 			bool? metricsEnabledOverride = null,
 			bool reporterSnapshot = false)
 		{
-			MetricsStoreSnapshot view = ReadStoreSnapshot(
-				reporterSnapshot ? reporterProcessSampler : pullProcessSampler);
+			MetricsStore current = store;
+			MetricsSettings settings = current.Settings;
 
-			if (view == null)
+			if (settings.AppId == null)
 			{
+				// No cluster published the store: metrics were never enabled.
 				return BuildUncollectedSnapshot();
 			}
 
-			MetricsRuntimeView runtime = view.Runtime;
-			Dictionary<string, MetricsRuntimeNodeView> runtimeNodes =
-				runtime.Nodes.ToDictionary(node => node.Name, StringComparer.Ordinal);
-			List<NodeMetricsSnapshot> nodes = new(runtimeNodes.Count);
-			Dictionary<string, NodeMetricsSnapshot> nodesByName =
-				new(runtimeNodes.Count, StringComparer.Ordinal);
+			List<(NodeMetricsSnapshot Runtime, bool Active)> arrayNodes =
+				ReadArrayNodes(cluster.Nodes);
+			MetricsDepartureCapture departures = current.CaptureNodes(
+				out Dictionary<string, NodeMetrics> live);
+			MetricsHistogramShape shape = settings.Shape;
+			bool operational = settings.OperationalEnabled;
+			List<NodeMetricsSnapshot> nodes = new(arrayNodes.Count);
+			List<NodeMetricsSnapshot> fileNodes = new(arrayNodes.Count);
+			Dictionary<string, NodeMetricsSnapshot> activeByName =
+				new(arrayNodes.Count, StringComparer.Ordinal);
+			int connectionsInUse = 0;
+			int connectionsInPool = 0;
 
-			foreach (KeyValuePair<string, MetricsRuntimeNodeView> entry in
-				runtimeNodes.OrderBy(entry => entry.Key, StringComparer.Ordinal))
+			foreach ((NodeMetricsSnapshot runtime, bool active) in arrayNodes)
 			{
-				if (!view.Nodes.TryGetValue(entry.Key, out MetricsNodeView nodeView))
+				if (!active)
 				{
-					nodeView = EmptyNodeView(entry.Key);
+					continue;
 				}
-				NodeMetricsSnapshot nodeSnapshot = BuildNodeSnapshot(
-					nodeView,
-					entry.Value,
-					view.OperationalEnabled);
-				nodes.Add(nodeSnapshot);
-				nodesByName[entry.Key] = nodeSnapshot;
+				live.TryGetValue(runtime.Name, out NodeMetrics entry);
+				// An entry that recorded nothing reads like a node without an entry.
+				NodeMetricsSnapshot node = entry == null || entry.IsEmpty(shape)
+					? runtime
+					: entry.Snapshot(runtime, shape, operational);
+				nodes.Add(node);
+				activeByName[runtime.Name] = node;
+				connectionsInUse += runtime.Connections.InUse;
+				connectionsInPool += runtime.Connections.InPool;
 			}
-			IReadOnlyList<NodeMetricsSnapshot> fileNodes =
-				BuildFileNodes(view, runtime, nodesByName);
+			nodes.Sort((left, right) => string.CompareOrdinal(left.Name, right.Name));
 
-			MetricsDepartureCapture departures = view.Departures ?? MetricsDepartureCapture.Empty;
-			List<DepartedEntry> visibleDepartures = departures.Nodes
-				.Where(departed => !runtimeNodes.ContainsKey(departed.Name))
-				.ToList();
-			List<NodeMetricsSnapshot> departedNodes = new(visibleDepartures.Count);
-
-			foreach (DepartedEntry departed in visibleDepartures)
+			foreach ((NodeMetricsSnapshot runtime, bool active) in arrayNodes)
 			{
-				MetricsNodeFile departedFile = departed.File ?? MetricsNodeFile.Empty;
-				departedNodes.Add(BuildNodeSnapshot(
-					departed.View,
-					new MetricsRuntimeNodeView(
-						departed.Name,
-						departed.Address,
-						departed.Port,
-						0,
-						0,
-						departed.ErrorRate,
-						departedFile.SyncConnections,
-						departedFile.AsyncConnections,
-						false,
-						departedFile),
-					view.OperationalEnabled));
+				if (activeByName.TryGetValue(runtime.Name, out NodeMetricsSnapshot node))
+				{
+					fileNodes.Add(node);
+				}
+				else
+				{
+					live.TryGetValue(runtime.Name, out NodeMetrics entry);
+					fileNodes.Add(entry == null
+						? runtime
+						: entry.Snapshot(runtime, shape, operational));
+				}
 			}
-			MetricsFileFields file = BuildFileFields(runtime.FileAppId, runtime.CpuPercent, runtime.FileMemoryBytes);
 
-			ClusterMetricsSnapshot clusterSnapshot = new(
-				runtime.ConnectionsInUse,
-				runtime.ConnectionsInPool,
-				runtime.ActiveNodes,
-				runtime.RecoverQueueSize,
-				view.ConnectionsOpened,
-				view.ConnectionsClosed,
-				view.InvalidNodes,
-				view.OperationalEnabled ? view.CommandCount : 0,
-				view.OperationalEnabled ? view.CommandRetries : 0,
-				view.OperationalEnabled ? view.ClientTimeouts : 0,
-				view.OperationalEnabled ? view.ServerTimeouts : 0,
-				view.OperationalEnabled ? view.BatchPartialFailures : 0,
-				view.OperationalEnabled
-					? new ClusterLatencyMetricsSnapshot(
-						GetLatency(view.CallLatency, Latency.LatencyType.READ),
-						GetLatency(view.CallLatency, Latency.LatencyType.WRITE),
-						GetLatency(view.CallLatency, Latency.LatencyType.BATCH),
-						GetLatency(view.CallLatency, Latency.LatencyType.QUERY))
-					: null,
-				view.OperationalEnabled
-					? new ValidationMetricsSnapshot(
-						view.ConnectionOpenFailures,
-						view.ConnectionTlsFailures,
-						view.ConnectionAuthFailures)
-					: null,
-				view.OperationalEnabled ? view.RecoverEnqueued : 0,
-				view.OperationalEnabled ? view.RecoverCompleted : 0,
-				view.OperationalEnabled ? view.RecoverAborted : 0,
-				view.OperationalEnabled ? view.TimeoutImmediate : 0,
-				view.OperationalEnabled ? view.QueryRecordsQueued : 0,
-				view.OperationalEnabled ? view.QueryServersConcurrent : 0,
-				view.OperationalEnabled ? view.QueryAbandoned : 0,
-				view.OperationalEnabled ? runtime.CpuPercent : 0,
-				view.OperationalEnabled ? runtime.MemoryBytes : 0,
-				view.OperationalEnabled ? view.TendDuration : null);
-			UsageMetricsSnapshot usageSnapshot = view.UsageEnabled
-				? new UsageMetricsSnapshot(view.ApiBlocking, view.ApiDeferred, view.ApiBackground)
-				: UsageMetricsSnapshot.Empty;
+			// A departed name that is also in the node array is hidden: the array is
+			// published before the added nodes attach to the store.
+			List<NodeMetricsSnapshot> departedNodes = departures.Nodes
+				.Where(departed => !activeByName.ContainsKey(departed.Name))
+				.Select(departed => departed.Final.Snapshot(departed.Runtime, shape, operational))
+				.ToList();
 
+			MetricsProcessSampler sampler =
+				reporterSnapshot ? reporterProcessSampler : pullProcessSampler;
+			double cpuPercent = 0;
+			long memoryBytes = 0;
+			long fileMemoryBytes = 0;
+
+			if (!current.Frozen || reporterSnapshot)
+			{
+				sampler.Read(out cpuPercent, out memoryBytes, out fileMemoryBytes);
+			}
+			else if (operational)
+			{
+				cpuPercent = frozenCpuPercent;
+				memoryBytes = frozenMemoryBytes;
+			}
+			MetricsFileFields file = BuildFileFields(settings.FileAppId, cpuPercent, fileMemoryBytes);
 			MetricsSnapshot frozen = frozenSnapshot;
 
 			if (!cluster.MetricsEnabled && frozen != null)
 			{
 				file = frozen.File;
-				fileNodes = frozen.FileNodes;
+				fileNodes = new List<NodeMetricsSnapshot>(frozen.FileNodes);
 			}
 
 			return new MetricsSnapshot(
-				new DateTimeOffset(DateTime.SpecifyKind(runtime.Timestamp, DateTimeKind.Utc)),
+				DateTimeOffset.UtcNow,
 				metricsEnabledOverride ?? cluster.MetricsEnabled,
-				view.OperationalEnabled,
-				view.UsageEnabled,
-				runtime.ClientType,
-				runtime.ClientVersion,
-				runtime.ClusterName,
-				runtime.AppId,
-				runtime.Labels,
-				view.LatencyUnit,
-				view.LatencyColumns,
-				view.LatencyShift,
-				clusterSnapshot,
-				usageSnapshot,
+				operational,
+				settings.UsageEnabled,
+				"csharp",
+				cluster.client.clientVersion,
+				cluster.clusterName ?? string.Empty,
+				settings.AppId,
+				settings.Labels,
+				shape.Unit,
+				shape.Columns,
+				shape.Shift,
+				current.ReadCluster(
+					settings,
+					connectionsInUse,
+					connectionsInPool,
+					nodes.Count,
+					cluster.GetRecoverQueueSize(),
+					cpuPercent,
+					memoryBytes),
+				current.ReadUsage(settings),
 				nodes,
 				departedNodes,
 				departures.PossiblyTruncated,
@@ -948,27 +933,22 @@ namespace Aerospike.Client
 
 		private MetricsSnapshot BuildUncollectedSnapshot()
 		{
-			Node[] nodeArray = cluster.Nodes;
-			ReadRuntimeNodes(
-				nodeArray,
-				out List<MetricsRuntimeNodeView> runtimeNodes,
-				out int activeNodes,
-				out int connectionsInPool,
-				out int connectionsInUse);
-			List<NodeMetricsSnapshot> nodeSnapshots = new(activeNodes);
-			List<NodeMetricsSnapshot> fileNodes = new(runtimeNodes.Count);
+			List<(NodeMetricsSnapshot Runtime, bool Active)> arrayNodes =
+				ReadArrayNodes(cluster.Nodes);
+			List<NodeMetricsSnapshot> nodeSnapshots = new(arrayNodes.Count);
+			List<NodeMetricsSnapshot> fileNodes = new(arrayNodes.Count);
+			int connectionsInUse = 0;
+			int connectionsInPool = 0;
 
-			foreach (MetricsRuntimeNodeView node in runtimeNodes)
+			foreach ((NodeMetricsSnapshot runtime, bool active) in arrayNodes)
 			{
-				NodeMetricsSnapshot nodeSnapshot = BuildNodeSnapshot(
-					EmptyNodeView(node.Name),
-					node,
-					false);
-				fileNodes.Add(nodeSnapshot);
+				fileNodes.Add(runtime);
 
-				if (node.Active)
+				if (active)
 				{
-					nodeSnapshots.Add(nodeSnapshot);
+					nodeSnapshots.Add(runtime);
+					connectionsInUse += runtime.Connections.InUse;
+					connectionsInPool += runtime.Connections.InPool;
 				}
 			}
 			nodeSnapshots.Sort((left, right) =>
@@ -1039,53 +1019,50 @@ namespace Aerospike.Client
 				fileNodes);
 		}
 
-
-		private static void ReadRuntimeNodes(
-			Node[] nodeArray,
-			out List<MetricsRuntimeNodeView> runtimeNodes,
-			out int activeNodes,
-			out int connectionsInPool,
-			out int connectionsInUse)
+		/// <summary>
+		/// The values of a node that its metrics object does not hold: identity, gauges and the
+		/// always-on file members. A departed node has no connection gauges.
+		/// </summary>
+		private static NodeMetricsSnapshot ReadRuntime(Node node, bool departed)
 		{
-			runtimeNodes = new List<MetricsRuntimeNodeView>(nodeArray.Length);
-			activeNodes = 0;
-			connectionsInPool = 0;
-			connectionsInUse = 0;
+			ConnectionStats sync = node.GetConnectionStats();
+			ConnectionStats async = node is AsyncNode asyncNode
+				? asyncNode.GetAsyncConnectionStats()
+				: new ConnectionStats(0, 0, 0, 0);
+			return new NodeMetricsSnapshot(
+				node.Name,
+				node.address.Address.ToString(),
+				node.address.Port,
+				node.GetErrorRate(),
+				departed
+					? null
+					: new ConnectionMetricsSnapshot(
+						sync.inUse + async.inUse,
+						sync.inPool + async.inPool),
+				null,
+				null,
+				sync,
+				async,
+				node.GetFileNamespaces());
+		}
+
+		/// <summary>
+		/// Read every node of the array, active or not, in array order. A retired node is
+		/// listed as a departed line only.
+		/// </summary>
+		private static List<(NodeMetricsSnapshot Runtime, bool Active)> ReadArrayNodes(
+			Node[] nodeArray)
+		{
+			List<(NodeMetricsSnapshot Runtime, bool Active)> result = new(nodeArray.Length);
 
 			foreach (Node node in nodeArray)
 			{
-				if (node.MetricsRetired)
+				if (!node.MetricsRetired)
 				{
-					// A departed node is listed as a departed line only.
-					continue;
+					result.Add((ReadRuntime(node, false), node.Active));
 				}
-
-				ConnectionStats sync = node.GetConnectionStats();
-				ConnectionStats async = node is AsyncNode asyncNode
-					? asyncNode.GetAsyncConnectionStats()
-					: new ConnectionStats(0, 0, 0, 0);
-				int inPool = sync.inPool + async.inPool;
-				int inUse = sync.inUse + async.inUse;
-				bool active = node.Active;
-
-				if (active)
-				{
-					activeNodes++;
-					connectionsInPool += inPool;
-					connectionsInUse += inUse;
-				}
-				runtimeNodes.Add(new MetricsRuntimeNodeView(
-					node.Name,
-					node.address.Address.ToString(),
-					node.address.Port,
-					inPool,
-					inUse,
-					node.GetErrorRate(),
-					sync,
-					async,
-					active,
-					new MetricsNodeFile(sync, async, node.GetFileNamespaces())));
 			}
+			return result;
 		}
 
 		private string GetUnpublishedFileAppId()
@@ -1120,217 +1097,6 @@ namespace Aerospike.Client
 				cluster.GetDelayQueueTimeoutCount(),
 				workerThreadsMax - workerThreads,
 				completionPortThreadsMax - completionPortThreads);
-		}
-
-		private static List<NodeMetricsSnapshot> BuildFileNodes(
-			MetricsStoreSnapshot view,
-			MetricsRuntimeView runtime,
-			Dictionary<string, NodeMetricsSnapshot> nodesByName)
-		{
-			List<NodeMetricsSnapshot> fileNodes =
-				new(runtime.FileNodes.Count);
-
-			foreach (MetricsRuntimeNodeView node in runtime.FileNodes)
-			{
-				if (nodesByName.TryGetValue(
-					node.Name,
-					out NodeMetricsSnapshot snapshot))
-				{
-					fileNodes.Add(snapshot);
-					continue;
-				}
-
-				MetricsNodeView nodeView = null;
-				view.FileNodeViews?.TryGetValue(node.Name, out nodeView);
-				fileNodes.Add(BuildNodeSnapshot(
-					nodeView ?? EmptyNodeView(node.Name),
-					node,
-					view.OperationalEnabled));
-			}
-			return fileNodes;
-		}
-
-
-		internal MetricsStoreSnapshot ReadStoreSnapshot(MetricsProcessSampler processSampler)
-		{
-			MetricsStore current = store;
-
-			if (current.Settings.AppId == null)
-			{
-				// No cluster published the store: metrics were never enabled.
-				return null;
-			}
-
-			Node[] nodeArray = cluster.Nodes;
-			ReadRuntimeNodes(
-				nodeArray,
-				out List<MetricsRuntimeNodeView> allNodes,
-				out int activeNodes,
-				out int connectionsInPool,
-				out int connectionsInUse);
-			List<MetricsRuntimeNodeView> nodeViews =
-				allNodes.Where(node => node.Active).ToList();
-			MetricsStoreSnapshot view = current.Read();
-			MetricsSettings settings = view.Config;
-			double cpuPercent = 0;
-			long memoryBytes = 0;
-			long fileMemoryBytes = 0;
-
-			if (!current.Frozen || ReferenceEquals(processSampler, reporterProcessSampler))
-			{
-				(processSampler ?? pullProcessSampler).Read(
-					out cpuPercent,
-					out memoryBytes,
-					out fileMemoryBytes);
-			}
-			else if (settings.OperationalEnabled)
-			{
-				cpuPercent = frozenCpuPercent;
-				memoryBytes = frozenMemoryBytes;
-			}
-			ThreadPool.GetMaxThreads(
-				out int workerThreadsMax,
-				out int completionPortThreadsMax);
-			ThreadPool.GetAvailableThreads(
-				out int workerThreads,
-				out int completionPortThreads);
-
-			return view with
-			{
-				Runtime = new MetricsRuntimeView(
-					DateTime.UtcNow,
-					"csharp",
-					cluster.client.clientVersion,
-					cluster.clusterName ?? string.Empty,
-					settings.AppId,
-					settings.FileAppId,
-					settings.Labels,
-					cpuPercent,
-					memoryBytes,
-					fileMemoryBytes,
-					activeNodes,
-					cluster.InvalidNodeCount,
-					cluster.GetRecoverQueueSize(),
-					connectionsInPool,
-					connectionsInUse,
-					workerThreadsMax - workerThreads,
-					completionPortThreadsMax - completionPortThreads,
-					Array.AsReadOnly(nodeViews.ToArray()),
-					Array.AsReadOnly(allNodes.ToArray()))
-			};
-		}
-
-		private static MetricsNodeView EmptyNodeView(string name)
-		{
-			return new MetricsNodeView(
-				name,
-				0,
-				0,
-				0,
-				0,
-				0,
-				0,
-				Array.Empty<long>(),
-				new ReadOnlyDictionary<string, MetricsNamespaceView>(
-					new Dictionary<string, MetricsNamespaceView>(
-						StringComparer.Ordinal)));
-		}
-
-		private static NodeMetricsSnapshot BuildNodeSnapshot(
-			MetricsNodeView node,
-			MetricsRuntimeNodeView runtime,
-			bool operationalEnabled)
-		{
-			List<NamespaceMetricsSnapshot> namespaces =
-				new(node.Namespaces.Count);
-			MetricsNodeFile runtimeFile = runtime?.File ?? MetricsNodeFile.Empty;
-
-			if (operationalEnabled)
-			{
-				foreach (KeyValuePair<string, MetricsNamespaceView> entry in
-					node.Namespaces.OrderBy(
-						entry => entry.Key,
-						StringComparer.Ordinal))
-				{
-					MetricsNamespaceView ns = entry.Value;
-					runtimeFile.Namespaces.TryGetValue(
-						ns.Namespace,
-						out MetricsNamespaceFile nsFile);
-					namespaces.Add(new NamespaceMetricsSnapshot(
-						ns.Namespace,
-						ns.Errors,
-						ns.ClientTimeouts,
-						ns.ServerTimeouts,
-						ns.KeyBusy,
-						ns.RecordTooBig,
-						ns.DeviceOverload,
-						ns.BytesIn,
-						ns.BytesOut,
-						new NamespaceLatencyMetricsSnapshot(
-							GetLatency(
-								ns,
-								Latency.LatencyType.READ),
-							GetLatency(
-								ns,
-								Latency.LatencyType.WRITE),
-							GetLatency(
-								ns,
-								Latency.LatencyType.BATCH),
-							GetLatency(
-								ns,
-								Latency.LatencyType.QUERY)),
-						nsFile.Errors,
-						nsFile.Timeouts,
-						nsFile.KeyBusy));
-				}
-			}
-
-			MetricsNodeFile file = runtimeFile;
-			return new NodeMetricsSnapshot(
-				node.Name,
-				runtime?.Address ?? string.Empty,
-				runtime?.Port ?? 0,
-				runtime?.ErrorRate ?? 0,
-				new ConnectionMetricsSnapshot(
-					runtime?.ConnectionsInUse ?? 0,
-					runtime?.ConnectionsInPool ?? 0,
-					node.Opened,
-					node.Closed,
-					operationalEnabled ? node.PoolExhausted : 0,
-					operationalEnabled ? node.OpenFailures : 0,
-					operationalEnabled ? node.TlsHandshakeFailures : 0,
-					operationalEnabled ? node.AuthFailures : 0),
-				operationalEnabled
-					? new NodeLatencyMetricsSnapshot(
-						node.ConnectionLatency)
-					: null,
-				namespaces,
-				file.SyncConnections,
-				file.AsyncConnections,
-				file.Namespaces);
-		}
-
-		private static IReadOnlyList<long> GetLatency(
-			MetricsNamespaceView ns,
-			Latency.LatencyType type)
-		{
-			return ns.Latency.TryGetValue(
-				type,
-				out IReadOnlyList<long> buckets)
-					? buckets
-					: Array.Empty<long>();
-		}
-
-		private static IReadOnlyList<long> GetLatency(
-			IReadOnlyDictionary<
-				Latency.LatencyType,
-				IReadOnlyList<long>> latency,
-			Latency.LatencyType type)
-		{
-			return latency != null &&
-				latency.TryGetValue(type, out IReadOnlyList<long> buckets)
-					? buckets
-					: Array.Empty<long>();
 		}
 	}
 }
