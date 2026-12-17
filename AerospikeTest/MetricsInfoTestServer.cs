@@ -25,7 +25,8 @@ namespace Aerospike.Test
 	/// Loopback server implementing only the Aerospike info-protocol subset the
 	/// node validator uses: one framed request of newline-separated commands,
 	/// answered with scripted <c>name\tvalue\n</c> lines. It is not a general
-	/// Aerospike test server.
+	/// Aerospike test server. A record request (message type 3) is answered with one
+	/// header-only response that carries <see cref="RecordResultCode"/>, when it is set.
 	/// </summary>
 	internal sealed class MetricsInfoTestServer : IDisposable
 	{
@@ -40,6 +41,8 @@ namespace Aerospike.Test
 
 		private const ulong InfoHeader = (2UL << 56) | (1UL << 48);
 		private const ulong LengthMask = 0xFFFFFFFFFFFFUL;
+		private const int MessageType = 3;
+		private const int MessageHeaderLength = 22;
 
 		private readonly TcpListener listener;
 		private readonly Thread acceptThread;
@@ -50,6 +53,8 @@ namespace Aerospike.Test
 		private readonly List<string> requests = new();
 		private volatile Mode mode;
 		private int accepted;
+		private int recordResultCode = -1;
+		private int recordRequests;
 		private bool disposed;
 
 		internal MetricsInfoTestServer(
@@ -76,6 +81,15 @@ namespace Aerospike.Test
 			get => mode;
 			set => mode = value;
 		}
+
+		/// <summary>Result code of the answer to a record request. -1 closes the connection.</summary>
+		internal int RecordResultCode
+		{
+			get => Volatile.Read(ref recordResultCode);
+			set => Volatile.Write(ref recordResultCode, value);
+		}
+
+		internal int RecordRequests => Volatile.Read(ref recordRequests);
 
 		internal int AcceptedConnections => Volatile.Read(ref accepted);
 
@@ -106,6 +120,11 @@ namespace Aerospike.Test
 				}
 				catch (ObjectDisposedException)
 				{
+					return;
+				}
+				catch (InvalidOperationException)
+				{
+					// Dispose stopped the listener before this accept call.
 					return;
 				}
 
@@ -155,6 +174,25 @@ namespace Aerospike.Test
 					if (!ReadFully(stream, payload))
 					{
 						return;
+					}
+
+					if ((int)((size >> 48) & 0xFF) == MessageType)
+					{
+						int resultCode = RecordResultCode;
+
+						if (resultCode < 0)
+						{
+							return;
+						}
+						Interlocked.Increment(ref recordRequests);
+						byte[] record = new byte[8 + MessageHeaderLength];
+						BinaryPrimitives.WriteUInt64BigEndian(
+							record,
+							(2UL << 56) | ((ulong)MessageType << 48) | MessageHeaderLength);
+						record[8] = MessageHeaderLength;
+						record[8 + 5] = (byte)resultCode;
+						stream.Write(record, 0, record.Length);
+						continue;
 					}
 
 					string request = Encoding.UTF8.GetString(payload);

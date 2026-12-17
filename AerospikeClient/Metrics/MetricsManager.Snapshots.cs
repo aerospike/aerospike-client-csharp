@@ -21,6 +21,24 @@ namespace Aerospike.Client
 {
 	internal sealed partial class MetricsManager
 	{
+		internal void ResetProcessSamplers()
+		{
+			PullProcessSampler.Reset();
+			ReporterProcessSampler.Reset();
+		}
+
+		internal void ClearFrozenSnapshot()
+		{
+			frozenFile = null;
+		}
+
+		internal void FreezeSnapshot(MetricsSnapshot snapshot)
+		{
+			frozenFile = snapshot == null
+				? null
+				: new MetricsFrozenFile(snapshot.File, snapshot.FileNodes);
+		}
+
 		internal MetricsSnapshot BuildSnapshot(
 			Cluster cluster,
 			bool? metricsEnabledOverride = null,
@@ -45,6 +63,8 @@ namespace Aerospike.Client
 						node => node.Name,
 						StringComparer.Ordinal);
 				List<NodeMetricsSnapshot> nodes = new(runtimeNodes.Count);
+				Dictionary<string, NodeMetricsSnapshot> nodesByName =
+					new(runtimeNodes.Count, StringComparer.Ordinal);
 
 				foreach (KeyValuePair<string, MetricsRuntimeNodeView> entry in
 					runtimeNodes.OrderBy(
@@ -57,11 +77,15 @@ namespace Aerospike.Client
 					{
 						nodeView = EmptyNodeView(entry.Key);
 					}
-					nodes.Add(BuildNodeSnapshot(
+					NodeMetricsSnapshot nodeSnapshot = BuildNodeSnapshot(
 						nodeView,
 						entry.Value,
-						view.OperationalEnabled));
+						view.OperationalEnabled);
+					nodes.Add(nodeSnapshot);
+					nodesByName[entry.Key] = nodeSnapshot;
 				}
+				IReadOnlyList<NodeMetricsSnapshot> fileNodes =
+					BuildFileNodes(view, runtime, nodesByName);
 
 				MetricsDepartureCapture departureCapture =
 					view.Departures ?? MetricsDepartureCapture.Empty;
@@ -85,10 +109,13 @@ namespace Aerospike.Client
 							0,
 							0,
 							departed.ErrorRate,
-							new ConnectionStats(0, 0, 0, 0),
-							new ConnectionStats(0, 0, 0, 0)),
+							(departed.File ?? MetricsNodeFile.Empty).SyncConnections,
+							(departed.File ?? MetricsNodeFile.Empty).AsyncConnections,
+							false,
+							departed.File ?? MetricsNodeFile.Empty),
 						view.OperationalEnabled));
 				}
+				MetricsFileFields file = BuildFileFields(cluster, runtime);
 
 				ClusterMetricsSnapshot clusterSnapshot = new(
 					runtime.ConnectionsInUse,
@@ -143,6 +170,14 @@ namespace Aerospike.Client
 						view.ApiBackground)
 					: UsageMetricsSnapshot.Empty;
 
+				MetricsFrozenFile frozen = frozenFile;
+
+				if (!cluster.MetricsEnabled && frozen != null)
+				{
+					file = frozen.Fields;
+					fileNodes = frozen.Nodes;
+				}
+
 				return new MetricsSnapshot(
 					new DateTimeOffset(
 						DateTime.SpecifyKind(
@@ -164,12 +199,8 @@ namespace Aerospike.Client
 					nodes,
 					departedNodes,
 					departureCapture.PossiblyTruncated,
-					BuildCompatibilitySnapshot(
-						cluster,
-						visibleDepartures
-							.Where(node => node.Compatibility != null)
-							.Select(node => node.Compatibility),
-						view),
+					file,
+					fileNodes,
 					departureCapture.Token);
 			}
 		}
@@ -177,33 +208,30 @@ namespace Aerospike.Client
 		private MetricsSnapshot BuildUncollectedSnapshot(Cluster cluster)
 		{
 			Node[] nodeArray = cluster.Nodes;
-			List<NodeMetricsSnapshot> nodeSnapshots =
-				new(nodeArray.Length);
-			int connectionsInPool = 0;
-			int connectionsInUse = 0;
+			ReadRuntimeNodes(
+				nodeArray,
+				out List<MetricsRuntimeNodeView> runtimeNodes,
+				out int activeNodes,
+				out int connectionsInPool,
+				out int connectionsInUse);
+			List<NodeMetricsSnapshot> nodeSnapshots = new(activeNodes);
+			List<NodeMetricsSnapshot> fileNodes = new(runtimeNodes.Count);
 
-			foreach (Node node in nodeArray
-				.Where(node => node.Active)
-				.OrderBy(node => node.Name, StringComparer.Ordinal))
+			foreach (MetricsRuntimeNodeView node in runtimeNodes)
 			{
-				ConnectionStats sync = node.GetConnectionStats();
-				ConnectionStats async = node is AsyncNode asyncNode
-					? asyncNode.GetAsyncConnectionStats()
-					: new ConnectionStats(0, 0, 0, 0);
-				int inPool = sync.inPool + async.inPool;
-				int inUse = sync.inUse + async.inUse;
+				NodeMetricsSnapshot nodeSnapshot = BuildNodeSnapshot(
+					EmptyNodeView(node.Name),
+					node,
+					false);
+				fileNodes.Add(nodeSnapshot);
 
-				connectionsInPool += inPool;
-				connectionsInUse += inUse;
-				nodeSnapshots.Add(new NodeMetricsSnapshot(
-					node.Name,
-					node.address.Address.ToString(),
-					node.address.Port,
-					node.GetErrorRate(),
-					new ConnectionMetricsSnapshot(inUse, inPool),
-					NodeLatencyMetricsSnapshot.Empty,
-					Array.Empty<NamespaceMetricsSnapshot>()));
+				if (node.Active)
+				{
+					nodeSnapshots.Add(nodeSnapshot);
+				}
 			}
+			nodeSnapshots.Sort((left, right) =>
+				string.CompareOrdinal(left.Name, right.Name));
 
 			Dictionary<string, string> labels =
 				cluster.MetricsPolicy?.labels == null
@@ -224,6 +252,23 @@ namespace Aerospike.Client
 			if (string.IsNullOrEmpty(metricsAppId))
 			{
 				metricsAppId = "not-set";
+			}
+
+			PullProcessSampler.Read(
+				out double cpuPercent,
+				out _,
+				out long fileMemoryBytes);
+			MetricsFileFields file = BuildFileFields(
+				cluster,
+				GetFileAppId(null, cluster),
+				cpuPercent,
+				fileMemoryBytes);
+			MetricsFrozenFile frozen = frozenFile;
+
+			if (!cluster.MetricsEnabled && frozen != null)
+			{
+				file = frozen.Fields;
+				fileNodes = new List<NodeMetricsSnapshot>(frozen.Nodes);
 			}
 
 			MetricsPolicy policy =
@@ -250,9 +295,137 @@ namespace Aerospike.Client
 				nodeSnapshots,
 				Array.Empty<NodeMetricsSnapshot>(),
 				false,
-				BuildCompatibilitySnapshot(
-					cluster,
-					Array.Empty<MetricsNodeCompatibilitySnapshot>()));
+				file,
+				fileNodes);
+		}
+
+		private static void ReadRuntimeNodes(
+			Node[] nodeArray,
+			out List<MetricsRuntimeNodeView> runtimeNodes,
+			out int activeNodes,
+			out int connectionsInPool,
+			out int connectionsInUse)
+		{
+			runtimeNodes = new List<MetricsRuntimeNodeView>(nodeArray.Length);
+			activeNodes = 0;
+			connectionsInPool = 0;
+			connectionsInUse = 0;
+
+			foreach (Node node in nodeArray)
+			{
+				if (node.MetricsDepartureTransferred)
+				{
+					// A departed node is listed as a departed line only.
+					continue;
+				}
+
+				ConnectionStats sync = node.GetConnectionStats();
+				ConnectionStats async = node is AsyncNode asyncNode
+					? asyncNode.GetAsyncConnectionStats()
+					: new ConnectionStats(0, 0, 0, 0);
+				int inPool = sync.inPool + async.inPool;
+				int inUse = sync.inUse + async.inUse;
+				bool active = node.Active;
+
+				if (active)
+				{
+					activeNodes++;
+					connectionsInPool += inPool;
+					connectionsInUse += inUse;
+				}
+				runtimeNodes.Add(new MetricsRuntimeNodeView(
+					node.Name,
+					node.address.Address.ToString(),
+					node.address.Port,
+					inPool,
+					inUse,
+					node.GetErrorRate(),
+					sync,
+					async,
+					active,
+					new MetricsNodeFile(sync, async, node.GetFileNamespaces())));
+			}
+		}
+
+		private static string GetFileAppId(
+			MetricsPublication publication,
+			Cluster cluster)
+		{
+			string appId = publication?.FileAppId ?? cluster.appId;
+
+			if (appId == null &&
+				publication == null &&
+				cluster.user?.Length > 0)
+			{
+				appId = ByteUtil.Utf8ToString(
+					cluster.user,
+					0,
+					cluster.user.Length);
+			}
+			return appId ?? string.Empty;
+		}
+
+		private static MetricsFileFields BuildFileFields(
+			Cluster cluster,
+			string appId,
+			double cpuPercent,
+			long fileMemoryBytes)
+		{
+			ThreadPool.GetMaxThreads(
+				out int workerThreadsMax,
+				out int completionPortThreadsMax);
+			ThreadPool.GetAvailableThreads(
+				out int workerThreads,
+				out int completionPortThreads);
+			return new MetricsFileFields(
+				appId,
+				cpuPercent,
+				fileMemoryBytes,
+				cluster.InvalidNodeCount,
+				cluster.GetCommandCount(),
+				cluster.GetRetryCount(),
+				cluster.GetDelayQueueTimeoutCount(),
+				workerThreadsMax - workerThreads,
+				completionPortThreadsMax - completionPortThreads);
+		}
+
+		private static MetricsFileFields BuildFileFields(
+			Cluster cluster,
+			MetricsRuntimeView runtime)
+		{
+			return BuildFileFields(
+				cluster,
+				runtime.FileAppId,
+				runtime.CpuPercent,
+				runtime.FileMemoryBytes);
+		}
+
+		private static List<NodeMetricsSnapshot> BuildFileNodes(
+			MetricsStoreSnapshot view,
+			MetricsRuntimeView runtime,
+			Dictionary<string, NodeMetricsSnapshot> nodesByName)
+		{
+			List<NodeMetricsSnapshot> fileNodes =
+				new(runtime.FileNodes.Count);
+
+			foreach (MetricsRuntimeNodeView node in runtime.FileNodes)
+			{
+				if (nodesByName.TryGetValue(
+					node.Name,
+					out NodeMetricsSnapshot snapshot))
+				{
+					fileNodes.Add(snapshot);
+					continue;
+				}
+
+				MetricsNodeView nodeView = null;
+				view.FileNodeViews?.TryGetValue(node.Name, out nodeView);
+				fileNodes.Add(BuildNodeSnapshot(
+					nodeView ?? EmptyNodeView(node.Name),
+					node,
+					view.OperationalEnabled));
+			}
+			return fileNodes;
 		}
 
 		internal MetricsStoreSnapshot ReadStoreSnapshot(
@@ -269,82 +442,39 @@ namespace Aerospike.Client
 				}
 
 				Node[] nodeArray = cluster.Nodes;
+				ReadRuntimeNodes(
+					nodeArray,
+					out List<MetricsRuntimeNodeView> allNodes,
+					out int activeNodes,
+					out int connectionsInPool,
+					out int connectionsInUse);
 				List<MetricsRuntimeNodeView> nodeViews =
-					new(nodeArray.Length);
-				int activeNodes = 0;
-				int connectionsInPool = 0;
-				int connectionsInUse = 0;
-
-				foreach (Node node in nodeArray)
-				{
-					if (!node.Active)
-					{
-						continue;
-					}
-
-					ConnectionStats sync = node.GetConnectionStats();
-					ConnectionStats async = node is AsyncNode asyncNode
-						? asyncNode.GetAsyncConnectionStats()
-						: new ConnectionStats(0, 0, 0, 0);
-					int inPool = sync.inPool + async.inPool;
-					int inUse = sync.inUse + async.inUse;
-
-					activeNodes++;
-					connectionsInPool += inPool;
-					connectionsInUse += inUse;
-					nodeViews.Add(new MetricsRuntimeNodeView(
-						node.Name,
-						node.address.Address.ToString(),
-						node.address.Port,
-						inPool,
-						inUse,
-						node.GetErrorRate(),
-						sync,
-						async));
-				}
-
+					allNodes.Where(node => node.Active).ToList();
 				double cpuPercent = 0;
 				long memoryBytes = 0;
-				double compatibilityCpuPercent = 0;
-				long compatibilityMemoryBytes = 0;
+				long fileMemoryBytes = 0;
 
-				if (current.Config.OperationalEnabled)
+				if (current.Store.AcceptsWrites ||
+					ReferenceEquals(
+						processSampler,
+						ReporterProcessSampler))
 				{
-					if (current.Store.AcceptsWrites ||
-						ReferenceEquals(
-							processSampler,
-							ReporterProcessSampler))
-					{
-						(processSampler ?? PullProcessSampler).Read(
-							out cpuPercent,
-							out memoryBytes);
-					}
-					else
-					{
-						cpuPercent = FrozenCpuPercent;
-						memoryBytes = FrozenMemoryBytes;
-					}
+					(processSampler ?? PullProcessSampler).Read(
+						out cpuPercent,
+						out memoryBytes,
+						out fileMemoryBytes);
 				}
-				CompatibilityProcessSampler.Read(
-					out compatibilityCpuPercent,
-					out compatibilityMemoryBytes);
+				else if (current.Config.OperationalEnabled)
+				{
+					cpuPercent = FrozenCpuPercent;
+					memoryBytes = FrozenMemoryBytes;
+				}
 				ThreadPool.GetMaxThreads(
 					out int workerThreadsMax,
 					out int completionPortThreadsMax);
 				ThreadPool.GetAvailableThreads(
 					out int workerThreads,
 					out int completionPortThreads);
-				string compatibilityAppId =
-					current.CompatibilityAppId ?? cluster.appId;
-
-				if (compatibilityAppId == null &&
-					cluster.user?.Length > 0)
-				{
-					compatibilityAppId = ByteUtil.Utf8ToString(
-						cluster.user,
-						0,
-						cluster.user.Length);
-				}
 
 				MetricsStoreSnapshot view =
 					current.Store.Read(current.Config);
@@ -364,12 +494,11 @@ namespace Aerospike.Client
 						cluster.client.clientVersion,
 						cluster.clusterName ?? string.Empty,
 						current.AppId,
-						compatibilityAppId ?? string.Empty,
+						GetFileAppId(current, cluster),
 						current.Labels,
 						cpuPercent,
 						memoryBytes,
-						compatibilityCpuPercent,
-						compatibilityMemoryBytes,
+						fileMemoryBytes,
 						activeNodes,
 						cluster.InvalidNodeCount,
 						cluster.GetRecoverQueueSize(),
@@ -377,7 +506,8 @@ namespace Aerospike.Client
 						connectionsInUse,
 						workerThreadsMax - workerThreads,
 						completionPortThreadsMax - completionPortThreads,
-						Array.AsReadOnly(nodeViews.ToArray())),
+						Array.AsReadOnly(nodeViews.ToArray()),
+						Array.AsReadOnly(allNodes.ToArray())),
 					Config = current.Config
 				};
 			}
@@ -406,6 +536,7 @@ namespace Aerospike.Client
 		{
 			List<NamespaceMetricsSnapshot> namespaces =
 				new(node.Namespaces.Count);
+			MetricsNodeFile runtimeFile = runtime?.File ?? MetricsNodeFile.Empty;
 
 			if (operationalEnabled)
 			{
@@ -415,6 +546,9 @@ namespace Aerospike.Client
 						StringComparer.Ordinal))
 				{
 					MetricsNamespaceView ns = entry.Value;
+					runtimeFile.Namespaces.TryGetValue(
+						ns.Namespace,
+						out MetricsNamespaceFile nsFile);
 					namespaces.Add(new NamespaceMetricsSnapshot(
 						ns.Namespace,
 						ns.Errors,
@@ -437,10 +571,14 @@ namespace Aerospike.Client
 								Latency.LatencyType.BATCH),
 							GetLatency(
 								ns,
-								Latency.LatencyType.QUERY))));
+								Latency.LatencyType.QUERY)),
+						nsFile.Errors,
+						nsFile.Timeouts,
+						nsFile.KeyBusy));
 				}
 			}
 
+			MetricsNodeFile file = runtimeFile;
 			return new NodeMetricsSnapshot(
 				node.Name,
 				runtime?.Address ?? string.Empty,
@@ -459,7 +597,10 @@ namespace Aerospike.Client
 					? new NodeLatencyMetricsSnapshot(
 						node.ConnectionLatency)
 					: null,
-				namespaces);
+				namespaces,
+				file.SyncConnections,
+				file.AsyncConnections,
+				file.Namespaces);
 		}
 
 		private static IReadOnlyList<long> GetLatency(

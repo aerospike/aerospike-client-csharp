@@ -1784,16 +1784,16 @@ namespace Aerospike.Client
 			Dictionary<string, string> labels = policy?.labels == null
 				? new Dictionary<string, string>()
 				: new Dictionary<string, string>(policy.labels);
-			string compatibilityAppId = overridePublicationAppId
+			string fileAppId = overridePublicationAppId
 				? publicationAppId
 				: appId;
 
-			if (string.IsNullOrEmpty(compatibilityAppId) && user?.Length > 0)
+			if (string.IsNullOrEmpty(fileAppId) && user?.Length > 0)
 			{
-				compatibilityAppId =
+				fileAppId =
 					ByteUtil.Utf8ToString(user, 0, user.Length);
 			}
-			string metricsAppId = compatibilityAppId;
+			string metricsAppId = fileAppId;
 			if (string.IsNullOrEmpty(metricsAppId))
 			{
 				metricsAppId = "not-set";
@@ -1804,7 +1804,7 @@ namespace Aerospike.Client
 				config,
 				new ReadOnlyDictionary<string, string>(labels),
 				metricsAppId,
-				compatibilityAppId ?? string.Empty);
+				fileAppId ?? string.Empty);
 		}
 
 		private void RejectMetricsLifecycleFromExporter()
@@ -2223,8 +2223,7 @@ namespace Aerospike.Client
 						ns,
 						namespaces,
 						latencyType,
-						false,
-						MetricsAttemptMode.Operational))
+						false))
 				: store.BeginCommand(
 					ns,
 					namespaces,
@@ -2278,14 +2277,6 @@ namespace Aerospike.Client
 		internal MetricsCallContext CaptureApiMetricsContext()
 		{
 			return apiMetricsContext.IsFor(this) ? apiMetricsContext : default;
-		}
-
-		internal MetricsRpcAttempt BeginCompatibilityAttempt(
-			MetricsCallContext context)
-		{
-			return context.IsFor(this)
-				? context.BeginCompatibilityAttempt()
-				: null;
 		}
 
 		internal ApiMetricsCall BeginPointApiMetrics(

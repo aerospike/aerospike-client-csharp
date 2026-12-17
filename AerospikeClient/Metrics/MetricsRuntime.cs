@@ -54,19 +54,29 @@ namespace Aerospike.Client
 	internal sealed class MetricsProcessSampler
 	{
 		private readonly object sync = new();
-		private readonly bool legacyMemory;
 		private DateTime timestamp;
 		private TimeSpan cpu;
 
-		internal MetricsProcessSampler(bool legacyMemory = false)
+		internal MetricsProcessSampler()
 		{
-			this.legacyMemory = legacyMemory;
 			using Process process = Process.GetCurrentProcess();
 			timestamp = DateTime.UtcNow;
 			cpu = process.TotalProcessorTime;
 		}
 
 		internal void Read(out double cpuPercent, out long memoryBytes)
+		{
+			Read(out cpuPercent, out memoryBytes, out _);
+		}
+
+		/// <summary>
+		/// Read the CPU and memory values in one call. The learn-metrics file memory
+		/// is the sum of the working set, virtual and paged memory sizes.
+		/// </summary>
+		internal void Read(
+			out double cpuPercent,
+			out long memoryBytes,
+			out long fileMemoryBytes)
 		{
 			lock (sync)
 			{
@@ -79,11 +89,10 @@ namespace Aerospike.Client
 					? 0
 					: (currentCpu - cpu).TotalMilliseconds /
 						(Environment.ProcessorCount * elapsedMs) * 100;
-				memoryBytes = legacyMemory
-					? process.WorkingSet64 +
-						process.VirtualMemorySize64 +
-						process.PagedMemorySize64
-					: process.WorkingSet64;
+				memoryBytes = process.WorkingSet64;
+				fileMemoryBytes = process.WorkingSet64 +
+					process.VirtualMemorySize64 +
+					process.PagedMemorySize64;
 				timestamp = currentTimestamp;
 				cpu = currentCpu;
 			}

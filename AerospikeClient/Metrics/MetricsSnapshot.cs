@@ -115,7 +115,17 @@ namespace Aerospike.Client
 		/// </summary>
 		public bool NodesDepartedPossiblyTruncated { get; }
 
-		internal MetricsCompatibilitySnapshot Compatibility { get; }
+		/// <summary>
+		/// Cluster values that only the learn-metrics file reads (see <see cref="MetricsFileFields"/>).
+		/// </summary>
+		internal MetricsFileFields File { get; }
+
+		/// <summary>
+		/// Every node of the published node array, active or not, in array order. The learn-metrics
+		/// file lists these nodes; <see cref="Nodes"/> lists the active ones only.
+		/// </summary>
+		internal IReadOnlyList<NodeMetricsSnapshot> FileNodes { get; }
+
 		internal MetricsDepartureToken DepartureToken { get; }
 
 		internal MetricsSnapshot(
@@ -136,7 +146,8 @@ namespace Aerospike.Client
 			IEnumerable<NodeMetricsSnapshot> nodes,
 			IEnumerable<NodeMetricsSnapshot> nodesDeparted,
 			bool nodesDepartedPossiblyTruncated,
-			MetricsCompatibilitySnapshot compatibility = null,
+			MetricsFileFields file = null,
+			IEnumerable<NodeMetricsSnapshot> fileNodes = null,
 			MetricsDepartureToken departureToken = null)
 		{
 			Timestamp = timestamp;
@@ -156,7 +167,8 @@ namespace Aerospike.Client
 			Nodes = SnapshotCollections.Copy(nodes);
 			NodesDeparted = SnapshotCollections.Copy(nodesDeparted);
 			NodesDepartedPossiblyTruncated = nodesDepartedPossiblyTruncated;
-			Compatibility = compatibility ?? MetricsCompatibilitySnapshot.Empty;
+			File = file ?? MetricsFileFields.Empty;
+			FileNodes = fileNodes == null ? Nodes : SnapshotCollections.Copy(fileNodes);
 			DepartureToken = departureToken;
 		}
 	}
@@ -369,6 +381,13 @@ namespace Aerospike.Client
 		/// <summary>Non-null immutable namespace metrics ordered by namespace name. Empty when operational metrics are disabled.</summary>
 		public IReadOnlyList<NamespaceMetricsSnapshot> Namespaces { get; }
 
+		/// <summary>Sync connection stats of the learn-metrics file (file-only).</summary>
+		internal ConnectionStats FileSyncConnections { get; }
+		/// <summary>Async connection stats of the learn-metrics file (file-only).</summary>
+		internal ConnectionStats FileAsyncConnections { get; }
+		/// <summary>Always-on <see cref="Node"/> counts of every namespace (file-only).</summary>
+		internal IReadOnlyDictionary<string, MetricsNamespaceFile> FileNamespaces { get; }
+
 		internal NodeMetricsSnapshot(
 			string name,
 			string address,
@@ -376,7 +395,10 @@ namespace Aerospike.Client
 			int errorRate,
 			ConnectionMetricsSnapshot connections,
 			NodeLatencyMetricsSnapshot latency,
-			IEnumerable<NamespaceMetricsSnapshot> namespaces)
+			IEnumerable<NamespaceMetricsSnapshot> namespaces,
+			ConnectionStats fileSyncConnections = null,
+			ConnectionStats fileAsyncConnections = null,
+			IReadOnlyDictionary<string, MetricsNamespaceFile> fileNamespaces = null)
 		{
 			Name = name ?? string.Empty;
 			Address = address ?? string.Empty;
@@ -385,6 +407,10 @@ namespace Aerospike.Client
 			Connections = connections ?? ConnectionMetricsSnapshot.Empty;
 			Latency = latency ?? NodeLatencyMetricsSnapshot.Empty;
 			Namespaces = SnapshotCollections.Copy(namespaces);
+			FileSyncConnections = fileSyncConnections ?? new ConnectionStats(0, 0, 0, 0);
+			FileAsyncConnections = fileAsyncConnections ?? new ConnectionStats(0, 0, 0, 0);
+			FileNamespaces = fileNamespaces ??
+				MetricsNodeFile.Empty.Namespaces;
 		}
 	}
 
@@ -430,6 +456,13 @@ namespace Aerospike.Client
 		/// </summary>
 		public NamespaceLatencyMetricsSnapshot Latency { get; }
 
+		/// <summary>Always-on <see cref="Node"/> error count of the learn-metrics file (file-only).</summary>
+		internal long FileErrors { get; }
+		/// <summary>Always-on <see cref="Node"/> timeout count of the learn-metrics file (file-only).</summary>
+		internal long FileTimeouts { get; }
+		/// <summary>Always-on <see cref="Node"/> key busy count of the learn-metrics file (file-only).</summary>
+		internal long FileKeyBusy { get; }
+
 		internal NamespaceMetricsSnapshot(
 			string name,
 			long errors,
@@ -440,7 +473,10 @@ namespace Aerospike.Client
 			long deviceOverload,
 			long bytesIn,
 			long bytesOut,
-			NamespaceLatencyMetricsSnapshot latency)
+			NamespaceLatencyMetricsSnapshot latency,
+			long fileErrors = 0,
+			long fileTimeouts = 0,
+			long fileKeyBusy = 0)
 		{
 			Name = name ?? string.Empty;
 			Errors = errors;
@@ -452,6 +488,9 @@ namespace Aerospike.Client
 			BytesIn = bytesIn;
 			BytesOut = bytesOut;
 			Latency = latency ?? NamespaceLatencyMetricsSnapshot.Empty;
+			FileErrors = fileErrors;
+			FileTimeouts = fileTimeouts;
+			FileKeyBusy = fileKeyBusy;
 		}
 	}
 
@@ -577,18 +616,14 @@ namespace Aerospike.Client
 	}
 
 	/// <summary>
-	/// Immutable compatibility data captured atomically with the public snapshot.
-	/// These fields are intentionally internal because they only support the
-	/// established header(2) file contract.
+	/// Cluster values that only the learn-metrics file (<see cref="MetricsWriter"/>) reads.
+	/// They are internal, so the public snapshot does not change. The manager reads them
+	/// from the always-on cluster counters and process samplers when it builds a snapshot.
 	/// </summary>
-	internal sealed class MetricsCompatibilitySnapshot
+	internal sealed class MetricsFileFields
 	{
-		internal static readonly MetricsCompatibilitySnapshot Empty = new(
+		internal static readonly MetricsFileFields Empty = new(
 			string.Empty,
-			string.Empty,
-			string.Empty,
-			new ReadOnlyDictionary<string, string>(
-				new Dictionary<string, string>()),
 			0,
 			0,
 			0,
@@ -596,123 +631,128 @@ namespace Aerospike.Client
 			0,
 			0,
 			0,
-			0,
-			0,
-			Array.Empty<MetricsNodeCompatibilitySnapshot>(),
-			Array.Empty<MetricsNodeCompatibilitySnapshot>());
+			0);
 
-		internal readonly string ClusterName;
-		internal readonly string ClientVersion;
 		internal readonly string AppId;
-		internal readonly IReadOnlyDictionary<string, string> Labels;
 		internal readonly double CpuPercent;
 		internal readonly long MemoryBytes;
-		internal readonly int RecoverQueueSize;
 		internal readonly int InvalidNodeCount;
 		internal readonly long CommandCount;
 		internal readonly long RetryCount;
 		internal readonly long DelayQueueTimeoutCount;
 		internal readonly int AsyncThreadsInUse;
 		internal readonly int AsyncCompletionPortsInUse;
-		internal readonly IReadOnlyList<MetricsNodeCompatibilitySnapshot> Nodes;
-		internal readonly IReadOnlyList<MetricsNodeCompatibilitySnapshot> NodesDeparted;
 
-		internal MetricsCompatibilitySnapshot(
-			string clusterName,
-			string clientVersion,
+		internal MetricsFileFields(
 			string appId,
-			IReadOnlyDictionary<string, string> labels,
 			double cpuPercent,
 			long memoryBytes,
-			int recoverQueueSize,
 			int invalidNodeCount,
 			long commandCount,
 			long retryCount,
 			long delayQueueTimeoutCount,
 			int asyncThreadsInUse,
-			int asyncCompletionPortsInUse,
-			IEnumerable<MetricsNodeCompatibilitySnapshot> nodes,
-			IEnumerable<MetricsNodeCompatibilitySnapshot> nodesDeparted)
+			int asyncCompletionPortsInUse)
 		{
-			ClusterName = clusterName ?? string.Empty;
-			ClientVersion = clientVersion ?? string.Empty;
 			AppId = appId ?? string.Empty;
-			Labels = SnapshotCollections.Copy(labels);
 			CpuPercent = cpuPercent;
 			MemoryBytes = memoryBytes;
-			RecoverQueueSize = recoverQueueSize;
 			InvalidNodeCount = invalidNodeCount;
 			CommandCount = commandCount;
 			RetryCount = retryCount;
 			DelayQueueTimeoutCount = delayQueueTimeoutCount;
 			AsyncThreadsInUse = asyncThreadsInUse;
 			AsyncCompletionPortsInUse = asyncCompletionPortsInUse;
-			Nodes = SnapshotCollections.Copy(nodes);
-			NodesDeparted = SnapshotCollections.Copy(nodesDeparted);
 		}
 	}
 
-	internal sealed class MetricsNodeCompatibilitySnapshot
+	/// <summary>
+	/// The always-on <see cref="Node"/> values of one node line of the learn-metrics file:
+	/// connection stats and the error, timeout and key busy counts by namespace.
+	/// </summary>
+	internal sealed class MetricsNodeFile
 	{
-		internal readonly string Name;
-		internal readonly string Address;
-		internal readonly int Port;
+		internal static readonly MetricsNodeFile Empty = new(
+			new ConnectionStats(0, 0, 0, 0),
+			new ConnectionStats(0, 0, 0, 0),
+			new Dictionary<string, MetricsNamespaceFile>(StringComparer.Ordinal));
+
 		internal readonly ConnectionStats SyncConnections;
 		internal readonly ConnectionStats AsyncConnections;
-		internal readonly IReadOnlyList<MetricsNamespaceCompatibilitySnapshot> Namespaces;
-		internal readonly MetricsLatencyUnit LatencyUnit;
-		internal readonly int LatencyColumns;
-		internal readonly int LatencyShift;
+		internal readonly IReadOnlyDictionary<string, MetricsNamespaceFile> Namespaces;
 
-		internal MetricsNodeCompatibilitySnapshot(
-			string name,
-			string address,
-			int port,
+		internal MetricsNodeFile(
 			ConnectionStats syncConnections,
 			ConnectionStats asyncConnections,
-			IEnumerable<MetricsNamespaceCompatibilitySnapshot> namespaces,
-			MetricsLatencyUnit latencyUnit,
-			int latencyColumns,
-			int latencyShift)
+			IReadOnlyDictionary<string, MetricsNamespaceFile> namespaces)
 		{
-			Name = name ?? string.Empty;
-			Address = address ?? string.Empty;
-			Port = port;
 			SyncConnections = syncConnections;
 			AsyncConnections = asyncConnections;
-			Namespaces = SnapshotCollections.Copy(namespaces);
-			LatencyUnit = latencyUnit;
-			LatencyColumns = latencyColumns;
-			LatencyShift = latencyShift;
+			Namespaces = namespaces;
+		}
+
+		/// <summary>
+		/// Read the always-on values of a node.
+		/// </summary>
+		internal static MetricsNodeFile Capture(Node node)
+		{
+			ConnectionStats sync = node.GetConnectionStats();
+			ConnectionStats async = node is AsyncNode asyncNode
+				? asyncNode.GetAsyncConnectionStats()
+				: new ConnectionStats(0, 0, 0, 0);
+			return new MetricsNodeFile(
+				sync,
+				async,
+				node.GetFileNamespaces());
+		}
+
+		/// <summary>
+		/// Add the counts of an earlier departure of the same node name.
+		/// </summary>
+		internal MetricsNodeFile Add(MetricsNodeFile previous)
+		{
+			if (previous == null)
+			{
+				return this;
+			}
+
+			Dictionary<string, MetricsNamespaceFile> sum =
+				new(previous.Namespaces, StringComparer.Ordinal);
+
+			foreach (KeyValuePair<string, MetricsNamespaceFile> entry in Namespaces)
+			{
+				sum[entry.Key] = sum.TryGetValue(entry.Key, out MetricsNamespaceFile other)
+					? entry.Value.Add(other)
+					: entry.Value;
+			}
+
+			return new MetricsNodeFile(
+				AddStats(SyncConnections, previous.SyncConnections),
+				AddStats(AsyncConnections, previous.AsyncConnections),
+				sum);
+		}
+
+		private static ConnectionStats AddStats(ConnectionStats current, ConnectionStats previous)
+		{
+			return new ConnectionStats(
+				current.inPool,
+				current.inUse,
+				(int)Math.Min(int.MaxValue, (long)current.opened + previous.opened),
+				(int)Math.Min(int.MaxValue, (long)current.closed + previous.closed));
 		}
 	}
 
-	internal sealed class MetricsNamespaceCompatibilitySnapshot
+	internal readonly record struct MetricsNamespaceFile(
+		long Errors,
+		long Timeouts,
+		long KeyBusy)
 	{
-		internal readonly string Name;
-		internal readonly long Errors;
-		internal readonly long Timeouts;
-		internal readonly long KeyBusy;
-		internal readonly long BytesIn;
-		internal readonly long BytesOut;
-		internal readonly IReadOnlyList<IReadOnlyList<long>> Latency;
-
-		internal MetricsNamespaceCompatibilitySnapshot(
-			string name,
-			long errors,
-			long timeouts,
-			long keyBusy,
-			long bytesIn,
-			long bytesOut,
-			IEnumerable<IReadOnlyList<long>> latency)
+		internal MetricsNamespaceFile Add(MetricsNamespaceFile other)
 		{
-			Name = name ?? string.Empty;
-			Errors = errors;
-			Timeouts = timeouts;
-			KeyBusy = keyBusy;
-			BytesIn = bytesIn;
-			BytesOut = bytesOut;
-			Latency = SnapshotCollections.Copy(latency);
+			return new MetricsNamespaceFile(
+				Errors + other.Errors,
+				Timeouts + other.Timeouts,
+				KeyBusy + other.KeyBusy);
 		}
 	}
 }

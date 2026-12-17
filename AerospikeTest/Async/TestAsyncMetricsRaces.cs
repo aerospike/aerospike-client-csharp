@@ -56,7 +56,7 @@ namespace Aerospike.Test
 			Assert.AreEqual(1L, totals.Timeouts);
 			Assert.AreEqual(1L, totals.ClientTimeouts);
 			Assert.AreEqual(1L, totals.StoreClientTimeouts);
-			Assert.AreEqual(1L, totals.CompatibilityTimeouts);
+			Assert.AreEqual(1L, totals.NodeTimeouts);
 			Assert.AreEqual(0L, totals.Latency);
 			Assert.AreEqual(0L, totals.BytesIn);
 			Assert.AreEqual(0L, totals.BytesOut);
@@ -82,7 +82,7 @@ namespace Aerospike.Test
 			Assert.AreEqual(ReceivedBytes, totals.BytesIn);
 			Assert.AreEqual(SentBytes, totals.BytesOut);
 			Assert.AreEqual(0L, totals.Timeouts);
-			Assert.AreEqual(0L, totals.CompatibilityTimeouts);
+			Assert.AreEqual(0L, totals.NodeTimeouts);
 			Assert.AreEqual(0, run.Connection.CloseCount);
 			Assert.AreEqual(1, run.Connection.ResetCount);
 		}
@@ -114,7 +114,7 @@ namespace Aerospike.Test
 					Assert.AreEqual(ReceivedBytes, totals.BytesIn);
 					Assert.AreEqual(SentBytes, totals.BytesOut);
 					Assert.AreEqual(0L, totals.Timeouts);
-					Assert.AreEqual(0L, totals.CompatibilityTimeouts);
+					Assert.AreEqual(0L, totals.NodeTimeouts);
 				}
 				else
 				{
@@ -123,7 +123,7 @@ namespace Aerospike.Test
 					Assert.AreEqual(0L, totals.BytesOut);
 					Assert.AreEqual(1L, totals.Timeouts);
 					Assert.AreEqual(1L, totals.ClientTimeouts);
-					Assert.AreEqual(1L, totals.CompatibilityTimeouts);
+					Assert.AreEqual(1L, totals.NodeTimeouts);
 				}
 				Assert.AreEqual(
 					1,
@@ -157,7 +157,8 @@ namespace Aerospike.Test
 			Assert.IsFalse(run.Command.CheckTimeout());
 			run.Command.OnSocketError(SocketError.OperationAborted);
 
-			AssertSocketTimeoutFailure(run);
+			// The late socket callback adds one error. Node counters count events, not terminals.
+			AssertSocketTimeoutFailure(run, 1);
 		}
 
 		[TestMethod]
@@ -226,8 +227,9 @@ namespace Aerospike.Test
 			Assert.AreEqual(1L, totals.Retries);
 			Assert.AreEqual(1L, totals.Timeouts);
 			Assert.AreEqual(1L, totals.ClientTimeouts);
-			Assert.AreEqual(1L, totals.CompatibilityTimeouts);
-			Assert.AreEqual(0L, totals.CompatibilityErrors);
+			Assert.AreEqual(1L, totals.NodeTimeouts);
+			// The late socket callback adds one error. Node counters count events, not terminals.
+			Assert.AreEqual(1L, totals.NodeErrors);
 			Assert.AreEqual(1L, totals.Latency);
 			Assert.AreEqual(ReceivedBytes, totals.BytesIn);
 			Assert.AreEqual(SentBytes, totals.BytesOut);
@@ -294,7 +296,81 @@ namespace Aerospike.Test
 			}
 		}
 
-		private static void AssertSocketTimeoutFailure(AsyncRun run)
+		[TestMethod]
+		public void NodeCountersCountFailuresWithMetricsNeverEnabledAsync()
+		{
+			AsyncClientPolicy policy = new()
+			{
+				clusterName = SuiteHelpers.clusterName,
+				tlsPolicy = SuiteHelpers.tlsPolicy,
+				authMode = SuiteHelpers.authMode,
+				timeout = SuiteHelpers.timeout,
+				useServicesAlternate = SuiteHelpers.useServicesAlternate
+			};
+
+			if (!string.IsNullOrEmpty(SuiteHelpers.user))
+			{
+				policy.user = SuiteHelpers.user;
+				policy.password = SuiteHelpers.password;
+			}
+			using AsyncClient fresh = new(policy, SuiteHelpers.hosts);
+			Assert.IsFalse(fresh.Cluster.MetricsEnabled);
+			Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "node-counter-never-enabled-async");
+			fresh.Put(null, CancellationToken.None, key, new Bin("b", 1))
+				.GetAwaiter().GetResult();
+			long errors = fresh.Cluster.Nodes.Sum(node => node.GetErrorCount());
+			long namespaceErrors = fresh.Cluster.Nodes.Sum(
+				node => node.GetErrorCountByNS(SuiteHelpers.ns));
+
+			AerospikeException failure = null;
+
+			try
+			{
+				fresh.Put(
+					new WritePolicy
+					{
+						generationPolicy = GenerationPolicy.EXPECT_GEN_EQUAL,
+						generation = 100_000,
+						maxRetries = 0
+					},
+					CancellationToken.None,
+					key,
+					new Bin("b", 2)).GetAwaiter().GetResult();
+			}
+			catch (AerospikeException ae)
+			{
+				failure = ae;
+			}
+
+			Assert.IsNotNull(failure);
+			Assert.AreEqual(ResultCode.GENERATION_ERROR, failure.Result);
+			// The async OnError path counts a server result once.
+			Assert.AreEqual(errors + 1, fresh.Cluster.Nodes.Sum(node => node.GetErrorCount()));
+			Assert.AreEqual(
+				namespaceErrors + 1,
+				fresh.Cluster.Nodes.Sum(node => node.GetErrorCountByNS(SuiteHelpers.ns)));
+			Assert.IsFalse(fresh.Cluster.MetricsEnabled);
+			fresh.Delete(null, CancellationToken.None, key).GetAwaiter().GetResult();
+		}
+
+		[TestMethod]
+		public void NodeKeyBusyCountsMatchStageForAsync()
+		{
+			using AsyncRaceHarness harness = new();
+			AsyncRun run = harness.Start(0);
+			long keyBusy = run.Node.GetKeyBusyCountByNS(SuiteHelpers.ns);
+
+			run.Command.OnError(new AerospikeException(ResultCode.KEY_BUSY));
+
+			// The async mapping: a key busy result adds one error and one key busy count.
+			Assert.AreEqual(keyBusy + 1, run.Node.GetKeyBusyCountByNS(SuiteHelpers.ns));
+			Assert.AreEqual(1L, run.Read().NodeErrors);
+			Assert.AreEqual(0L, run.Read().NodeTimeouts);
+		}
+
+		private static void AssertSocketTimeoutFailure(
+			AsyncRun run,
+			long expectedNodeErrors = 0)
 		{
 			Assert.AreEqual(0, run.Outcome.Successes);
 			Assert.AreEqual(1, run.Outcome.Failures);
@@ -305,8 +381,8 @@ namespace Aerospike.Test
 			AttemptTotals totals = run.Read();
 			Assert.AreEqual(1L, totals.Timeouts);
 			Assert.AreEqual(1L, totals.ClientTimeouts);
-			Assert.AreEqual(1L, totals.CompatibilityTimeouts);
-			Assert.AreEqual(0L, totals.CompatibilityErrors);
+			Assert.AreEqual(1L, totals.NodeTimeouts);
+			Assert.AreEqual(expectedNodeErrors, totals.NodeErrors);
 			Assert.AreEqual(0L, totals.Errors);
 			Assert.AreEqual(0L, totals.Latency);
 			Assert.AreEqual(0L, totals.BytesIn);
@@ -330,10 +406,17 @@ namespace Aerospike.Test
 				1L,
 				totals.Errors + totals.Timeouts,
 				$"Iteration {iteration} sampled failures.");
+			// Both racing events count on the node (the released behavior). The error event
+			// always counts one error. The timeout event counts only if it wins the state
+			// change, which is the same event that the store records as the one failure.
 			Assert.AreEqual(
 				1L,
-				totals.CompatibilityErrors + totals.CompatibilityTimeouts,
-				$"Iteration {iteration} compatibility failures.");
+				totals.NodeErrors,
+				$"Iteration {iteration} node errors.");
+			Assert.AreEqual(
+				totals.Timeouts,
+				totals.NodeTimeouts,
+				$"Iteration {iteration} node timeouts.");
 			Assert.AreEqual(totals.Timeouts, totals.ClientTimeouts);
 			Assert.AreEqual(0L, totals.Latency);
 			Assert.AreEqual(0L, totals.Retries);
@@ -398,8 +481,8 @@ namespace Aerospike.Test
 			long BytesOut,
 			long Retries,
 			long StoreClientTimeouts,
-			long CompatibilityTimeouts,
-			long CompatibilityErrors);
+			long NodeTimeouts,
+			long NodeErrors);
 
 		private sealed class AsyncRun
 		{
@@ -408,14 +491,20 @@ namespace Aerospike.Test
 			internal readonly TestAsyncMetricsCommand Command;
 			internal readonly ControlledAsyncConnection Connection;
 			internal readonly AsyncOutcome Outcome;
+			private readonly long baseTimeouts;
+			private readonly long baseErrors;
 
 			internal AsyncRun(
 				MetricsStore store,
 				AsyncNode node,
 				TestAsyncMetricsCommand command,
 				ControlledAsyncConnection connection,
-				AsyncOutcome outcome)
+				AsyncOutcome outcome,
+				long baseTimeouts,
+				long baseErrors)
 			{
+				this.baseTimeouts = baseTimeouts;
+				this.baseErrors = baseErrors;
 				Store = store;
 				Node = node;
 				Command = command;
@@ -433,7 +522,6 @@ namespace Aerospike.Test
 					nodeView.Namespaces.TryGetValue(SuiteHelpers.ns, out ns);
 				}
 
-				MetricsNodeGeneration generation = Store.RegisterNode(Node);
 				return new AttemptTotals(
 					ns?.Latency[Latency.LatencyType.READ].Sum() ?? 0,
 					ns?.Timeouts ?? 0,
@@ -443,8 +531,8 @@ namespace Aerospike.Test
 					ns?.BytesOut ?? 0,
 					view.CommandRetries,
 					view.ClientTimeouts,
-					generation.GetTimeoutCount(SuiteHelpers.ns),
-					generation.GetErrorCount(SuiteHelpers.ns));
+					Node.GetTimeoutCountbyNS(SuiteHelpers.ns) - baseTimeouts,
+					Node.GetErrorCountByNS(SuiteHelpers.ns) - baseErrors);
 			}
 		}
 
@@ -542,6 +630,9 @@ namespace Aerospike.Test
 					Sampler = MetricsSampler.FromProbability(1)
 				});
 				store.AdmitNode(node);
+				// The Node counters are cumulative, so each run reads its own delta.
+				long baseTimeouts = node.GetTimeoutCountbyNS(SuiteHelpers.ns);
+				long baseErrors = node.GetErrorCountByNS(SuiteHelpers.ns);
 				AsyncOutcome outcome = new() { AllowClone = allowClone };
 				TestAsyncMetricsCommand command = new(
 					cluster,
@@ -566,7 +657,8 @@ namespace Aerospike.Test
 				Assert.AreSame(command, connection.Command);
 				Assert.AreEqual(1, connection.SendCount);
 				connection.ClearCounts();
-				return new AsyncRun(store, node, command, connection, outcome);
+				return new AsyncRun(
+					store, node, command, connection, outcome, baseTimeouts, baseErrors);
 			}
 
 			internal ControlledAsyncConnection PoolConnection()

@@ -155,9 +155,10 @@ namespace Aerospike.Test
 				Latency.LatencyType.READ,
 				true);
 
-			handle.AddBytes(node, 12, 34);
-			handle.CompleteSuccess(node);
-			handle.CompleteSuccess(node);
+			MetricsRpcAttempt attempt = handle.BeginAttempt();
+			attempt.AddBytes(12, 34);
+			attempt.TrySucceed(node);
+			attempt.TrySucceed(node);
 
 			MetricsNamespaceView before = GetNamespace(session.Read(), node);
 			Assert.AreEqual(12L, before.BytesIn);
@@ -205,7 +206,7 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				Latency.LatencyType.READ,
 				true);
-			handle.CompleteSuccess(node);
+			handle.BeginAttempt().TrySucceed(node);
 			MetricsStoreSnapshot before = session.Read();
 
 			MetricsPolicy replacement = new(policy)
@@ -692,8 +693,8 @@ namespace Aerospike.Test
 				after.Cluster.InvalidNodes);
 			Assert.AreEqual(legacyBefore + 1, cluster.InvalidNodeCount);
 			Assert.AreEqual(
-				before.Compatibility.InvalidNodeCount + 1,
-				after.Compatibility.InvalidNodeCount);
+				before.File.InvalidNodeCount + 1,
+				after.File.InvalidNodeCount);
 			Assert.AreEqual(
 				before.Cluster.Validation.OpenFailures,
 				after.Cluster.Validation.OpenFailures);
@@ -1234,7 +1235,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsStaleAttemptKeepsLifetimeFailureOnly()
+		public void MetricsStaleAttemptFailureDoesNotWriteStore()
 		{
 			Node node = client.Cluster.Nodes[0];
 			MetricsStore store = new(
@@ -1257,13 +1258,13 @@ namespace Aerospike.Test
 				false));
 
 			Assert.AreEqual(0, store.Read().Nodes.Count);
-			Assert.AreEqual(1L, store.GetCompatibilityError(node));
 		}
 
 		[TestMethod]
 		public void MetricsCountOnlySuppressesOperationalAttemptMetrics()
 		{
 			Node node = client.Cluster.Nodes[0];
+			long errors = node.GetErrorCount();
 			MetricsStore store = new(
 				CreateInternalPolicy(),
 				new TestMetricsClock(),
@@ -1283,17 +1284,15 @@ namespace Aerospike.Test
 				Latency.LatencyType.WRITE,
 				false);
 
-			command.BeginAttempt().TryFail(
-				node,
-				new AerospikeException(ResultCode.PARAMETER_ERROR),
-				false);
+			// A count-only command records no attempt, but it counts its retries.
+			Assert.IsNull(command.BeginAttempt());
 			command.AddRetry();
 
 			MetricsStoreSnapshot view = store.Read();
 			Assert.AreEqual(1L, view.CommandCount);
 			Assert.AreEqual(1L, view.CommandRetries);
 			Assert.AreEqual(0, view.Nodes.Count);
-			Assert.AreEqual(1L, store.GetCompatibilityError(node));
+			Assert.AreEqual(errors, node.GetErrorCount());
 		}
 
 		[TestMethod]
@@ -1330,7 +1329,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsCountOnlyRegisterFailureUsesCompatibilityAttempt()
+		public void MetricsCountOnlyRegisterFailureCountsCommandOnly()
 		{
 			client.DisableMetrics();
 			client.EnableMetrics(new MetricsPolicy
@@ -1354,9 +1353,18 @@ namespace Aerospike.Test
 				MetricsSnapshot snapshot = client.GetMetricsSnapshot();
 				Assert.AreEqual(1L, snapshot.Cluster.CommandCount);
 				Assert.AreEqual(0L, snapshot.Cluster.CommandRetries);
-				Assert.IsFalse(snapshot.Nodes.Any(
-					item => item.Namespaces.Count != 0));
-				Assert.AreEqual(errors + 1, node.GetErrorCount());
+				// Info bytes stay in the empty-name namespace row (the released behavior). The
+				// register failure adds no error, timeout or latency to any namespace.
+				Assert.IsFalse(snapshot.Nodes.Any(item => item.Namespaces.Any(
+					ns => ns.Name != string.Empty ||
+						ns.Errors != 0 ||
+						ns.ClientTimeouts != 0 ||
+						ns.ServerTimeouts != 0 ||
+						ns.Latency.Read.Sum() != 0 ||
+						ns.Latency.Write.Sum() != 0 ||
+						ns.Latency.Batch.Sum() != 0 ||
+						ns.Latency.Query.Sum() != 0)));
+				Assert.AreEqual(errors, node.GetErrorCount());
 			}
 			finally
 			{
@@ -1418,10 +1426,11 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				Latency.LatencyType.WRITE,
 				true);
-			handle.AddBytes(node, 5, 7);
+			MetricsRpcAttempt attempt = handle.BeginAttempt();
+			attempt.AddBytes(5, 7);
 
 			session.Freeze();
-			handle.CompleteSuccess(node);
+			attempt.TrySucceed(node);
 
 			MetricsStoreSnapshot view = session.Read();
 			Assert.IsFalse(view.Active);
@@ -1500,13 +1509,14 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				Latency.LatencyType.READ,
 				true);
-			handle.AddBytes(node, 7, 11);
+			MetricsRpcAttempt attempt = handle.BeginAttempt();
+			attempt.AddBytes(7, 11);
 
 			session.ApplyPolicy(new MetricsPolicy(policy)
 			{
 				OperationalEnabled = false
 			});
-			handle.CompleteSuccess(node);
+			attempt.TrySucceed(node);
 
 			MetricsStoreSnapshot view = session.Read();
 			MetricsNamespaceView ns = GetNamespace(view, node);
@@ -1648,33 +1658,6 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsDisposedGenerationHidesPublicCountsButRetainsHistory()
-		{
-			MetricsRuntimeConfig config = new(CreateInternalPolicy());
-			MetricsStore store = new(CreateInternalPolicy());
-			MetricsNodeGeneration generation =
-				new(store, "N1", config);
-
-			generation.AddError(SuiteHelpers.ns);
-			generation.AddTimeout(SuiteHelpers.ns);
-			generation.AddKeyBusy(SuiteHelpers.ns);
-			generation.Collector.AddOpened();
-
-			Assert.AreEqual(1L, generation.GetErrorCount());
-			Assert.AreEqual(1L, generation.GetTimeoutCount());
-			Assert.AreEqual(1L, generation.GetKeyBusyCount());
-
-			generation.InvalidatePublicReads();
-
-			Assert.AreEqual(0L, generation.GetErrorCount());
-			Assert.AreEqual(0L, generation.GetTimeoutCount());
-			Assert.AreEqual(0L, generation.GetKeyBusyCount());
-			Assert.AreEqual(
-				1L,
-				generation.Collector.Read("N1", config).Opened);
-		}
-
-		[TestMethod]
 		public void MetricsFirstNodeWriteCannotRaceDepartureOwnership()
 		{
 			Node node = client.Cluster.Nodes[0];
@@ -1726,8 +1709,9 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				Latency.LatencyType.READ,
 				true);
-			handle.AddBytes(node, 11, 13);
-			handle.CompleteFailure(
+			MetricsRpcAttempt attempt = handle.BeginAttempt();
+			attempt.AddBytes(11, 13);
+			attempt.TryFail(
 				node,
 				new AerospikeException(ResultCode.KEY_NOT_FOUND_ERROR),
 				false);
@@ -1795,7 +1779,7 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				Latency.LatencyType.READ,
 				true);
-			handle.CompleteSuccess(node);
+			handle.BeginAttempt().TrySucceed(node);
 			MetricsStoreSnapshot view = first.Read();
 			MetricsNamespaceView ns = GetNamespace(view, node);
 
@@ -2255,6 +2239,308 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void NodeCountersCountFailuresWithMetricsNeverEnabled()
+		{
+			using AerospikeClient fresh = new(
+				ConfigClientScope.CreateClientPolicy(),
+				SuiteHelpers.hosts);
+			Assert.IsFalse(fresh.Cluster.MetricsEnabled);
+			Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "node-counter-never-enabled");
+			fresh.Put(null, key, new Bin("b", 1));
+			long errors = SumNodeErrors(fresh);
+			long namespaceErrors = fresh.Cluster.Nodes.Sum(
+				node => node.GetErrorCountByNS(SuiteHelpers.ns));
+			long statsErrors = fresh.GetClusterStats().nodes.Sum(stat => stat.ErrorCount);
+
+			ExpectGenerationError(fresh, key);
+
+			Assert.AreEqual(errors + SyncServerResultErrors, SumNodeErrors(fresh));
+			Assert.AreEqual(
+				namespaceErrors + SyncServerResultErrors,
+				fresh.Cluster.Nodes.Sum(node => node.GetErrorCountByNS(SuiteHelpers.ns)));
+			Assert.AreEqual(
+				statsErrors + SyncServerResultErrors,
+				fresh.GetClusterStats().nodes.Sum(stat => stat.ErrorCount));
+			Assert.IsFalse(fresh.Cluster.MetricsEnabled);
+			fresh.Delete(null, key);
+		}
+
+		[TestMethod]
+		public void NodeCountersAreIndependentOfSampler()
+		{
+			client.DisableMetrics();
+			Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "node-counter-sampler");
+			client.Put(null, key, new Bin("b", 1));
+			client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(0)
+			});
+
+			try
+			{
+				long errors = SumNodeErrors(client);
+
+				ExpectGenerationError(client, key);
+
+				Assert.AreEqual(errors + SyncServerResultErrors, SumNodeErrors(client));
+				// The failed call was not sampled: the store has no error for the namespace.
+				Assert.AreEqual(0L, StoreNamespaceErrors(client.GetMetricsSnapshot()));
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+			}
+
+			// The timeout and key busy counters follow the same rule.
+			foreach (int resultCode in new[] { ResultCode.TIMEOUT, ResultCode.KEY_BUSY })
+			{
+				using MetricsInfoTestServer server =
+					new(ScriptedInfo("metrics-expected-cluster"));
+				using AerospikeClient scripted = CreateRecordClient(server, resultCode);
+				scripted.EnableMetrics(new MetricsPolicy
+				{
+					Exporter = MetricsExporterMode.None,
+					OperationalEnabled = true,
+					Sampler = MetricsSampler.FromProbability(0)
+				});
+				Node node = scripted.Cluster.Nodes[0];
+
+				FailScriptedWrite(scripted, "node-counter-sampler-scripted");
+
+				Assert.AreEqual(1, server.RecordRequests);
+				Assert.AreEqual(
+					resultCode == ResultCode.TIMEOUT ? 1L : 0L,
+					node.GetTimeoutCount());
+				Assert.AreEqual(
+					resultCode == ResultCode.KEY_BUSY ? 1L : 0L,
+					node.GetKeyBusyCount());
+				MetricsSnapshot unsampled = scripted.GetMetricsSnapshot();
+				Assert.AreEqual(0L, StoreNamespaceErrors(unsampled));
+				Assert.AreEqual(
+					0L,
+					unsampled.Nodes.SelectMany(item => item.Namespaces)
+						.Where(item => item.Name == SuiteHelpers.ns)
+						.Sum(item => item.ClientTimeouts + item.ServerTimeouts + item.KeyBusy));
+			}
+		}
+
+		private static long StoreNamespaceErrors(MetricsSnapshot snapshot)
+		{
+			return snapshot.Nodes.SelectMany(item => item.Namespaces)
+				.Where(item => item.Name == SuiteHelpers.ns)
+				.Sum(item => item.Errors);
+		}
+
+		[TestMethod]
+		public void NodeKeyBusyCountsMatchStageForSync()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted =
+				CreateRecordClient(server, ResultCode.KEY_BUSY);
+			Node node = scripted.Cluster.Nodes[0];
+
+			FailScriptedWrite(scripted, "node-key-busy-sync");
+
+			// The sync mapping: a key busy result adds one key busy count and no error.
+			Assert.AreEqual(1, server.RecordRequests);
+			Assert.AreEqual(1L, node.GetKeyBusyCount());
+			Assert.AreEqual(1L, node.GetKeyBusyCountByNS(SuiteHelpers.ns));
+			Assert.AreEqual(0L, node.GetErrorCount());
+			Assert.AreEqual(0L, node.GetTimeoutCount());
+
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			NamespaceMetricsSnapshot ns = scripted.GetMetricsSnapshot().FileNodes
+				.Single()
+				.Namespaces
+				.SingleOrDefault(item => item.Name == SuiteHelpers.ns);
+			Assert.IsNull(ns, "A namespace with only failed calls has no file row.");
+			MetricsNamespaceFile file = scripted.GetMetricsSnapshot().FileNodes
+				.Single()
+				.FileNamespaces[SuiteHelpers.ns];
+			Assert.AreEqual(1L, file.KeyBusy);
+			Assert.AreEqual(0L, file.Errors);
+		}
+
+		[TestMethod]
+		public void MetricsFileAppIdAndLabelsFollowReleasedRules()
+		{
+			using MetricsInfoTestServer first =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient withoutAppId = CreateScriptedClient(first);
+			withoutAppId.EnableMetrics(ScriptedMetricsPolicy());
+			MetricsSnapshot none = withoutAppId.GetMetricsSnapshot();
+
+			// No app id and no user: the file field is empty. The public value stays "not-set".
+			Assert.AreEqual(string.Empty, none.File.AppId);
+			Assert.AreEqual("not-set", none.AppId);
+
+			using MetricsInfoTestServer second =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			ClientPolicy policy = new()
+			{
+				clusterName = "metrics-expected-cluster",
+				AppId = "released-app",
+				failIfNotConnected = false,
+				tendInterval = 5_000,
+				timeout = 5_000
+			};
+			using AerospikeClient withAppId = new(policy, new Host("127.0.0.1", second.Port));
+			withAppId.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true,
+				labels = new Dictionary<string, string>()
+			});
+			MetricsSnapshot named = withAppId.GetMetricsSnapshot();
+
+			Assert.AreEqual("released-app", named.File.AppId);
+			Assert.AreEqual(0, named.Labels.Count);
+
+			// An empty, non-null label dictionary writes an empty label field (E4). Stage wrote a
+			// malformed "]" for it.
+			StringAssert.StartsWith(
+				ExportClusterLine(named),
+				" cluster[metrics-expected-cluster,c#," + named.ClientVersion + ",released-app,,");
+
+			// A user and no app id: the file field and the public value are the user name.
+			using MetricsInfoTestServer third =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient withUser = CreateScriptedClient(third);
+			typeof(Cluster).GetField(
+				"user",
+				BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+				.SetValue(withUser.Cluster, System.Text.Encoding.UTF8.GetBytes("reader"));
+			withUser.EnableMetrics(ScriptedMetricsPolicy());
+			MetricsSnapshot user = withUser.GetMetricsSnapshot();
+
+			Assert.AreEqual("reader", user.File.AppId);
+			Assert.AreEqual("reader", user.AppId);
+
+			// A null cluster name is an empty string in the file and the snapshot.
+			using MetricsInfoTestServer fourth =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			ClientPolicy noName = new()
+			{
+				failIfNotConnected = false,
+				tendInterval = 5_000,
+				timeout = 5_000
+			};
+			using AerospikeClient withoutName = new(noName, new Host("127.0.0.1", fourth.Port));
+			withoutName.EnableMetrics(ScriptedMetricsPolicy());
+			MetricsSnapshot unnamed = withoutName.GetMetricsSnapshot();
+
+			Assert.AreEqual(string.Empty, unnamed.ClusterName);
+			StringAssert.StartsWith(
+				ExportClusterLine(unnamed),
+				" cluster[,c#," + unnamed.ClientVersion + ",");
+		}
+
+		private static string ExportClusterLine(MetricsSnapshot snapshot)
+		{
+			string reportDir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-cluster-line-{Guid.NewGuid():N}");
+			Directory.CreateDirectory(reportDir);
+
+			try
+			{
+				using (MetricsWriter writer = new(reportDir))
+				{
+					writer.Export(snapshot);
+				}
+				string line = File.ReadAllLines(
+					Directory.GetFiles(reportDir, "metrics-*.log").Single())[1];
+				return line[19..];
+			}
+			finally
+			{
+				Directory.Delete(reportDir, true);
+			}
+		}
+
+		/// <summary>
+		/// The released sync code counts a rethrown server result twice: once in the inner
+		/// catch and once in the outer catch of <c>SyncCommand.ExecuteCommand</c>.
+		/// </summary>
+		private const long SyncServerResultErrors = 2;
+
+		private static long SumNodeErrors(IAerospikeClient target)
+		{
+			return target.Cluster.Nodes.Sum(node => node.GetErrorCount());
+		}
+
+		/// <summary>
+		/// A write with a wrong generation reaches the node and fails with
+		/// <see cref="ResultCode.GENERATION_ERROR"/>. The server answers it, so it is not retried.
+		/// </summary>
+		private static void ExpectGenerationError(IAerospikeClient target, Key key)
+		{
+			WritePolicy writePolicy = new()
+			{
+				generationPolicy = GenerationPolicy.EXPECT_GEN_EQUAL,
+				generation = 100_000,
+				maxRetries = 0
+			};
+			AerospikeException failure = null;
+
+			try
+			{
+				target.Put(writePolicy, key, new Bin("b", 2));
+			}
+			catch (AerospikeException ae)
+			{
+				failure = ae;
+			}
+
+			Assert.IsNotNull(failure);
+			Assert.AreEqual(ResultCode.GENERATION_ERROR, failure.Result);
+		}
+
+		private static void FailScriptedWrite(AerospikeClient target, string keyName)
+		{
+			WritePolicy writePolicy = new()
+			{
+				maxRetries = 0,
+				socketTimeout = 3_000,
+				totalTimeout = 3_000
+			};
+
+			AssertThrows<AerospikeException>(() => target.Put(
+				writePolicy,
+				new Key(SuiteHelpers.ns, SuiteHelpers.set, keyName),
+				new Bin("b", 1)));
+		}
+
+		/// <summary>
+		/// Scripted client whose only node answers every record request with the result code.
+		/// The partition map sends every partition of the test namespace to that node.
+		/// </summary>
+		private static AerospikeClient CreateRecordClient(
+			MetricsInfoTestServer server,
+			int resultCode)
+		{
+			server.RecordResultCode = resultCode;
+			AerospikeClient scripted = CreateScriptedClient(server);
+			Cluster cluster = scripted.Cluster;
+			Assert.AreEqual(1, cluster.Nodes.Length);
+			Partitions partitions = new(Node.PARTITIONS, 1, false);
+
+			for (int i = 0; i < Node.PARTITIONS; i++)
+			{
+				partitions.replicas[0][i] = cluster.Nodes[0];
+			}
+			cluster.partitionMap = new Dictionary<string, Partitions>
+			{
+				[SuiteHelpers.ns] = partitions
+			};
+			return scripted;
+		}
+
+		[TestMethod]
 		public void ClusterStatsRemainAlwaysOnAcrossMetricsLifecycle()
 		{
 			client.DisableMetrics();
@@ -2264,11 +2550,7 @@ namespace Aerospike.Test
 			long timeouts = node.GetTimeoutCount();
 			long keyBusy = node.GetKeyBusyCount();
 
-			RecordCompatibilityFailure(
-				cluster,
-				node,
-				new AerospikeException(ResultCode.PARAMETER_ERROR),
-				false);
+			RecordNodeFailure(node, ResultCode.PARAMETER_ERROR);
 
 			client.EnableMetrics(new MetricsPolicy
 			{
@@ -2277,22 +2559,14 @@ namespace Aerospike.Test
 			});
 			try
 			{
-				RecordCompatibilityFailure(
-					cluster,
-					node,
-					new AerospikeException(ResultCode.KEY_BUSY),
-					false);
+				RecordNodeFailure(node, ResultCode.KEY_BUSY);
 			}
 			finally
 			{
 				client.DisableMetrics();
 			}
 
-			RecordCompatibilityFailure(
-				cluster,
-				node,
-				new AerospikeException(ResultCode.TIMEOUT),
-				true);
+			RecordNodeFailure(node, ResultCode.TIMEOUT);
 
 			NodeStats stats = client.GetClusterStats().nodes.Single(
 				stat => ReferenceEquals(stat.node, node));
@@ -2353,7 +2627,7 @@ namespace Aerospike.Test
 			Assert.IsFalse(current.Namespaces.Any(
 				item => item.Name == SuiteHelpers.ns));
 			Assert.AreEqual(0L, snapshot.Cluster.Latency.Read.Sum());
-			Assert.AreEqual(errors + 1, node.GetErrorCount());
+			Assert.AreEqual(errors, node.GetErrorCount());
 			client.DisableMetrics();
 		}
 
@@ -2409,12 +2683,9 @@ namespace Aerospike.Test
 				Assert.AreEqual(7L, active.Namespaces["late"].BytesIn);
 				Assert.AreEqual(11L, active.Namespaces["current"].BytesIn);
 
-				MetricsNodeView compatibility =
-					store.ReadCompatibilityNode(second);
-				Assert.AreEqual(
-					2L,
-					compatibility.Namespaces["counter-only"].Errors);
-				Assert.IsTrue(compatibility.Namespaces.ContainsKey("late"));
+				// The Node counters restart on a rejoin and stay readable after departure.
+				Assert.AreEqual(1L, first.GetErrorCountByNS("counter-only"));
+				Assert.AreEqual(1L, second.GetErrorCountByNS("counter-only"));
 			}
 			finally
 			{
@@ -2496,24 +2767,22 @@ namespace Aerospike.Test
 			return new Node(cluster, validator);
 		}
 
-		private static void RecordCompatibilityFailure(
-			Cluster cluster,
-			Node node,
-			AerospikeException exception,
-			bool clientTimeout)
+		private static void RecordNodeFailure(Node node, int resultCode)
 		{
-			using ApiMetricsCall call = cluster.BeginPointApiMetrics(
-				ApiMetricsOperation.Read,
-				SuiteHelpers.ns,
-				ApiExecutionMode.Blocking);
-			MetricsCallContext context = cluster.CaptureApiMetricsContext();
-			MetricsRpcAttempt attempt = cluster.BeginMetricsCommand(
-				context,
-				SuiteHelpers.ns,
-				Latency.LatencyType.READ,
-				true).BeginAttempt();
-			Assert.IsNotNull(attempt);
-			Assert.IsTrue(attempt.TryFail(node, exception, clientTimeout));
+			switch (resultCode)
+			{
+				case ResultCode.KEY_BUSY:
+					// The async mapping: a key busy result adds an error and a key busy count.
+					node.AddError(SuiteHelpers.ns);
+					node.AddKeyBusy(SuiteHelpers.ns);
+					break;
+				case ResultCode.TIMEOUT:
+					node.AddTimeout(SuiteHelpers.ns);
+					break;
+				default:
+					node.AddError(SuiteHelpers.ns);
+					break;
+			}
 		}
 
 		private static void WaitForSnapshots(CapturingMetricsListener listener, int minCount)
@@ -2564,7 +2833,7 @@ namespace Aerospike.Test
 				SuiteHelpers.ns,
 				Latency.LatencyType.READ,
 				true);
-			handle.CompleteFailure(node, exception, clientTimeout);
+			handle.BeginAttempt().TryFail(node, exception, clientTimeout);
 		}
 
 		private static void AssertPointMetrics(

@@ -37,15 +37,11 @@ namespace Aerospike.Client
 			// Send UDF to one node. That node will distribute the UDF to other nodes.
 			string command = sb.ToString();
 			Node node = cluster.GetRandomNode();
-			MetricsCallContext context = cluster.CaptureApiMetricsContext();
-			MetricsRpcAttempt attempt =
-				cluster.BeginCompatibilityAttempt(context);
-			Connection conn = null;
+			Connection conn = node.GetConnection(policy.socketTimeout);
 
 			try
 			{
-				conn = node.GetConnection(policy.socketTimeout);
-				Info info = new(node, conn, command, attempt);
+				Info info = new(node, conn, command);
 				Info.NameValueParser parser = info.GetNameValueParser();
 				string error = null;
 				string file = null;
@@ -104,24 +100,11 @@ namespace Aerospike.Client
 						);
 				}
 				node.PutConnection(conn);
-				conn = null;
-				attempt?.TrySucceed(node);
-				context.MarkSuccessfulWork();
 				return new RegisterTask(cluster, policy, serverPath);
 			}
-			catch (Exception e)
+			catch (Exception)
 			{
-				if (conn != null)
-				{
-					node.CloseConnectionOnError(conn);
-				}
-				AerospikeException exception =
-					e as AerospikeException ?? new AerospikeException(e);
-				attempt?.TryFail(
-					node,
-					exception,
-					exception is AerospikeException.Timeout timeoutException &&
-						timeoutException.client);
+				node.CloseConnectionOnError(conn);
 				throw;
 			}
 		}

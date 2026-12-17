@@ -47,8 +47,7 @@ namespace Aerospike.Client
 					ns,
 					namespaces,
 					type,
-					sampled,
-					MetricsAttemptMode.Operational));
+					sampled));
 		}
 
 		internal CommandMetricsHandle BeginCommand(
@@ -141,7 +140,6 @@ namespace Aerospike.Client
 					null,
 					type,
 					true,
-					MetricsAttemptMode.Operational,
 					true));
 		}
 
@@ -155,8 +153,7 @@ namespace Aerospike.Client
 						ns,
 						null,
 						type,
-						true,
-						MetricsAttemptMode.Operational))
+						true))
 				: default;
 		}
 

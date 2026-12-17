@@ -1046,22 +1046,12 @@ namespace Aerospike.Client
 				sb.Append(Util.NanosFromEpoch(beforeLastUpdate.Value));
 			}
 
-			string response = Info.Request(
-				policy,
-				node,
-				sb.ToString(),
-				out MetricsCallContext context,
-				out MetricsRpcAttempt attempt);
+			string response = Info.Request(policy, node, sb.ToString());
 
 			if (!response.Equals("ok", StringComparison.CurrentCultureIgnoreCase))
 			{
-				AerospikeException exception =
-					new("Truncate failed: " + response);
-				attempt?.TryFail(node, exception, false);
-				throw exception;
+				throw new AerospikeException("Truncate failed: " + response);
 			}
-			attempt?.TrySucceed(node);
-			context.MarkSuccessfulWork();
 		}
 
 		//-------------------------------------------------------
@@ -2392,31 +2382,19 @@ namespace Aerospike.Client
 			// Send UDF command to one node. That node will distribute the UDF command to other nodes.
 			string command = "udf-remove:filename=" + serverPath;
 			Node node = cluster.GetRandomNode();
-			string response = Info.Request(
-				policy,
-				node,
-				command,
-				out MetricsCallContext context,
-				out MetricsRpcAttempt attempt);
+			string response = Info.Request(policy, node, command);
 
 			if (response.Equals("ok", StringComparison.CurrentCultureIgnoreCase))
 			{
-				attempt?.TrySucceed(node);
-				context.MarkSuccessfulWork();
 				return;
 			}
 
 			if (response.StartsWith("error=file_not_found"))
 			{
 				// UDF has already been removed.
-				attempt?.TrySucceed(node);
-				context.MarkSuccessfulWork();
 				return;
 			}
-			AerospikeException exception =
-				new("Remove UDF failed: " + response);
-			attempt?.TryFail(node, exception, false);
-			throw exception;
+			throw new AerospikeException("Remove UDF failed: " + response);
 		}
 
 		/// <summary>
@@ -3312,11 +3290,7 @@ namespace Aerospike.Client
 			}
 
 			// Send index command to one node. That node will distribute the command to other nodes.
-			String response = SendInfoCommand(
-				policy,
-				node,
-				sb.ToString(),
-				"Create index failed");
+			String response = SendInfoCommand(policy, node, sb.ToString());
 
 			if (response.Equals("OK", StringComparison.CurrentCultureIgnoreCase))
 			{
@@ -3371,11 +3345,7 @@ namespace Aerospike.Client
 			sb.Append(indexName);
 
 			// Send index command to one node. That node will distribute the command to other nodes.
-			String response = SendInfoCommand(
-				policy,
-				node,
-				sb.ToString(),
-				"Drop index failed");
+			String response = SendInfoCommand(policy, node, sb.ToString());
 
 			if (response.Equals("OK", StringComparison.CurrentCultureIgnoreCase))
 			{
@@ -3410,24 +3380,14 @@ namespace Aerospike.Client
 			// Send XDR command to one node. That node will distribute the XDR command to other nodes.
 			string command = "xdr-set-filter:dc=" + datacenter + ";namespace=" + ns + ";exp=" + filter.GetBase64();
 			Node node = cluster.GetRandomNode();
-			string response = Info.Request(
-				policy,
-				node,
-				command,
-				out MetricsCallContext context,
-				out MetricsRpcAttempt attempt);
+			string response = Info.Request(policy, node, command);
 
 			if (response.Equals("ok", StringComparison.CurrentCultureIgnoreCase))
 			{
-				attempt?.TrySucceed(node);
-				context.MarkSuccessfulWork();
 				return;
 			}
 
-			AerospikeException exception =
-				CreateInfoException("xdr-set-filter failed", response);
-			attempt?.TryFail(node, exception, false);
-			throw exception;
+			ParseInfoError("xdr-set-filter failed", response);
 		}
 
 		//-------------------------------------------------------
@@ -3805,67 +3765,31 @@ namespace Aerospike.Client
 			return false;
 		}
 
-		private string SendInfoCommand(
-			Policy policy,
-			Node node,
-			string command,
-			string errorPrefix)
+		private string SendInfoCommand(Policy policy, Node node, string command)
 		{
-			MetricsCallContext context = cluster.CaptureApiMetricsContext();
-			MetricsRpcAttempt attempt =
-				cluster.BeginCompatibilityAttempt(context);
-			Connection conn = null;
+			Connection conn = node.GetConnection(policy.socketTimeout);
 			Info info;
 
 			try
 			{
-				conn = node.GetConnection(policy.socketTimeout);
-				info = new Info(node, conn, command, attempt);
+				info = new Info(node, conn, command);
 				node.PutConnection(conn);
-				conn = null;
-				string response = info.GetValue();
-
-				if (!response.Equals(
-					"OK",
-					StringComparison.CurrentCultureIgnoreCase))
-				{
-					throw CreateInfoException(errorPrefix, response);
-				}
-				attempt?.TrySucceed(node);
-				context.MarkSuccessfulWork();
-				return response;
 			}
-			catch (Exception e)
+			catch (Exception)
 			{
-				if (conn != null)
-				{
-					node.CloseConnectionOnError(conn);
-				}
-				AerospikeException exception =
-					e as AerospikeException ?? new AerospikeException(e);
-				attempt?.TryFail(
-					node,
-					exception,
-					exception is AerospikeException.Timeout timeoutException &&
-						timeoutException.client);
+				node.CloseConnectionOnError(conn);
 				throw;
 			}
+			return info.GetValue();
 		}
 
 		private void ParseInfoError(string prefix, string response)
-		{
-			throw CreateInfoException(prefix, response);
-		}
-
-		private static AerospikeException CreateInfoException(
-			string prefix,
-			string response)
 		{
 			Info.Error error = new(response);
 			int code = (error.Code == 0) ? ResultCode.SERVER_ERROR : error.Code;
 
 			string message = prefix + ": " + response;
-			return new AerospikeException(code, message);
+			throw new AerospikeException(code, message);
 		}
 
 		private void JoinRecords(BatchPolicy policy, Record record, Join[] joins)

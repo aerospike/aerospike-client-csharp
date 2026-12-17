@@ -46,12 +46,6 @@ namespace Aerospike.Client
 		Uninstrumented
 	}
 
-	internal enum MetricsAttemptMode
-	{
-		Operational,
-		CompatibilityOnly
-	}
-
 	/// <summary>
 	/// Completion state of one user call. The call completes at most once: the first of
 	/// <see cref="CompleteSuccess"/>, <see cref="CompleteFailure"/> and
@@ -208,7 +202,7 @@ namespace Aerospike.Client
 		internal bool IsFor(Cluster owner) => ReferenceEquals(cluster, owner);
 
 		internal CommandCountMetricsHandle CommandCountMetrics => commandCountMetrics;
-		internal bool CompatibilityOnly => operation == ApiMetricsOperation.CountOnly;
+		internal bool CountOnly => operation == ApiMetricsOperation.CountOnly;
 		internal bool CommandOwnsCall =>
 			executionMode == ApiExecutionMode.Deferred &&
 			(operation == ApiMetricsOperation.Read ||
@@ -220,9 +214,6 @@ namespace Aerospike.Client
 			LatencyType latencyType,
 			bool countCommand)
 		{
-			MetricsAttemptMode mode = operation == ApiMetricsOperation.CountOnly
-				? MetricsAttemptMode.CompatibilityOnly
-				: MetricsAttemptMode.Operational;
 			return new CommandMetricsHandle(
 				new CommandMetricsState(
 					store,
@@ -230,7 +221,7 @@ namespace Aerospike.Client
 					namespaces,
 					latencyType,
 					sampled,
-					mode));
+					countOnly: CountOnly));
 		}
 
 		internal CommandMetricsHandle BeginCommand(
@@ -246,20 +237,6 @@ namespace Aerospike.Client
 			return sampled && operation == ApiMetricsOperation.Query && store != null
 				? new QueryMetricsHandle(store)
 				: default;
-		}
-
-		internal MetricsRpcAttempt BeginCompatibilityAttempt()
-		{
-			return CompatibilityOnly && store != null
-				? new MetricsRpcAttempt(
-					store,
-					null,
-					Array.Empty<string>(),
-					null,
-					LatencyType.NONE,
-					sampled,
-					MetricsAttemptMode.CompatibilityOnly)
-				: null;
 		}
 
 		internal void DeferCompletionToIterator()
@@ -339,9 +316,10 @@ namespace Aerospike.Client
 		internal readonly string BytesNamespace;
 		internal readonly LatencyType LatencyType;
 		internal readonly bool Sampled;
-		internal readonly MetricsAttemptMode Mode;
-		private MetricsRpcAttempt legacyAttempt;
-		private readonly object legacyLock = new();
+		/// <summary>
+		/// A count-only call counts the command and its retries. It records no attempt metrics.
+		/// </summary>
+		internal readonly bool CountOnly;
 		private int apiOwner;
 
 		internal CommandMetricsState(
@@ -350,8 +328,8 @@ namespace Aerospike.Client
 			IReadOnlyList<string> namespaces,
 			LatencyType latencyType,
 			bool sampled,
-			MetricsAttemptMode mode,
-			bool apiOwned = false)
+			bool apiOwned = false,
+			bool countOnly = false)
 		{
 			Store = store;
 			Namespace = ns;
@@ -359,7 +337,7 @@ namespace Aerospike.Client
 			BytesNamespace = Namespaces.Count > 1 ? string.Empty : ns;
 			LatencyType = latencyType;
 			Sampled = sampled;
-			Mode = mode;
+			CountOnly = countOnly;
 			apiOwner = apiOwned ? 1 : 0;
 		}
 
@@ -375,14 +353,15 @@ namespace Aerospike.Client
 
 		internal MetricsRpcAttempt BeginAttempt()
 		{
-			return new MetricsRpcAttempt(
-				Store,
-				Namespace,
-				Namespaces,
-				BytesNamespace,
-				LatencyType,
-				Sampled,
-				Mode);
+			return CountOnly
+				? null
+				: new MetricsRpcAttempt(
+					Store,
+					Namespace,
+					Namespaces,
+					BytesNamespace,
+					LatencyType,
+					Sampled);
 		}
 
 		internal void AddRetry()
@@ -403,7 +382,7 @@ namespace Aerospike.Client
 				childNamespaces ?? Namespaces,
 				LatencyType,
 				Sampled,
-				Mode);
+				countOnly: CountOnly);
 		}
 
 		private static IReadOnlyList<string> NormalizeNamespaces(
@@ -422,18 +401,6 @@ namespace Aerospike.Client
 				? Array.Empty<string>()
 				: Array.AsReadOnly([ns]);
 		}
-
-		internal MetricsRpcAttempt GetLegacyAttempt()
-		{
-			lock (legacyLock)
-			{
-				if (legacyAttempt == null)
-				{
-					legacyAttempt = BeginAttempt();
-				}
-				return legacyAttempt;
-			}
-		}
 	}
 
 	internal sealed class MetricsRpcAttempt
@@ -443,7 +410,6 @@ namespace Aerospike.Client
 		private readonly string bytesNamespace;
 		private readonly LatencyType latencyType;
 		private readonly bool sampled;
-		private readonly MetricsAttemptMode mode;
 		private readonly long startTimestamp;
 		private readonly long sessionId;
 		private long bytesIn;
@@ -457,21 +423,17 @@ namespace Aerospike.Client
 			IReadOnlyList<string> namespaces,
 			string bytesNamespace,
 			LatencyType latencyType,
-			bool sampled,
-			MetricsAttemptMode mode)
+			bool sampled)
 		{
 			this.store = store;
 			this.namespaces = namespaces;
 			this.bytesNamespace = bytesNamespace;
 			this.latencyType = latencyType;
 			this.sampled = sampled;
-			this.mode = mode;
 			sessionId = store?.SessionId ?? 0;
-			startTimestamp = sampled &&
-				mode == MetricsAttemptMode.Operational &&
-				store != null
-					? store.Clock.GetTimestamp()
-					: 0;
+			startTimestamp = sampled && store != null
+				? store.Clock.GetTimestamp()
+				: 0;
 		}
 
 		internal void AddBytes(long inCount, long outCount)
@@ -490,8 +452,7 @@ namespace Aerospike.Client
 				}
 				terminal = 1;
 
-				if (mode == MetricsAttemptMode.Operational &&
-					store != null &&
+				if (store != null &&
 					node != null &&
 					store.IsCurrentSession(sessionId))
 				{
@@ -531,12 +492,6 @@ namespace Aerospike.Client
 				}
 				terminal = 2;
 
-				store?.RecordCompatibilityFailure(
-					node,
-					bytesNamespace,
-					exception,
-					clientTimeout);
-
 				if (store != null && !store.IsCurrentSession(sessionId))
 				{
 					return true;
@@ -545,7 +500,6 @@ namespace Aerospike.Client
 				MetricsFailure failure = Classify(exception);
 
 				if (sampled &&
-					mode == MetricsAttemptMode.Operational &&
 					store != null &&
 					node != null &&
 					namespaces.Count != 0 &&
@@ -571,7 +525,6 @@ namespace Aerospike.Client
 			{
 				if (terminal != 0 ||
 					!sampled ||
-					mode != MetricsAttemptMode.Operational ||
 					store == null ||
 					node == null)
 				{
@@ -624,18 +577,11 @@ namespace Aerospike.Client
 		private readonly CommandMetricsState state;
 
 		internal bool Enabled =>
-			state != null &&
-			state.Sampled &&
-			state.Mode == MetricsAttemptMode.Operational;
+			state != null && state.Sampled && !state.CountOnly;
 
 		internal CommandMetricsHandle(CommandMetricsState state)
 		{
 			this.state = state;
-		}
-
-		internal void AddBytes(Node node, long bytesIn, long bytesOut)
-		{
-			state?.GetLegacyAttempt().AddBytes(bytesIn, bytesOut);
 		}
 
 		internal void AddRetry()
@@ -663,30 +609,9 @@ namespace Aerospike.Client
 			state?.AbandonApiOwner();
 		}
 
-		internal void CompleteSuccess(Node node)
-		{
-			state?.GetLegacyAttempt().TrySucceed(node);
-		}
-
-		internal void CompleteFailure(Node node, AerospikeException exception, bool clientTimeout)
-		{
-			state?.GetLegacyAttempt().TryFail(node, exception, clientTimeout);
-		}
-
 		internal MetricsRpcAttempt BeginAttempt()
 		{
 			return state?.BeginAttempt();
-		}
-
-		internal void RecordBatchRecordFailure(
-			Node node,
-			string ns,
-			int resultCode)
-		{
-			state?.GetLegacyAttempt().RecordBatchRecordFailure(
-				node,
-				ns,
-				resultCode);
 		}
 	}
 

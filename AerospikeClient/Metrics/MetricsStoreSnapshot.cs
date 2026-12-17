@@ -48,17 +48,12 @@ namespace Aerospike.Client
 
 	internal sealed record MetricsNodeCapture(
 		MetricsNodeView Public,
-		MetricsNodeView Compatibility,
 		bool Active);
 
 	internal sealed class MetricsNodeGeneration
 	{
-		private readonly Counter errors = new();
-		private readonly Counter timeouts = new();
-		private readonly Counter keyBusy = new();
 		private readonly object metricsLock = new();
 		private NodeMetrics nodeMetrics;
-		private int publicReads = 1;
 
 		internal readonly MetricsStore Store;
 		internal readonly string Name;
@@ -72,50 +67,6 @@ namespace Aerospike.Client
 			Store = store;
 			Name = name ?? string.Empty;
 			Collector = new MetricsNodeCollector(config);
-		}
-
-		internal bool PublicReadsAllowed =>
-			Volatile.Read(ref publicReads) != 0;
-
-		internal void AddError(string ns)
-		{
-			errors.Increment(ns);
-		}
-
-		internal void AddTimeout(string ns)
-		{
-			timeouts.Increment(ns);
-		}
-
-		internal void AddKeyBusy(string ns)
-		{
-			keyBusy.Increment(ns);
-		}
-
-		internal long GetErrorCount(string ns = null)
-		{
-			return PublicReadsAllowed
-				? ns == null ? errors.GetTotal() : errors.GetCountByNS(ns)
-				: 0;
-		}
-
-		internal long GetTimeoutCount(string ns = null)
-		{
-			return PublicReadsAllowed
-				? ns == null ? timeouts.GetTotal() : timeouts.GetCountByNS(ns)
-				: 0;
-		}
-
-		internal long GetKeyBusyCount(string ns = null)
-		{
-			return PublicReadsAllowed
-				? ns == null ? keyBusy.GetTotal() : keyBusy.GetCountByNS(ns)
-				: 0;
-		}
-
-		internal void InvalidatePublicReads()
-		{
-			Volatile.Write(ref publicReads, 0);
 		}
 
 		internal void ResetOperational(MetricsRuntimeConfig config)
@@ -190,81 +141,8 @@ namespace Aerospike.Client
 					operational = aggregate.ToView(Name);
 				}
 
-				return new MetricsNodeCapture(
-					operational,
-					BuildCompatibility(operational, shape.Columns),
-					false);
+				return new MetricsNodeCapture(operational, false);
 			}
-		}
-
-		internal IReadOnlyList<string> GetCompatibilityNamespaces()
-		{
-			HashSet<string> names = new(errors.GetNamespaces(), StringComparer.Ordinal);
-			names.UnionWith(timeouts.GetNamespaces());
-			names.UnionWith(keyBusy.GetNamespaces());
-			return Array.AsReadOnly(names.ToArray());
-		}
-
-		internal long GetHistoricalErrorCount(string ns)
-		{
-			return errors.GetCountByNS(ns);
-		}
-
-		internal long GetHistoricalTimeoutCount(string ns)
-		{
-			return timeouts.GetCountByNS(ns);
-		}
-
-		internal long GetHistoricalKeyBusyCount(string ns)
-		{
-			return keyBusy.GetCountByNS(ns);
-		}
-
-		internal MetricsNodeView ReadCompatibility(
-			MetricsRuntimeConfig config)
-		{
-			return Capture(config.Shape).Compatibility;
-		}
-
-		private MetricsNodeView BuildCompatibility(
-			MetricsNodeView operational,
-			int columns)
-		{
-			Dictionary<string, MetricsNamespaceView> namespaces =
-				operational.Namespaces.ToDictionary(
-					entry => entry.Key,
-					entry => entry.Value,
-					StringComparer.Ordinal);
-			HashSet<string> names = new(
-				namespaces.Keys,
-				StringComparer.Ordinal);
-			names.UnionWith(GetCompatibilityNamespaces());
-
-			foreach (string ns in names)
-			{
-				namespaces.TryGetValue(ns, out MetricsNamespaceView current);
-				namespaces[ns] = new MetricsNamespaceView(
-					ns,
-					GetHistoricalErrorCount(ns),
-					GetHistoricalTimeoutCount(ns),
-					current?.ClientTimeouts ?? 0,
-					current?.ServerTimeouts ?? 0,
-					GetHistoricalKeyBusyCount(ns),
-					current?.RecordTooBig ?? 0,
-					current?.DeviceOverload ?? 0,
-					current?.BytesIn ?? 0,
-					current?.BytesOut ?? 0,
-					current?.Latency ??
-						MetricsNodeNameState.EmptyLatency(
-							columns));
-			}
-
-			return operational with
-			{
-				Namespaces =
-					new ReadOnlyDictionary<string, MetricsNamespaceView>(
-						namespaces)
-			};
 		}
 	}
 
@@ -338,26 +216,15 @@ namespace Aerospike.Client
 			lock (sync)
 			{
 				MetricsNodeViewAggregate publicAggregate = new(shape);
-				MetricsNodeViewAggregate compatibilityAggregate = new(shape);
 
 				foreach (MetricsNodeGeneration generation in generations)
 				{
-					MetricsNodeCapture capture = generation.Capture(shape);
-					publicAggregate.Add(capture.Public);
-					compatibilityAggregate.Add(capture.Compatibility);
+					publicAggregate.Add(generation.Capture(shape).Public);
 				}
 				return new MetricsNodeCapture(
 					publicAggregate.ToView(name),
-					compatibilityAggregate.ToView(name),
 					active.Count != 0);
 			}
-		}
-
-		internal MetricsNodeView ReadCompatibility(
-			string name,
-			MetricsRuntimeConfig config)
-		{
-			return Capture(name, config).Compatibility;
 		}
 
 		internal static IReadOnlyDictionary<LatencyType, IReadOnlyList<long>>
@@ -508,8 +375,11 @@ namespace Aerospike.Client
 	{
 		internal MetricsRuntimeView Runtime { get; init; }
 		internal MetricsRuntimeConfig Config { get; init; }
+		/// <summary>
+		/// The view of every node name, active or not, for the lines of the learn-metrics file.
+		/// </summary>
 		internal IReadOnlyDictionary<string, MetricsNodeView>
-			CompatibilityNodes { get; init; }
+			FileNodeViews { get; init; }
 		internal MetricsDepartureCapture Departures { get; init; }
 		internal IReadOnlyDictionary<LatencyType, IReadOnlyList<long>>
 			CallLatency { get; init; }
@@ -523,7 +393,9 @@ namespace Aerospike.Client
 		int ConnectionsInUse,
 		int ErrorRate,
 		ConnectionStats SyncConnections,
-		ConnectionStats AsyncConnections);
+		ConnectionStats AsyncConnections,
+		bool Active,
+		MetricsNodeFile File);
 
 	internal sealed record MetricsRuntimeView(
 		DateTime Timestamp,
@@ -531,12 +403,11 @@ namespace Aerospike.Client
 		string ClientVersion,
 		string ClusterName,
 		string AppId,
-		string CompatibilityAppId,
+		string FileAppId,
 		IReadOnlyDictionary<string, string> Labels,
 		double CpuPercent,
 		long MemoryBytes,
-		double CompatibilityCpuPercent,
-		long CompatibilityMemoryBytes,
+		long FileMemoryBytes,
 		int ActiveNodes,
 		int InvalidNodes,
 		int RecoverQueueSize,
@@ -544,7 +415,8 @@ namespace Aerospike.Client
 		int ConnectionsInUse,
 		int AsyncThreadsInUse,
 		int AsyncCompletionPortsInUse,
-		IReadOnlyList<MetricsRuntimeNodeView> Nodes);
+		IReadOnlyList<MetricsRuntimeNodeView> Nodes,
+		IReadOnlyList<MetricsRuntimeNodeView> FileNodes);
 
 	internal enum ConnectionFailurePhase
 	{
@@ -597,7 +469,7 @@ namespace Aerospike.Client
 		internal readonly int Port;
 		internal readonly int ErrorRate;
 		internal readonly MetricsNodeView View;
-		internal readonly MetricsNodeCompatibilitySnapshot Compatibility;
+		internal readonly MetricsNodeFile File;
 
 		internal MetricsDepartedNodeCapture(
 			string name,
@@ -605,14 +477,14 @@ namespace Aerospike.Client
 			int port,
 			int errorRate,
 			MetricsNodeView view,
-			MetricsNodeCompatibilitySnapshot compatibility)
+			MetricsNodeFile file)
 		{
 			Name = name;
 			Address = address;
 			Port = port;
 			ErrorRate = errorRate;
 			View = view;
-			Compatibility = compatibility;
+			File = file;
 		}
 	}
 

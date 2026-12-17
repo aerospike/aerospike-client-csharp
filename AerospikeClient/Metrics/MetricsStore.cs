@@ -60,7 +60,7 @@ namespace Aerospike.Client
 			internal int ErrorRate;
 			internal long Generation;
 			internal MetricsNodeView Acknowledged;
-			internal MetricsNodeCompatibilitySnapshot Compatibility;
+			internal MetricsNodeFile File;
 
 			internal DepartureEntry(
 				string name,

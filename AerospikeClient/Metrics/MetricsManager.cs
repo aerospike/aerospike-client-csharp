@@ -23,22 +23,30 @@ namespace Aerospike.Client
 		internal readonly MetricsRuntimeConfig Config;
 		internal readonly IReadOnlyDictionary<string, string> Labels;
 		internal readonly string AppId;
-		internal readonly string CompatibilityAppId;
+		internal readonly string FileAppId;
 
 		internal MetricsPublication(
 			MetricsStore store,
 			MetricsRuntimeConfig config,
 			IReadOnlyDictionary<string, string> labels,
 			string appId,
-			string compatibilityAppId)
+			string fileAppId)
 		{
 			Store = store;
 			Config = config;
 			Labels = labels;
 			AppId = appId;
-			CompatibilityAppId = compatibilityAppId;
+			FileAppId = fileAppId;
 		}
 	}
+
+	/// <summary>
+	/// The learn-metrics file values captured from the final snapshot when metrics are disabled.
+	/// Pull snapshots return them until metrics are enabled again.
+	/// </summary>
+	internal sealed record MetricsFrozenFile(
+		MetricsFileFields Fields,
+		IReadOnlyList<NodeMetricsSnapshot> Nodes);
 
 	/// <summary>
 	/// Owns the cluster-lifetime metrics store, runtime samplers, delivery, and
@@ -51,8 +59,7 @@ namespace Aerospike.Client
 
 		private volatile MetricsStore store;
 		private volatile MetricsPublication publication;
-		private volatile MetricsCompatibilitySnapshot
-			frozenCompatibilitySnapshot;
+		private volatile MetricsFrozenFile frozenFile;
 		private readonly object exportLock = new();
 		internal readonly object LifecycleLock = new();
 		internal MetricsReporter Reporter;
@@ -66,15 +73,10 @@ namespace Aerospike.Client
 			Array.Empty<IMetricsExporter>();
 		internal double FrozenCpuPercent;
 		internal long FrozenMemoryBytes;
-		internal double FrozenCompatibilityCpuPercent;
-		internal long FrozenCompatibilityMemoryBytes;
 
 		internal MetricsProcessSampler PullProcessSampler { get; } = new();
 
 		internal MetricsProcessSampler ReporterProcessSampler { get; } = new();
-
-		internal MetricsProcessSampler CompatibilityProcessSampler { get; } =
-			new(true);
 
 		internal MetricsExporterFailureRegistry ExporterFailures { get; } = new();
 

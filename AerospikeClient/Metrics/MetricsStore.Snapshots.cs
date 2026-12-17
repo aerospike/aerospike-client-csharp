@@ -37,7 +37,7 @@ namespace Aerospike.Client
 					continue;
 				}
 				Dictionary<string, MetricsNodeView> nodeViews = new();
-				Dictionary<string, MetricsNodeView> compatibilityViews = new();
+				Dictionary<string, MetricsNodeView> fileViews = new();
 				Dictionary<string, MetricsNodeCapture> nodeCaptures = new();
 				MetricsNodeViewAggregate removedAggregate = new(current.Shape);
 
@@ -47,18 +47,14 @@ namespace Aerospike.Client
 						entry.Value.Capture(entry.Key, current);
 					MetricsNodeView nodeView = capture.Public;
 					nodeCaptures[entry.Key] = capture;
+					fileViews[entry.Key] = nodeView;
 
 					if (capture.Active &&
 						!MetricsNodeNameState.IsZero(nodeView))
 					{
 						nodeViews[entry.Key] = nodeView;
 					}
-					if (capture.Active)
-					{
-						compatibilityViews[entry.Key] =
-							capture.Compatibility;
-					}
-					else
+					if (!capture.Active)
 					{
 						removedAggregate.Add(nodeView);
 					}
@@ -125,9 +121,9 @@ namespace Aerospike.Client
 					CallLatency = callCollector.Read(
 						string.Empty,
 						current).Latency,
-					CompatibilityNodes =
+					FileNodeViews =
 						new ReadOnlyDictionary<string, MetricsNodeView>(
-							compatibilityViews),
+							fileViews),
 					Departures = departureCapture
 				};
 			}

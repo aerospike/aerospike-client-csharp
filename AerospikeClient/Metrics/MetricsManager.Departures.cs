@@ -38,14 +38,9 @@ namespace Aerospike.Client
 
 				if (departure != null)
 				{
-					MetricsNodeCompatibilitySnapshot compatibility =
-						CaptureNodeCompatibility(
-							cluster,
-							node,
-							true);
-					departureStore.RecordNodeDeparture(
-						node,
-						compatibility);
+					MetricsNodeFile file = MetricsNodeFile.Capture(node);
+					node.DetachMetricsAndCapture(_ => true);
+					departureStore.RecordNodeDeparture(node, file);
 				}
 				node.DisposeAfterDeparture();
 			}

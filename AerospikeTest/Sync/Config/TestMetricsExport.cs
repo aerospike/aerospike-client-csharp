@@ -324,11 +324,11 @@ namespace Aerospike.Test
 						current => current.Name == node.Name);
 			MetricsSnapshot frozen =
 				scope.Client.GetMetricsSnapshot();
-			Assert.IsFalse(frozen.Compatibility.Nodes.Any(
+			Assert.IsFalse(frozen.FileNodes.Any(
 				current => current.Name == node.Name));
 			Assert.AreEqual(
 				1,
-				frozen.Compatibility.NodesDeparted.Count(
+				frozen.NodesDeparted.Count(
 					current => current.Name == node.Name));
 
 			MethodInfo transfer = typeof(Cluster).GetMethod(
@@ -352,7 +352,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsFrozenLegacyProcessValuesMatchFinalExport()
+		public void MetricsFrozenFileProcessValuesMatchFinalExport()
 		{
 			CountingExporter exporter = new();
 			MetricsPolicy policy = new()
@@ -366,14 +366,14 @@ namespace Aerospike.Test
 
 			MetricsSnapshot final = exporter.LastSnapshot;
 			MetricsSnapshot pulled = client.GetMetricsSnapshot();
-			Assert.IsNotNull(final.Compatibility);
-			Assert.IsNotNull(pulled.Compatibility);
+			Assert.IsNotNull(final.File);
+			Assert.IsNotNull(pulled.File);
 			Assert.AreEqual(
-				final.Compatibility.CpuPercent,
-				pulled.Compatibility.CpuPercent);
+				final.File.CpuPercent,
+				pulled.File.CpuPercent);
 			Assert.AreEqual(
-				final.Compatibility.MemoryBytes,
-				pulled.Compatibility.MemoryBytes);
+				final.File.MemoryBytes,
+				pulled.File.MemoryBytes);
 		}
 
 		[TestMethod]
@@ -628,10 +628,7 @@ namespace Aerospike.Test
 				active.Labels["region"]);
 			Assert.AreEqual(
 				"active-app",
-				active.Compatibility.AppId);
-			Assert.AreEqual(
-				"active-region",
-				active.Compatibility.Labels["region"]);
+				active.File.AppId);
 
 			scope.RewriteYaml(MetricsIdentityYaml(
 				"disabled-app",
@@ -645,10 +642,7 @@ namespace Aerospike.Test
 				frozen.Labels["region"]);
 			Assert.AreEqual(
 				"active-app",
-				frozen.Compatibility.AppId);
-			Assert.AreEqual(
-				"active-region",
-				frozen.Compatibility.Labels["region"]);
+				frozen.File.AppId);
 		}
 
 		[TestMethod]
@@ -885,7 +879,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void ApplicationOwnedMetricsWriterReceivesLegacyPayload()
+		public void ApplicationOwnedMetricsWriterReceivesFilePayload()
 		{
 			string reportDir = Path.Combine(
 				Path.GetTempPath(),
@@ -895,7 +889,7 @@ namespace Aerospike.Test
 			try
 			{
 				using MetricsWriter writer = new(reportDir);
-				LegacyPayloadExporter capture = new();
+				FilePayloadExporter capture = new();
 				MetricsPolicy policy = new()
 				{
 					Exporter = MetricsExporterMode.Custom,
@@ -907,7 +901,7 @@ namespace Aerospike.Test
 				client.EnableMetrics(policy);
 				client.DisableMetrics();
 
-				Assert.IsNotNull(capture.Snapshot?.Compatibility);
+				Assert.IsNotNull(capture.Snapshot?.File);
 				Assert.AreEqual(
 					2,
 					File.ReadAllLines(
@@ -967,7 +961,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsDisableFreezesManualWriterCompatibilityPayload()
+		public void MetricsDisableFreezesManualWriterFilePayload()
 		{
 			string reportDir = Path.Combine(
 				Path.GetTempPath(),
@@ -1019,7 +1013,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsCompatibilityCountersUseCanonicalStoreCapture()
+		public void MetricsFileCountersUseClusterCounters()
 		{
 			client.EnableMetrics(new MetricsPolicy
 			{
@@ -1030,17 +1024,18 @@ namespace Aerospike.Test
 
 			try
 			{
-				MetricsCompatibilitySnapshot before =
-					client.GetMetricsSnapshot().Compatibility;
+				MetricsFileFields before =
+					client.GetMetricsSnapshot().File;
 
 				client.Cluster.AddCommandCount();
 				client.Cluster.AddRetry();
 				client.Cluster.AddDelayQueueTimeout();
 
-				MetricsCompatibilitySnapshot after =
-					client.GetMetricsSnapshot().Compatibility;
-				Assert.AreEqual(before.CommandCount, after.CommandCount);
-				Assert.AreEqual(before.RetryCount, after.RetryCount);
+				MetricsFileFields after =
+					client.GetMetricsSnapshot().File;
+				// The file counts come from the always-on cluster counters, not from the store.
+				Assert.AreEqual(before.CommandCount + 1, after.CommandCount);
+				Assert.AreEqual(before.RetryCount + 1, after.RetryCount);
 				Assert.AreEqual(
 					before.DelayQueueTimeoutCount + 1,
 					after.DelayQueueTimeoutCount);
@@ -1052,7 +1047,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsExternalConnectionLatencyUsesNodeAndLegacyConnScopes()
+		public void MetricsExternalConnectionLatencyUsesNodeAndFileConnScopes()
 		{
 			client.EnableMetrics(new MetricsPolicy
 			{
@@ -1071,22 +1066,18 @@ namespace Aerospike.Test
 				MetricsSnapshot snapshot = client.GetMetricsSnapshot();
 				NodeMetricsSnapshot canonical = snapshot.Nodes.Single(
 					item => item.Name == node.Name);
-				MetricsNodeCompatibilitySnapshot compatibility =
-					snapshot.Compatibility.Nodes.Single(
-						item => item.Name == node.Name);
-				MetricsNamespaceCompatibilitySnapshot legacy =
-					compatibility.Namespaces.Single(
-						item => item.Name == string.Empty);
+				List<FileRow> rows = ParseNodeRows(
+					ExportFileLines(snapshot)[0],
+					node.Name);
 
 				Assert.AreEqual(1L, canonical.Latency.Connection.Sum());
 				Assert.IsFalse(canonical.Namespaces.Any(
 					item => item.Name == "must-not-be-a-namespace"));
 				Assert.AreEqual(
 					1L,
-					legacy.Latency[(int)Latency.LatencyType.CONN].Sum());
-				Assert.IsFalse(compatibility.Namespaces.Any(item =>
-					item.Name != string.Empty &&
-					item.Latency[(int)Latency.LatencyType.CONN].Sum() != 0));
+					rows.Single(item => item.Name == string.Empty).Conn.Sum());
+				Assert.IsFalse(rows.Any(item =>
+					item.Name != string.Empty && item.Conn.Sum() != 0));
 
 				ConnectionMetricsHandle connection =
 					client.Cluster.StartConnectionMetrics(node);
@@ -1108,7 +1099,51 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsSnapshotCopiesExternalMutationsOnceForBothPayloads()
+		public void MetricsFileEmptyNameRowKeepsInfoBytes()
+		{
+			client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true
+			});
+
+			try
+			{
+				Node node = client.Cluster.Nodes[0];
+				// The tend and the info calls add bytes to the empty-name namespace, which
+				// has no data latency. The connection latency makes the file write its row.
+				node.AddBytesIn(null, 11);
+				node.AddBytesOut(null, 7);
+
+				// Stage wrote a row only for a namespace with a histogram. Bytes alone make
+				// no row.
+				MetricsSnapshot bytesOnly = client.GetMetricsSnapshot();
+				Assert.IsFalse(ParseNodeRows(ExportFileLines(bytesOnly)[0], node.Name)
+					.Any(item => item.Name.Length == 0));
+
+				node.GetMetrics().AddLatency("not-a-namespace", Latency.LatencyType.CONN, 1);
+
+				MetricsSnapshot snapshot = client.GetMetricsSnapshot();
+				NamespaceMetricsSnapshot empty = snapshot.Nodes
+					.Single(item => item.Name == node.Name)
+					.Namespaces.Single(item => item.Name.Length == 0);
+				FileRow row = ParseNodeRows(ExportFileLines(snapshot)[0], node.Name)
+					.Single(item => item.Name.Length == 0);
+
+				Assert.IsTrue(empty.BytesIn >= 11);
+				Assert.IsTrue(empty.BytesOut >= 7);
+				Assert.AreEqual(empty.BytesIn, row.BytesIn);
+				Assert.AreEqual(empty.BytesOut, row.BytesOut);
+				Assert.AreEqual(1L, row.Conn.Sum());
+			}
+			finally
+			{
+				client.DisableMetrics();
+			}
+		}
+
+		[TestMethod]
+		public void MetricsSnapshotCopiesExternalMutationsOnceForPublicAndFilePayloads()
 		{
 			client.EnableMetrics(new MetricsPolicy
 			{
@@ -1142,30 +1177,25 @@ namespace Aerospike.Test
 					MetricsSnapshot snapshot = client.GetMetricsSnapshot();
 					NodeMetricsSnapshot canonical = snapshot.Nodes.Single(
 						item => item.Name == node.Name);
-					MetricsNodeCompatibilitySnapshot compatibility =
-						snapshot.Compatibility.Nodes.Single(
-							item => item.Name == node.Name);
 					NamespaceMetricsSnapshot canonicalNs =
 						canonical.Namespaces.SingleOrDefault(
 							item => item.Name == ns);
-					MetricsNamespaceCompatibilitySnapshot legacyNs =
-						compatibility.Namespaces.SingleOrDefault(
-							item => item.Name == ns);
+					List<FileRow> rows = ParseNodeRows(
+						ExportFileLines(snapshot)[0],
+						node.Name);
+					FileRow fileNs = rows.SingleOrDefault(
+						item => item.Name == ns);
 
 					Assert.AreEqual(
 						canonicalNs?.BytesIn ?? 0,
-						legacyNs?.BytesIn ?? 0);
+						fileNs?.BytesIn ?? 0);
 					Assert.AreEqual(
 						canonicalNs?.Latency.Read.Sum() ?? 0,
-						legacyNs?.Latency[
-							(int)Latency.LatencyType.READ].Sum() ?? 0);
+						fileNs?.Read.Sum() ?? 0);
 					Assert.AreEqual(
 						canonical.Latency.Connection.Sum(),
-						compatibility.Namespaces
-							.Where(item => item.Name == string.Empty)
-							.SelectMany(item =>
-								item.Latency[
-									(int)Latency.LatencyType.CONN])
+						rows.Where(item => item.Name == string.Empty)
+							.SelectMany(item => item.Conn)
 							.Sum());
 				}
 				writer.GetAwaiter().GetResult();
@@ -1173,20 +1203,18 @@ namespace Aerospike.Test
 				MetricsSnapshot copied = client.GetMetricsSnapshot();
 				NodeMetricsSnapshot copiedNode = copied.Nodes.Single(
 					item => item.Name == node.Name);
-				MetricsNodeCompatibilitySnapshot copiedCompatibility =
-					copied.Compatibility.Nodes.Single(
-						item => item.Name == node.Name);
+				List<FileRow> copiedRows = ParseNodeRows(
+					ExportFileLines(copied)[0],
+					node.Name);
 				long copiedBytes = copiedNode.Namespaces.Single(
 					item => item.Name == ns).BytesIn;
 				long copiedConnections =
 					copiedNode.Latency.Connection.Sum();
-				long copiedLegacyBytes =
-					copiedCompatibility.Namespaces.Single(
-						item => item.Name == ns).BytesIn;
-				long copiedLegacyConnections =
-					copiedCompatibility.Namespaces.Single(
-						item => item.Name == string.Empty)
-						.Latency[(int)Latency.LatencyType.CONN].Sum();
+				long copiedFileBytes =
+					copiedRows.Single(item => item.Name == ns).BytesIn;
+				long copiedFileConnections =
+					copiedRows.Single(item => item.Name == string.Empty)
+						.Conn.Sum();
 
 				metrics.BytesInCounter.Increment(ns, 10);
 				metrics.AddLatency(ns, Latency.LatencyType.CONN, 1);
@@ -1198,19 +1226,10 @@ namespace Aerospike.Test
 				Assert.AreEqual(
 					copiedConnections,
 					copiedNode.Latency.Connection.Sum());
-				Assert.AreEqual(
-					copiedLegacyBytes,
-					copiedCompatibility.Namespaces.Single(
-						item => item.Name == ns).BytesIn);
-				Assert.AreEqual(
-					copiedLegacyConnections,
-					copiedCompatibility.Namespaces.Single(
-						item => item.Name == string.Empty)
-							.Latency[(int)Latency.LatencyType.CONN].Sum());
 				Assert.AreEqual(500L, copiedBytes);
 				Assert.AreEqual(500L, copiedConnections);
-				Assert.AreEqual(500L, copiedLegacyBytes);
-				Assert.AreEqual(500L, copiedLegacyConnections);
+				Assert.AreEqual(500L, copiedFileBytes);
+				Assert.AreEqual(500L, copiedFileConnections);
 			}
 			finally
 			{
@@ -1219,7 +1238,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsShapeReloadPreservesLegacyByteCounters()
+		public void MetricsShapeReloadPreservesByteCounters()
 		{
 			using ConfigClientScope scope = ConfigClientScope.Create("""
 				version: 1.2.0
@@ -1676,8 +1695,8 @@ namespace Aerospike.Test
 				Assert.AreSame(restored, publication.Config);
 				Assert.AreEqual(previousPublication.AppId, publication.AppId);
 				Assert.AreEqual(
-					previousPublication.CompatibilityAppId,
-					publication.CompatibilityAppId);
+					previousPublication.FileAppId,
+					publication.FileAppId);
 				Assert.AreSame(previousPublication.Labels, publication.Labels);
 
 				MetricsStoreSnapshot after = cluster.ReadMetrics();
@@ -1722,7 +1741,7 @@ namespace Aerospike.Test
 			MetricsTestState.AssertSameIdentities(
 				identities,
 				MetricsTestState.Identities(store));
-			Assert.AreSame(first.Compatibility, second.Compatibility);
+			Assert.AreSame(first.File, second.File);
 			Assert.AreEqual(first.LatencyColumns, second.LatencyColumns);
 			Assert.AreEqual(first.NodesDeparted.Count, second.NodesDeparted.Count);
 			NodeMetricsSnapshot firstNode = first.NodesDeparted
@@ -1745,7 +1764,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void PublicNodeMetricsMutationsFeedSnapshotsAndLegacyOutput()
+		public void PublicNodeMetricsMutationsFeedSnapshotsAndFileOutput()
 		{
 			client.DisableMetrics();
 			string reportDir = Path.Combine(
@@ -1783,31 +1802,16 @@ namespace Aerospike.Test
 				Assert.AreEqual(37L, bytes.BytesOut);
 				Assert.AreEqual(1L, latency.Latency.Read.Sum());
 
-				MetricsNodeCompatibilitySnapshot compatibility =
-					snapshot.Compatibility.Nodes.Single(
-						current => current.Name == node.Name);
-				CollectionAssert.IsSubsetOf(
-					new[]
-					{
-						bytesNamespace,
-						latencyNamespace,
-						counterNamespace
-					},
-					compatibility.Namespaces
-						.Select(current => current.Name)
-						.ToArray());
-				Assert.AreEqual(
-					1L,
-					compatibility.Namespaces.Single(
-						current => current.Name == counterNamespace).Errors);
+				Assert.AreEqual(1L, node.GetErrorCountByNS(counterNamespace));
 
 				using MetricsWriter writer = new(reportDir);
 				writer.Export(snapshot);
 				string output = File.ReadAllText(
 					Directory.GetFiles(reportDir, "metrics-*.log").Single());
-				StringAssert.Contains(output, bytesNamespace);
+				// The namespace rows follow the latency histograms (as in the released file).
 				StringAssert.Contains(output, latencyNamespace);
-				StringAssert.Contains(output, counterNamespace);
+				Assert.IsFalse(output.Contains(bytesNamespace));
+				Assert.IsFalse(output.Contains(counterNamespace));
 			}
 			finally
 			{
@@ -2211,7 +2215,7 @@ namespace Aerospike.Test
 			int port,
 			int errorRate,
 			MetricsNodeCollector collector,
-			MetricsNodeCompatibilitySnapshot compatibility)
+			MetricsNodeFile file)
 		{
 			MetricsNodeGeneration generation =
 				new(store, name, config)
@@ -2225,7 +2229,7 @@ namespace Aerospike.Test
 				port,
 				errorRate,
 				state,
-				compatibility);
+				file);
 			return generation;
 		}
 
@@ -2247,7 +2251,7 @@ namespace Aerospike.Test
 				3000,
 				0,
 				collector,
-				CreateLegacyNode("N1", policy));
+				MetricsNodeFile.Empty);
 
 			MetricsDepartureCapture first = store.CaptureDepartures(config);
 			Assert.AreEqual(1, first.Nodes.Count);
@@ -2261,8 +2265,8 @@ namespace Aerospike.Test
 			Assert.AreEqual(0L, second.Nodes[0].View.Opened);
 			Assert.AreEqual(1L, second.Nodes[0].View.Closed);
 			Assert.IsNotNull(
-				second.Nodes[0].Compatibility,
-				"Late canonical values must retain their cumulative legacy payload.");
+				second.Nodes[0].File,
+				"Late canonical values must retain their cumulative file payload.");
 
 			store.AcknowledgeDepartures(second.Token);
 			Assert.AreEqual(0, store.CaptureDepartures(config).Nodes.Count);
@@ -2302,7 +2306,7 @@ namespace Aerospike.Test
 					3000,
 					0,
 					collector,
-					CreateLegacyNode("N" + i, policy));
+					MetricsNodeFile.Empty);
 			}
 
 			MetricsDepartureCapture capture = store.CaptureDepartures(config);
@@ -2324,7 +2328,7 @@ namespace Aerospike.Test
 				3000,
 				0,
 				replacement,
-				CreateLegacyNode("N257", policy));
+				MetricsNodeFile.Empty);
 			MetricsDepartureCapture recovered =
 				store.CaptureDepartures(config);
 			Assert.IsTrue(recovered.Nodes.Any(node => node.Name == "N257"));
@@ -2356,7 +2360,7 @@ namespace Aerospike.Test
 					3000,
 					0,
 					collector,
-					CreateLegacyNode("N1", policy));
+					MetricsNodeFile.Empty);
 			}
 
 			MetricsDepartureCapture capture = store.CaptureDepartures(config);
@@ -2388,7 +2392,7 @@ namespace Aerospike.Test
 				3000,
 				0,
 				firstCollector,
-				CreateLegacyNode("N1", policy));
+				MetricsNodeFile.Empty);
 			MetricsDepartureCapture departed =
 				store.CaptureDepartures(config);
 
@@ -2403,7 +2407,7 @@ namespace Aerospike.Test
 				3000,
 				0,
 				secondCollector,
-				CreateLegacyNode("N1", policy));
+				MetricsNodeFile.Empty);
 			state.Admit(second);
 			store.AcknowledgeDepartures(departed.Token);
 
@@ -2420,7 +2424,7 @@ namespace Aerospike.Test
 				3000,
 				0,
 				state,
-				CreateLegacyNode("N1", policy));
+				MetricsNodeFile.Empty);
 			store.AcknowledgeDepartures(departed.Token);
 
 			MetricsDepartureCapture repeated =
@@ -2455,16 +2459,6 @@ namespace Aerospike.Test
 				Latency.LatencyType.READ,
 				5_000_000,
 				original.Shape);
-			MetricsNamespaceCompatibilitySnapshot compatibilityNs = new(
-				"test",
-				1,
-				0,
-				0,
-				0,
-				0,
-				Enumerable.Range(0, Latency.GetMax())
-					.Select(_ => (IReadOnlyList<long>)
-						Array.AsReadOnly(new[] { 1L, 2L, 3L })));
 			MetricsStore store = new(originalPolicy);
 			AddDeparture(
 				store,
@@ -2475,16 +2469,7 @@ namespace Aerospike.Test
 				3000,
 				0,
 				collector,
-				new MetricsNodeCompatibilitySnapshot(
-					"N1",
-					"127.0.0.1",
-					3000,
-					new ConnectionStats(0, 0, 0, 0),
-					new ConnectionStats(0, 0, 0, 0),
-					[compatibilityNs],
-					originalPolicy.LatencyUnit,
-					originalPolicy.LatencyColumns,
-					originalPolicy.LatencyShift));
+				MetricsNodeFile.Empty);
 
 			MetricsPolicy replacementPolicy = new(originalPolicy)
 			{
@@ -2503,18 +2488,10 @@ namespace Aerospike.Test
 			Assert.IsTrue(canonical.Latency.Values.All(
 				buckets => buckets.Count == 5 &&
 					buckets.All(value => value == 0)));
-			Assert.AreEqual(
-				MetricsLatencyUnit.Microseconds,
-				departed.Compatibility.LatencyUnit);
-			Assert.AreEqual(5, departed.Compatibility.LatencyColumns);
-			Assert.AreEqual(2, departed.Compatibility.LatencyShift);
-			Assert.IsTrue(departed.Compatibility.Namespaces.Single().Latency.All(
-				buckets => buckets.Count == 5 &&
-					buckets.All(value => value == 0)));
 		}
 
 		[TestMethod]
-		public void MetricsDepartureRepeatedNameUsesCurrentLegacyShape()
+		public void MetricsDepartureRepeatedNameSumsFileCounts()
 		{
 			MetricsPolicy oldPolicy = new()
 			{
@@ -2544,7 +2521,7 @@ namespace Aerospike.Test
 				3000,
 				0,
 				oldCollector,
-				CreateLegacyNodeWithNamespace("N1", oldPolicy, 2, 1));
+				CreateFileNode(2, 1));
 			AddDeparture(
 				store,
 				currentConfig,
@@ -2554,18 +2531,307 @@ namespace Aerospike.Test
 				3000,
 				0,
 				currentCollector,
-				CreateLegacyNodeWithNamespace("N1", currentPolicy, 3, 2));
+				CreateFileNode(3, 2));
 
-			MetricsNodeCompatibilitySnapshot compatibility =
+			MetricsNodeFile file =
 				store.CaptureDepartures(
-					currentConfig).Nodes.Single().Compatibility;
-			MetricsNamespaceCompatibilitySnapshot ns =
-				compatibility.Namespaces.Single();
+					currentConfig).Nodes.Single().File;
 
-			Assert.AreEqual(5L, ns.Errors);
-			Assert.IsTrue(ns.Latency.All(
-				buckets => buckets.Count == 5 &&
-					buckets.All(value => value == 2)));
+			Assert.AreEqual(5L, file.Namespaces["test"].Errors);
+			Assert.AreEqual(3, file.SyncConnections.opened);
+		}
+
+		[TestMethod]
+		public void MetricsFileHasOnlyReleasedColumns()
+		{
+			client.DisableMetrics();
+			client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true,
+				UsageEnabled = true,
+				Sampler = MetricsSampler.FromProbability(1)
+			});
+
+			try
+			{
+				Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "metrics-file-columns");
+				client.Put(null, key, new Bin("b", 1));
+				client.Get(null, key);
+				client.Delete(null, key);
+
+				MetricsSnapshot snapshot = client.GetMetricsSnapshot();
+				string reportDir = Path.Combine(
+					Path.GetTempPath(),
+					$"as-metrics-columns-{Guid.NewGuid():N}");
+				Directory.CreateDirectory(reportDir);
+
+				try
+				{
+					using (MetricsWriter writer = new(reportDir))
+					{
+						writer.Export(snapshot);
+					}
+					string[] lines = File.ReadAllLines(
+						Directory.GetFiles(reportDir, "metrics-*.log").Single());
+
+					Assert.AreEqual(2, lines.Length);
+					Assert.AreEqual(
+						" header(2) cluster[name,clientType,clientVersion,appId,label[],cpu,mem,recoverQueueSize,invalidNodeCount,commandCount,retryCount,delayQueueTimeoutCount,asyncThreadsInUse,asyncCompletionPortsInUse,node[]] label[name,value] node[name,address,port,syncConn,asyncConn,namespace[]] conn[inUse,inPool,opened,closed] namespace[name,errors,timeouts,keyBusy,bytesIn,bytesOut,latency[]] latency(7,1)[type[l1,l2,l3...]]",
+						RemoveTimestamp(lines[0]));
+					Assert.IsTrue(
+						System.Text.RegularExpressions.Regex.IsMatch(
+							RemoveTimestamp(lines[1]),
+							@"^ cluster\[[^\[\],]*,c#,[^\[\],]+,[^\[\],]*,(\[\[.*\]\])?,\d+,\d+,\d+,\d+,\d+,\d+,\d+,\d+,\d+,\[\["),
+						lines[1]);
+
+					foreach (string line in lines)
+					{
+						foreach (string text in new[]
+						{
+							"feature", "validation", "recordTooBig", "deviceOverload",
+							"usage", "clientTimeout", "serverTimeout"
+						})
+						{
+							Assert.IsFalse(
+								line.Contains(text, StringComparison.OrdinalIgnoreCase),
+								text + " in: " + line);
+						}
+					}
+
+					Node node = client.Cluster.Nodes[0];
+					List<FileRow> rows = ParseNodeRows(lines[1], node.Name);
+					Assert.IsTrue(rows.Any(item => item.Name == SuiteHelpers.ns));
+					Assert.IsTrue(rows.All(item =>
+						item.Write.Length == 7 &&
+						item.Read.Length == 7 &&
+						item.Batch.Length == 7 &&
+						item.Query.Length == 7 &&
+						item.Conn.Length == 7));
+				}
+				finally
+				{
+					Directory.Delete(reportDir, true);
+				}
+			}
+			finally
+			{
+				client.DisableMetrics();
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileErrorsFollowNodeCountersNotTheSampledStore()
+		{
+			client.DisableMetrics();
+			Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "metrics-file-errors");
+			client.Put(null, key, new Bin("b", 1));
+			WritePolicy wrongGeneration = new()
+			{
+				generationPolicy = GenerationPolicy.EXPECT_GEN_EQUAL,
+				generation = 100_000,
+				maxRetries = 0
+			};
+			Node node = client.Cluster.Nodes[0];
+
+			// One failure while metrics are off. Only the always-on counters see it.
+			AssertThrows<AerospikeException>(() =>
+				client.Put(wrongGeneration, key, new Bin("b", 2)));
+			client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(1)
+			});
+
+			try
+			{
+				client.Put(null, key, new Bin("b", 3));
+				AssertThrows<AerospikeException>(() =>
+					client.Put(wrongGeneration, key, new Bin("b", 4)));
+
+				MetricsSnapshot snapshot = client.GetMetricsSnapshot();
+				NodeMetricsSnapshot nodeSnapshot = snapshot.Nodes.Single(
+					item => item.Name == node.Name);
+				NamespaceMetricsSnapshot sampled = nodeSnapshot.Namespaces.Single(
+					item => item.Name == SuiteHelpers.ns);
+				FileRow row = ParseNodeRows(
+					ExportFileLines(snapshot)[0],
+					node.Name).Single(item => item.Name == SuiteHelpers.ns);
+
+				// The file shows the cumulative node counters, not the sampled series (Q2).
+				Assert.AreEqual(node.GetErrorCountByNS(SuiteHelpers.ns), row.Errors);
+				Assert.AreEqual(node.GetTimeoutCountbyNS(SuiteHelpers.ns), row.Timeouts);
+				Assert.AreEqual(node.GetKeyBusyCountByNS(SuiteHelpers.ns), row.KeyBusy);
+				Assert.IsTrue(row.Errors > sampled.Errors);
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileErrorsFollowNodeCountersWithSamplerZero()
+		{
+			client.DisableMetrics();
+			Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "metrics-file-sampler-zero");
+			client.Put(null, key, new Bin("b", 1));
+			client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(0)
+			});
+
+			try
+			{
+				Node node = client.Cluster.Nodes[0];
+				// A sampler of 0 never samples a call. A direct latency sample makes the row.
+				node.GetMetrics().AddLatency(SuiteHelpers.ns, Latency.LatencyType.READ, 1);
+				WritePolicy wrongGeneration = new()
+				{
+					generationPolicy = GenerationPolicy.EXPECT_GEN_EQUAL,
+					generation = 100_000,
+					maxRetries = 0
+				};
+				AssertThrows<AerospikeException>(() =>
+					client.Put(wrongGeneration, key, new Bin("b", 2)));
+
+				MetricsSnapshot snapshot = client.GetMetricsSnapshot();
+				NamespaceMetricsSnapshot sampled = snapshot.Nodes
+					.Single(item => item.Name == node.Name)
+					.Namespaces.Single(item => item.Name == SuiteHelpers.ns);
+				FileRow row = ParseNodeRows(ExportFileLines(snapshot)[0], node.Name)
+					.Single(item => item.Name == SuiteHelpers.ns);
+
+				Assert.AreEqual(0L, sampled.Errors);
+				Assert.IsTrue(node.GetErrorCountByNS(SuiteHelpers.ns) > 0);
+				Assert.AreEqual(node.GetErrorCountByNS(SuiteHelpers.ns), row.Errors);
+				Assert.AreEqual(node.GetTimeoutCountbyNS(SuiteHelpers.ns), row.Timeouts);
+				Assert.AreEqual(node.GetKeyBusyCountByNS(SuiteHelpers.ns), row.KeyBusy);
+				Assert.AreEqual(snapshot.LatencyColumns, row.Read.Length);
+				Assert.AreEqual(snapshot.LatencyColumns, row.Write.Length);
+				Assert.AreEqual(1L, row.Read.Sum());
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+			}
+		}
+
+		[TestMethod]
+		public void ApplicationOwnedMetricsWriterPayloadFollowsReleasedFormat()
+		{
+			string reportDir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-custom-payload-{Guid.NewGuid():N}");
+			Directory.CreateDirectory(reportDir);
+			MetricsWriter writer = new(reportDir);
+
+			try
+			{
+				FilePayloadExporter capture = new();
+				MetricsPolicy policy = new()
+				{
+					Exporter = MetricsExporterMode.Custom,
+					ExportInterval = TimeSpan.FromHours(1)
+				};
+				policy.AddExporter(writer);
+				policy.AddExporter(capture);
+				client.EnableMetrics(policy);
+				Node node = client.Cluster.Nodes[0];
+				const string ns = "custom-payload";
+				node.GetMetrics().AddLatency(ns, Latency.LatencyType.READ, 1);
+				node.AddBytesIn(ns, 5);
+				node.AddBytesOut(ns, 6);
+				node.AddError(ns);
+
+				client.DisableMetrics();
+
+				string path = Directory.GetFiles(reportDir, "metrics-*.log").Single();
+				string[] lines = File.ReadAllLines(path);
+				Assert.AreEqual(2, lines.Length);
+				StringAssert.StartsWith(
+					RemoveTimestamp(lines[0]),
+					" header(2) cluster[name,clientType,clientVersion,appId,label[],cpu,mem,recoverQueueSize,invalidNodeCount,commandCount,retryCount,delayQueueTimeoutCount,asyncThreadsInUse,asyncCompletionPortsInUse,node[]] label[name,value] node[name,address,port,syncConn,asyncConn,namespace[]] conn[inUse,inPool,opened,closed] namespace[name,errors,timeouts,keyBusy,bytesIn,bytesOut,latency[]] latency(");
+				MetricsSnapshot snapshot = capture.Snapshot;
+				Assert.IsNotNull(snapshot);
+				StringAssert.StartsWith(
+					RemoveTimestamp(lines[1]),
+					$" cluster[{snapshot.ClusterName},c#,{snapshot.ClientVersion},{snapshot.File.AppId},,");
+				FileRow row = ParseNodeRows(lines[1], node.Name)
+					.Single(item => item.Name == ns);
+				Assert.AreEqual(node.GetErrorCountByNS(ns), row.Errors);
+				Assert.AreEqual(5L, row.BytesIn);
+				Assert.AreEqual(6L, row.BytesOut);
+				Assert.AreEqual(1L, row.Read.Sum());
+
+				// Dispose closes the file: it can be opened exclusively.
+				writer.Dispose();
+				using FileStream exclusive = new(
+					path,
+					FileMode.Open,
+					FileAccess.ReadWrite,
+					FileShare.None);
+			}
+			finally
+			{
+				writer.Dispose();
+				if (client.Cluster.MetricsEnabled)
+				{
+					client.DisableMetrics();
+				}
+				if (Directory.Exists(reportDir))
+				{
+					Directory.Delete(reportDir, true);
+				}
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileHasNoRowForNamespaceWithOnlyFailedCalls()
+		{
+			client.DisableMetrics();
+			Key key = new(SuiteHelpers.ns, SuiteHelpers.set, "metrics-file-failed-only");
+			client.Put(null, key, new Bin("b", 1));
+			Node node = client.Cluster.Nodes[0];
+			client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(1)
+			});
+
+			try
+			{
+				long errors = node.GetErrorCountByNS(SuiteHelpers.ns);
+				AssertThrows<AerospikeException>(() => client.Put(
+					new WritePolicy
+					{
+						generationPolicy = GenerationPolicy.EXPECT_GEN_EQUAL,
+						generation = 100_000,
+						maxRetries = 0
+					},
+					key,
+					new Bin("b", 2)));
+
+				MetricsSnapshot snapshot = client.GetMetricsSnapshot();
+				List<FileRow> rows = ParseNodeRows(
+					ExportFileLines(snapshot)[0],
+					node.Name);
+
+				// A row needs a latency count (as released); the counters still rise.
+				Assert.IsFalse(rows.Any(item => item.Name == SuiteHelpers.ns));
+				Assert.IsTrue(node.GetErrorCountByNS(SuiteHelpers.ns) > errors);
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+			}
 		}
 
 		[TestMethod]
@@ -2583,67 +2849,34 @@ namespace Aerospike.Test
 					["region"] = "west",
 					["zone"] = "1"
 				};
-				IReadOnlyList<IReadOnlyList<long>> latency =
-				Array.AsReadOnly<IReadOnlyList<long>>(
-				[
-					Array.AsReadOnly([1L, 2L, 3L]),
-					Array.AsReadOnly([4L, 5L, 6L]),
-					Array.AsReadOnly([7L, 8L, 9L]),
-					Array.AsReadOnly([10L, 11L, 12L]),
-					Array.AsReadOnly([13L, 14L, 15L])
-				]);
-				MetricsNamespaceCompatibilitySnapshot ns = new(
+				NamespaceMetricsSnapshot ns = new(
 					"test",
-					9,
-					10,
-					11,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
 					12,
 					13,
-					latency);
-				MetricsNodeCompatibilitySnapshot active = new(
-					"N1",
-					"127.0.0.1",
-					3000,
-					new ConnectionStats(1, 2, 3, 4),
-					new ConnectionStats(5, 6, 7, 8),
-					[ns],
-					MetricsLatencyUnit.Milliseconds,
-					3,
-					1);
-				MetricsNodeCompatibilitySnapshot departed = new(
-					"N2",
-					"127.0.0.2",
-					3001,
-					new ConnectionStats(16, 17, 18, 19),
-					new ConnectionStats(20, 21, 22, 23),
-					Array.Empty<MetricsNamespaceCompatibilitySnapshot>(),
-					MetricsLatencyUnit.Milliseconds,
-					3,
-					1);
-				MetricsCompatibilitySnapshot compatibility = new(
-					"cluster",
-					"9.9.9",
-					"app",
-					labels,
-					12.75,
-					34,
-					5,
-					6,
-					7,
-					8,
+					new NamespaceLatencyMetricsSnapshot(
+						read: [7L, 8L, 9L],
+						write: [4L, 5L, 6L],
+						batch: [10L, 11L, 12L],
+						query: [13L, 14L, 15L]),
 					9,
 					10,
-					11,
-					[active],
-					[departed]);
+					11);
 				NodeMetricsSnapshot activeNode = new(
 					"N1",
 					"127.0.0.1",
 					3000,
 					0,
 					ConnectionMetricsSnapshot.Empty,
-					NodeLatencyMetricsSnapshot.Empty,
-					Array.Empty<NamespaceMetricsSnapshot>());
+					new NodeLatencyMetricsSnapshot([1L, 2L, 3L]),
+					[ns],
+					new ConnectionStats(1, 2, 3, 4),
+					new ConnectionStats(5, 6, 7, 8));
 				NodeMetricsSnapshot departedNode = new(
 					"N2",
 					"127.0.0.2",
@@ -2651,7 +2884,9 @@ namespace Aerospike.Test
 					0,
 					ConnectionMetricsSnapshot.Empty,
 					NodeLatencyMetricsSnapshot.Empty,
-					Array.Empty<NamespaceMetricsSnapshot>());
+					Array.Empty<NamespaceMetricsSnapshot>(),
+					new ConnectionStats(16, 17, 18, 19),
+					new ConnectionStats(20, 21, 22, 23));
 				MetricsSnapshot snapshot = new(
 					DateTimeOffset.UtcNow,
 					true,
@@ -2665,12 +2900,13 @@ namespace Aerospike.Test
 					MetricsLatencyUnit.Milliseconds,
 					3,
 					1,
-					null,
+					new ClusterMetricsSnapshot(0, 0, 0, 5),
 					null,
 					[activeNode],
 					[departedNode],
 					false,
-					compatibility);
+					new MetricsFileFields("app", 12.75, 34, 6, 7, 8, 9, 10, 11),
+					[activeNode]);
 
 				using MetricsWriter writer = new(reportDir);
 				writer.Export(snapshot);
@@ -2682,7 +2918,7 @@ namespace Aerospike.Test
 					" header(2) cluster[name,clientType,clientVersion,appId,label[],cpu,mem,recoverQueueSize,invalidNodeCount,commandCount,retryCount,delayQueueTimeoutCount,asyncThreadsInUse,asyncCompletionPortsInUse,node[]] label[name,value] node[name,address,port,syncConn,asyncConn,namespace[]] conn[inUse,inPool,opened,closed] namespace[name,errors,timeouts,keyBusy,bytesIn,bytesOut,latency[]] latency(3,1)[type[l1,l2,l3...]]",
 					RemoveTimestamp(lines[0]));
 				Assert.AreEqual(
-					" cluster[cluster,c#,9.9.9,app,[[region,west],[zone,1]],12,34,5,6,7,8,9,10,11,[[N1,127.0.0.1,3000,2,1,3,4,6,5,7,8,[test,9,10,11,12,13,[conn[1,2,3],write[4,5,6],read[7,8,9],batch[10,11,12],query[13,14,15]]]]]]]]",
+					" cluster[cluster,c#,9.9.9,app,[[region,west],[zone,1]],12,34,5,6,7,8,9,10,11,[[N1,127.0.0.1,3000,2,1,3,4,6,5,7,8,[,0,0,0,0,0,[conn[1,2,3],write[0,0,0],read[0,0,0],batch[0,0,0],query[0,0,0]]],[test,9,10,11,12,13,[conn[0,0,0],write[4,5,6],read[7,8,9],batch[10,11,12],query[13,14,15]]]]]]]]",
 					RemoveTimestamp(lines[1]));
 				Assert.AreEqual(
 					" node[N2,127.0.0.2,3001,17,16,18,19,21,20,22,23,[]]]]",
@@ -2694,6 +2930,99 @@ namespace Aerospike.Test
 				{
 					Directory.Delete(reportDir, true);
 				}
+			}
+		}
+
+		private sealed record FileRow(
+			string Name,
+			long Errors,
+			long Timeouts,
+			long KeyBusy,
+			long BytesIn,
+			long BytesOut,
+			long[] Conn,
+			long[] Write,
+			long[] Read,
+			long[] Batch,
+			long[] Query);
+
+		private static readonly System.Text.RegularExpressions.Regex RowPattern = new(
+			@"(?<=[\[,])(?<name>[^,\[\]]*),(?<e>\d+),(?<t>\d+),(?<k>\d+),(?<bi>\d+),(?<bo>\d+),\[conn\[(?<conn>[\d,]*)\],write\[(?<write>[\d,]*)\],read\[(?<read>[\d,]*)\],batch\[(?<batch>[\d,]*)\],query\[(?<query>[\d,]*)\]\]\]");
+
+		private static long[] ParseBuckets(string text)
+		{
+			return text.Length == 0
+				? Array.Empty<long>()
+				: text.Split(',').Select(long.Parse).ToArray();
+		}
+
+		private static readonly System.Text.RegularExpressions.Regex NodeHeaderPattern = new(
+			@"\[(?<name>[^,\[\]]+),[^,\[\]]*,\d+,(?:\d+,){7}\d+,\[");
+
+		/// <summary>
+		/// Return the namespace rows of one node of a cluster line, or of a departed node line.
+		/// </summary>
+		private static List<FileRow> ParseNodeRows(string line, string nodeName)
+		{
+			System.Text.RegularExpressions.MatchCollection headers =
+				NodeHeaderPattern.Matches(line);
+			List<FileRow> rows = new();
+
+			for (int i = 0; i < headers.Count; i++)
+			{
+				if (headers[i].Groups["name"].Value != nodeName)
+				{
+					continue;
+				}
+				int start = headers[i].Index + headers[i].Length - 1;
+				int end = i + 1 < headers.Count ? headers[i + 1].Index : line.Length;
+
+				foreach (System.Text.RegularExpressions.Match match in
+					RowPattern.Matches(line[start..end]))
+				{
+					rows.Add(new FileRow(
+						match.Groups["name"].Value,
+						long.Parse(match.Groups["e"].Value),
+						long.Parse(match.Groups["t"].Value),
+						long.Parse(match.Groups["k"].Value),
+						long.Parse(match.Groups["bi"].Value),
+						long.Parse(match.Groups["bo"].Value),
+						ParseBuckets(match.Groups["conn"].Value),
+						ParseBuckets(match.Groups["write"].Value),
+						ParseBuckets(match.Groups["read"].Value),
+						ParseBuckets(match.Groups["batch"].Value),
+						ParseBuckets(match.Groups["query"].Value)));
+				}
+				return rows;
+			}
+			Assert.Fail("Node " + nodeName + " is not in the line.");
+			return rows;
+		}
+
+		/// <summary>
+		/// Write the snapshot with a new writer and return the lines after the header.
+		/// </summary>
+		private static string[] ExportFileLines(MetricsSnapshot snapshot)
+		{
+			string reportDir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-lines-{Guid.NewGuid():N}");
+			Directory.CreateDirectory(reportDir);
+
+			try
+			{
+				using (MetricsWriter writer = new(reportDir))
+				{
+					writer.Export(snapshot);
+				}
+				return File.ReadAllLines(
+					Directory.GetFiles(reportDir, "metrics-*.log").Single())
+					.Skip(1)
+					.ToArray();
+			}
+			finally
+			{
+				Directory.Delete(reportDir, true);
 			}
 		}
 
@@ -2756,50 +3085,15 @@ namespace Aerospike.Test
 			il.Emit(OpCodes.Ret);
 		}
 
-		private static MetricsNodeCompatibilitySnapshot CreateLegacyNode(
-			string name,
-			MetricsPolicy policy)
+		private static MetricsNodeFile CreateFileNode(long errors, int opened)
 		{
-			return new MetricsNodeCompatibilitySnapshot(
-				name,
-				"127.0.0.1",
-				3000,
+			return new MetricsNodeFile(
+				new ConnectionStats(0, 0, opened, 0),
 				new ConnectionStats(0, 0, 0, 0),
-				new ConnectionStats(0, 0, 0, 0),
-				Array.Empty<MetricsNamespaceCompatibilitySnapshot>(),
-				policy.LatencyUnit,
-				policy.LatencyColumns,
-				policy.LatencyShift);
-		}
-
-		private static MetricsNodeCompatibilitySnapshot CreateLegacyNodeWithNamespace(
-			string name,
-			MetricsPolicy policy,
-			long errors,
-			long latencyValue)
-		{
-			MetricsNamespaceCompatibilitySnapshot ns = new(
-				"test",
-				errors,
-				0,
-				0,
-				0,
-				0,
-				Enumerable.Range(0, Latency.GetMax())
-					.Select(_ => (IReadOnlyList<long>)Array.AsReadOnly(
-						Enumerable.Repeat(
-							latencyValue,
-							policy.LatencyColumns).ToArray())));
-			return new MetricsNodeCompatibilitySnapshot(
-				name,
-				"127.0.0.1",
-				3000,
-				new ConnectionStats(0, 0, 0, 0),
-				new ConnectionStats(0, 0, 0, 0),
-				[ns],
-				policy.LatencyUnit,
-				policy.LatencyColumns,
-				policy.LatencyShift);
+				new Dictionary<string, MetricsNamespaceFile>
+				{
+					["test"] = new MetricsNamespaceFile(errors, 0, 0)
+				});
 		}
 
 		private static void AssertThrows<T>(Action action) where T : Exception
@@ -3137,7 +3431,7 @@ namespace Aerospike.Test
 			}
 		}
 
-		private sealed class LegacyPayloadExporter : IMetricsExporter
+		private sealed class FilePayloadExporter : IMetricsExporter
 		{
 			internal MetricsSnapshot Snapshot { get; private set; }
 

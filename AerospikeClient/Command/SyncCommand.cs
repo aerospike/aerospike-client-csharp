@@ -207,6 +207,7 @@ namespace Aerospike.Client
 							isClientTimeout = false;
 							commandMetricsClientTimeout = false;
 							node.IncrErrorRate();
+							node.AddTimeout(ns);
 						}
 						else if (ae.Result == ResultCode.DEVICE_OVERLOAD)
 						{
@@ -215,6 +216,7 @@ namespace Aerospike.Client
 							isClientTimeout = false;
 							commandMetricsClientTimeout = false;
 							node.IncrErrorRate();
+							node.AddError(ns);
 						}
 						else if (ae.Result == ResultCode.KEY_BUSY)
 						{
@@ -222,9 +224,11 @@ namespace Aerospike.Client
 							isClientTimeout = false;
 							commandMetricsClientTimeout = false;
 							node.IncrErrorRate();
+							node.AddKeyBusy(ns);
 						}
 						else
 						{
+							node.AddError(ns);
 							commandMetricsAttempt?.TryFail(node, ae, false);
 							throw;
 						}
@@ -245,6 +249,7 @@ namespace Aerospike.Client
 						exception = new AerospikeException.Timeout(policy, true);
 						isClientTimeout = true;
 						commandMetricsClientTimeout = true;
+						node.AddTimeout(ns);
 					}
 					catch (SocketException se)
 					{
@@ -274,12 +279,14 @@ namespace Aerospike.Client
 							exception = new AerospikeException.Timeout(policy, true);
 							isClientTimeout = true;
 							commandMetricsClientTimeout = true;
+							node.AddTimeout(ns);
 						}
 						else
 						{
 							exception = new AerospikeException.Connection(se);
 							isClientTimeout = false;
 							commandMetricsClientTimeout = false;
+							node.AddError(ns);
 						}
 					}
 					catch (IOException ioe)
@@ -306,6 +313,7 @@ namespace Aerospike.Client
 							exception = new AerospikeException.Timeout(policy, true);
 							isClientTimeout = true;
 							commandMetricsClientTimeout = true;
+							node.AddTimeout(ns);
 						}
 						else
 						{
@@ -315,6 +323,7 @@ namespace Aerospike.Client
 							exception = new AerospikeException.Connection(ioe);
 							isClientTimeout = false;
 							commandMetricsClientTimeout = false;
+							node.AddError(ns);
 						}
 					}
 					catch (Exception)
@@ -322,6 +331,7 @@ namespace Aerospike.Client
 						// All other exceptions are considered fatal.  Do not retry.
 						// Close socket to flush out possible garbage.  Do not put back in pool.
 						node.CloseConnectionOnError(conn);
+						node.AddError(ns);
 						commandMetricsAttempt?.TryFail(
 							node,
 							new AerospikeException("Command failed"),
@@ -338,12 +348,14 @@ namespace Aerospike.Client
 						exception = new AerospikeException.Timeout(policy, true);
 						isClientTimeout = true;
 						commandMetricsClientTimeout = true;
+						node.AddTimeout(ns);
 					}
 					else
 					{
 						exception = new AerospikeException.Connection(se);
 						isClientTimeout = false;
 						commandMetricsClientTimeout = false;
+						node.AddError(ns);
 					}
 				}
 				catch (IOException ioe)
@@ -354,6 +366,7 @@ namespace Aerospike.Client
 						exception = new AerospikeException.Timeout(policy, true);
 						isClientTimeout = true;
 						commandMetricsClientTimeout = true;
+						node.AddTimeout(ns);
 					}
 					else
 					{
@@ -362,6 +375,7 @@ namespace Aerospike.Client
 						exception = new AerospikeException.Connection(ioe);
 						isClientTimeout = false;
 						commandMetricsClientTimeout = false;
+						node.AddError(ns);
 					}
 				}
 				catch (Connection.ReadTimeout)
@@ -370,6 +384,7 @@ namespace Aerospike.Client
 					exception = new AerospikeException.Timeout(policy, true);
 					isClientTimeout = true;
 					commandMetricsClientTimeout = true;
+					node.AddTimeout(ns);
 				}
 				catch (AerospikeException.Connection ce)
 				{
@@ -377,6 +392,7 @@ namespace Aerospike.Client
 					exception = ce;
 					isClientTimeout = false;
 					commandMetricsClientTimeout = false;
+					node.AddError(ns);
 				}
 				catch (AerospikeException.Backoff be)
 				{
@@ -384,6 +400,7 @@ namespace Aerospike.Client
 					exception = be;
 					isClientTimeout = false;
 					commandMetricsClientTimeout = false;
+					node.AddError(ns);
 				}
 				catch (AerospikeException ae)
 				{
@@ -391,11 +408,13 @@ namespace Aerospike.Client
 					ae.Policy = policy;
 					ae.Iteration = iteration;
 					ae.SetInDoubt(IsWrite(), commandSentCounter);
+					node.AddError(ns);
 					commandMetricsAttempt?.TryFail(node, ae, false);
 					throw;
 				}
 				catch (Exception e)
 				{
+					node.AddError(ns);
 					commandMetricsAttempt?.TryFail(
 						node,
 						new AerospikeException(e),
@@ -478,7 +497,7 @@ namespace Aerospike.Client
 			}
 			commandMetricsStarted = true;
 
-			if (origin == CommandOrigin.Internal && !apiMetricsContext.CompatibilityOnly)
+			if (origin == CommandOrigin.Internal && !apiMetricsContext.CountOnly)
 			{
 				return;
 			}

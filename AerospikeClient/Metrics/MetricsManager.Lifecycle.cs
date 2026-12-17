@@ -271,8 +271,6 @@ namespace Aerospike.Client
 				ClearFrozenSnapshot();
 				FrozenCpuPercent = 0;
 				FrozenMemoryBytes = 0;
-				FrozenCompatibilityCpuPercent = 0;
-				FrozenCompatibilityMemoryBytes = 0;
 			}
 			if (paused)
 			{
@@ -341,7 +339,7 @@ namespace Aerospike.Client
 			{
 				if (node.Active)
 				{
-					CaptureNodeCompatibility(cluster, node, true);
+					node.DetachMetricsAndCapture(_ => true);
 				}
 			}
 			MetricsSnapshot finalSnapshot = BuildSnapshot(
@@ -350,10 +348,6 @@ namespace Aerospike.Client
 				true);
 			FrozenCpuPercent = finalSnapshot.Cluster.CpuPercent;
 			FrozenMemoryBytes = finalSnapshot.Cluster.MemoryBytes;
-			FrozenCompatibilityCpuPercent =
-				finalSnapshot.Compatibility.CpuPercent;
-			FrozenCompatibilityMemoryBytes =
-				finalSnapshot.Compatibility.MemoryBytes;
 			FreezeSnapshot(finalSnapshot);
 
 			ExportFinalAndStop(cluster, finalSnapshot);
@@ -590,7 +584,7 @@ namespace Aerospike.Client
 					target.RuntimeConfig,
 					previous.Labels,
 					previous.AppId,
-					previous.CompatibilityAppId);
+					previous.FileAppId);
 			}
 			else
 			{

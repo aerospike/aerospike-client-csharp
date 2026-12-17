@@ -77,6 +77,12 @@ namespace Aerospike.Client
 		private volatile int errorRateCount;
 		private volatile int nodeMaxErrorRate;
 		private readonly MetricsNodeGeneration metricsGeneration;
+
+		// Always-on counters. They do not depend on the metrics state, the sampler or the command origin.
+		// Dispose leaves them readable, because the departure capture reads them after Close().
+		private readonly Counter errorCounter = new();
+		private readonly Counter timeoutCounter = new();
+		private readonly Counter keyBusyCounter = new();
 		protected internal int peersGeneration = -1;
 		protected internal int partitionGeneration = -1;
 		protected internal int rebalanceGeneration = -1;
@@ -1792,9 +1798,7 @@ namespace Aerospike.Client
 
 		public void AddError(string ns)
 		{
-			metricsGeneration.Store.AddCompatibilityError(
-				metricsGeneration,
-				ns);
+			errorCounter.Increment(ns);
 		}
 
 		/// <summary>
@@ -1803,9 +1807,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddTimeout(string ns)
 		{
-			metricsGeneration.Store.AddCompatibilityTimeout(
-				metricsGeneration,
-				ns);
+			timeoutCounter.Increment(ns);
 		}
 
 		/// <summary>
@@ -1813,9 +1815,27 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddKeyBusy(string ns)
 		{
-			metricsGeneration.Store.AddCompatibilityKeyBusy(
-				metricsGeneration,
-				ns);
+			keyBusyCounter.Increment(ns);
+		}
+
+		/// <summary>
+		/// Return the always-on error, timeout and key busy counts of every namespace that has one.
+		/// </summary>
+		internal IReadOnlyDictionary<string, MetricsNamespaceFile> GetFileNamespaces()
+		{
+			HashSet<string> names = new(errorCounter.GetNamespaces(), StringComparer.Ordinal);
+			names.UnionWith(timeoutCounter.GetNamespaces());
+			names.UnionWith(keyBusyCounter.GetNamespaces());
+			Dictionary<string, MetricsNamespaceFile> counts = new(StringComparer.Ordinal);
+
+			foreach (string ns in names)
+			{
+				counts[ns] = new MetricsNamespaceFile(
+					errorCounter.GetCountByNS(ns),
+					timeoutCounter.GetCountByNS(ns),
+					keyBusyCounter.GetCountByNS(ns));
+			}
+			return counts;
 		}
 
 		/// <summary>
@@ -1841,8 +1861,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetErrorCount()
 		{
-			return metricsGeneration.Store.GetCompatibilityError(
-				metricsGeneration);
+			return errorCounter.GetTotal();
 		}
 
 		/// <summary>
@@ -1850,8 +1869,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetTimeoutCount()
 		{
-			return metricsGeneration.Store.GetCompatibilityTimeout(
-				metricsGeneration);
+			return timeoutCounter.GetTotal();
 		}
 
 		/// <summary>
@@ -1860,9 +1878,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetTimeoutCountbyNS(string ns)
 		{
-			return metricsGeneration.Store.GetCompatibilityTimeout(
-				metricsGeneration,
-				ns);
+			return timeoutCounter.GetCountByNS(ns);
 		}
 
 		/// <summary>
@@ -1870,9 +1886,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetErrorCountByNS(string ns)
 		{
-			return metricsGeneration.Store.GetCompatibilityError(
-				metricsGeneration,
-				ns);
+			return errorCounter.GetCountByNS(ns);
 		}
 
 		/// <summary>
@@ -1920,8 +1934,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetKeyBusyCount()
 		{
-			return metricsGeneration.Store.GetCompatibilityKeyBusy(
-				metricsGeneration);
+			return keyBusyCounter.GetTotal();
 		}
 
 		/// <summary>
@@ -1929,9 +1942,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetKeyBusyCountByNS(string ns)
 		{
-			return metricsGeneration.Store.GetCompatibilityKeyBusy(
-				metricsGeneration,
-				ns);
+			return keyBusyCounter.GetCountByNS(ns);
 		}
 
 		/// <summary>
@@ -2222,7 +2233,6 @@ namespace Aerospike.Client
 			{
 				if (disposing)
 				{
-					metricsGeneration.InvalidatePublicReads();
 					NodeMetricsSlot slot =
 						Interlocked.Exchange(ref metricsSlot, null);
 					metricsEnabled = false;

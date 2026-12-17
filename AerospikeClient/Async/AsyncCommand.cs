@@ -161,7 +161,7 @@ namespace Aerospike.Client
 		{
 			apiMetricsContext = context;
 
-			if (commandMetricsStarted && context.CompatibilityOnly)
+			if (commandMetricsStarted && context.CountOnly)
 			{
 				commandMetrics = default;
 				commandMetricsStarted = false;
@@ -361,21 +361,25 @@ namespace Aerospike.Client
 			{
 				RecordOpeningTransportFailure();
 				ErrorCount++;
+				node?.AddError(ns);
 				ConnectionFailed(aec);
 			}
 			catch (AerospikeException.Backoff aeb)
 			{
 				ErrorCount++;
+				node?.AddError(ns);
 				Backoff(aeb);
 			}
 			catch (AerospikeException ae)
 			{
 				ErrorCount++;
+				node?.AddError(ns);
 				FailOnApplicationError(ae);
 			}
 			catch (SocketException se)
 			{
 				ErrorCount++;
+				node?.AddError(ns);
 				OnSocketError(se.SocketErrorCode);
 			}
 			catch (IOException ioe)
@@ -383,12 +387,14 @@ namespace Aerospike.Client
 				// IO errors are considered temporary anomalies.  Retry.
 				RecordOpeningTransportFailure();
 				ErrorCount++;
+				node?.AddError(ns);
 				ConnectionFailed(new AerospikeException.Connection(ioe));
 			}
 			catch (Exception e)
 			{
 				RecordOpeningTransportFailure();
 				ErrorCount++;
+				node?.AddError(ns);
 				FailOnApplicationError(new AerospikeException(e));
 			}
 		}
@@ -647,6 +653,7 @@ namespace Aerospike.Client
 
 				if (e is AerospikeException.Connection ac)
 				{
+					node?.AddError(ns);
 					ConnectionFailed(ac);
 					return;
 				}
@@ -655,18 +662,23 @@ namespace Aerospike.Client
 				{
 					if (ae.Result == ResultCode.TIMEOUT)
 					{
+						node?.AddTimeout(ns);
 						RetryServerError(new AerospikeException.Timeout(policy, false));
 					}
 					else if (ae.Result == ResultCode.DEVICE_OVERLOAD)
 					{
+						node?.AddError(ns);
 						RetryServerError(ae);
 					}
 					else if (ae.Result == ResultCode.KEY_BUSY)
 					{
+						node?.AddError(ns);
+						node?.AddKeyBusy(ns);
 						RetryServerError(ae);
 					}
 					else
 					{
+						node?.AddError(ns);
 						FailOnApplicationError(ae);
 					}
 					return;
@@ -681,6 +693,7 @@ namespace Aerospike.Client
 				if (e is IOException ioe)
 				{
 					// IO errors are considered temporary anomalies.  Retry.
+					node?.AddError(ns);
 					ConnectionFailed(new AerospikeException.Connection(ioe));
 					return;
 				}
@@ -689,11 +702,13 @@ namespace Aerospike.Client
 				{
 					// This exception occurs because socket is being used after timeout thread closes socket.
 					// Retry when this happens.
+					node?.AddError(ns);
 					ConnectionFailed(new AerospikeException(ode));
 					return;
 				}
 
 				// Fail without retry on unknown errors.
+				node?.AddError(ns);
 				FailOnApplicationError(new AerospikeException(e));
 			}
 			catch (Exception e2)
@@ -728,10 +743,12 @@ namespace Aerospike.Client
 			if (se == SocketError.TimedOut)
 			{
 				ae = new AerospikeException.Timeout(policy, true);
+				node?.AddTimeout(ns);
 			}
 			else
 			{
 				ae = new AerospikeException.Connection("Socket error: " + se);
+				node?.AddError(ns);
 			}
 			ConnectionFailed(ae);
 		}
@@ -1023,6 +1040,7 @@ namespace Aerospike.Client
 						node.CloseAsyncConnOnError(conn);
 					}
 
+					node?.AddTimeout(ns);
 					commandMetricsAttempt?.TryFail(
 						node,
 						new AerospikeException.Timeout(policy, true),
@@ -1082,6 +1100,7 @@ namespace Aerospike.Client
 						node.CloseAsyncConnOnError(conn);
 					}
 
+					node?.AddTimeout(ns);
 					commandMetricsAttempt?.TryFail(
 						node,
 						new AerospikeException.Timeout(policy, true),
@@ -1334,7 +1353,7 @@ namespace Aerospike.Client
 			}
 			commandMetricsStarted = true;
 
-			if (origin == CommandOrigin.Internal && !apiMetricsContext.CompatibilityOnly)
+			if (origin == CommandOrigin.Internal && !apiMetricsContext.CountOnly)
 			{
 				return;
 			}

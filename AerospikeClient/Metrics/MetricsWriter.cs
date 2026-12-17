@@ -130,7 +130,7 @@ namespace Aerospike.Client
 				ThrowIfDisposed();
 				if (enabled)
 				{
-					WriteCluster(cluster.GetMetricsSnapshot());
+					WriteCluster(cluster.GetMetricsSnapshot(), false);
 				}
 			}
 		}
@@ -145,29 +145,16 @@ namespace Aerospike.Client
 				ThrowIfDisposed();
 				if (enabled)
 				{
-					MetricsSnapshot snapshot =
-						listenerCluster?.GetMetricsSnapshot();
-					NodeMetricsSnapshot nodeSnapshot = snapshot?.Nodes
+					NodeMetricsSnapshot nodeSnapshot = listenerCluster
+						?.GetMetricsSnapshot()
+						.FileNodes
 						.FirstOrDefault(current => current.Name == node.Name);
-					MetricsNodeCompatibilitySnapshot compatibility =
-						snapshot?.Compatibility.Nodes.FirstOrDefault(
-							current => current.Name == node.Name);
-					nodeSnapshot ??= compatibility == null
-						? null
-						: new NodeMetricsSnapshot(
-							compatibility.Name,
-							compatibility.Address,
-							compatibility.Port,
-							0,
-							ConnectionMetricsSnapshot.Empty,
-							NodeLatencyMetricsSnapshot.Empty,
-							Array.Empty<NamespaceMetricsSnapshot>());
 
 					if (nodeSnapshot != null)
 					{
 						sb.Append(DateTime.Now.ToString(timestampFormat));
 						sb.Append(" node");
-						WriteNode(nodeSnapshot, compatibility);
+						WriteNode(nodeSnapshot);
 						WriteLine();
 					}
 				}
@@ -188,7 +175,7 @@ namespace Aerospike.Client
 						enabled = false;
 						if (writer.BaseStream.CanWrite)
 						{
-							WriteCluster(cluster.GetMetricsSnapshot());
+							WriteCluster(cluster.GetMetricsSnapshot(), false);
 						}
 					}
 					catch (Exception e)
@@ -239,7 +226,7 @@ namespace Aerospike.Client
 						Open();
 						enabled = true;
 					}
-					WriteCluster(snapshot);
+					WriteCluster(snapshot, true);
 				}
 				catch
 				{
@@ -315,10 +302,9 @@ namespace Aerospike.Client
 			WriteLine();
 		}
 
-		private void WriteCluster(MetricsSnapshot snapshot)
+		private void WriteCluster(MetricsSnapshot snapshot, bool writeDeparted)
 		{
-			MetricsCompatibilitySnapshot compatibility =
-				snapshot.Compatibility;
+			MetricsFileFields file = snapshot.File;
 
 			sb.Append(DateTime.Now.ToString(timestampFormat));
 			sb.Append(" cluster[");
@@ -326,81 +312,52 @@ namespace Aerospike.Client
 			sb.Append(",c#,");
 			sb.Append(snapshot.ClientVersion);
 			sb.Append(',');
-			sb.Append(compatibility.AppId);
+			sb.Append(file.AppId);
 			sb.Append(',');
 			WriteLabels(snapshot.Labels);
 			sb.Append(',');
-			sb.Append((int)compatibility.CpuPercent);
+			sb.Append((int)file.CpuPercent);
 			sb.Append(',');
-			sb.Append(compatibility.MemoryBytes);
+			sb.Append(file.MemoryBytes);
 			sb.Append(',');
-			sb.Append(compatibility.RecoverQueueSize);
+			sb.Append(snapshot.Cluster.RecoverQueueSize);
 			sb.Append(',');
-			sb.Append(compatibility.InvalidNodeCount);
+			sb.Append(file.InvalidNodeCount);
 			sb.Append(',');
-			sb.Append(compatibility.CommandCount);
+			sb.Append(file.CommandCount);
 			sb.Append(',');
-			sb.Append(compatibility.RetryCount);
+			sb.Append(file.RetryCount);
 			sb.Append(',');
-			sb.Append(compatibility.DelayQueueTimeoutCount);
+			sb.Append(file.DelayQueueTimeoutCount);
 			sb.Append(',');
-			sb.Append(compatibility.AsyncThreadsInUse);
+			sb.Append(file.AsyncThreadsInUse);
 			sb.Append(',');
-			sb.Append(compatibility.AsyncCompletionPortsInUse);
+			sb.Append(file.AsyncCompletionPortsInUse);
 			sb.Append(",[");
 
-			Dictionary<string, NodeMetricsSnapshot> activeNodes =
-				snapshot.Nodes.ToDictionary(
-					node => node.Name,
-					StringComparer.Ordinal);
-
-			for (int i = 0; i < compatibility.Nodes.Count; i++)
+			for (int i = 0; i < snapshot.FileNodes.Count; i++)
 			{
 				if (i > 0)
 				{
 					sb.Append(',');
 				}
-				MetricsNodeCompatibilitySnapshot nodeCompatibility =
-					compatibility.Nodes[i];
-				activeNodes.TryGetValue(
-					nodeCompatibility.Name,
-					out NodeMetricsSnapshot node);
-				node ??= CompatibilityNode(nodeCompatibility);
-				WriteNode(node, nodeCompatibility);
+				WriteNode(snapshot.FileNodes[i]);
 			}
 			sb.Append(']');
 			WriteLine();
 
-			Dictionary<string, NodeMetricsSnapshot> departedNodes =
-				snapshot.NodesDeparted.ToDictionary(
-					node => node.Name,
-					StringComparer.Ordinal);
+			if (!writeDeparted)
+			{
+				return;
+			}
 
-			foreach (MetricsNodeCompatibilitySnapshot nodeCompatibility in
-				compatibility.NodesDeparted)
+			foreach (NodeMetricsSnapshot departed in snapshot.NodesDeparted)
 			{
 				sb.Append(DateTime.Now.ToString(timestampFormat));
 				sb.Append(" node");
-				departedNodes.TryGetValue(
-					nodeCompatibility.Name,
-					out NodeMetricsSnapshot departed);
-				departed ??= CompatibilityNode(nodeCompatibility);
-				WriteNode(departed, nodeCompatibility);
+				WriteNode(departed);
 				WriteLine();
 			}
-		}
-
-		private static NodeMetricsSnapshot CompatibilityNode(
-			MetricsNodeCompatibilitySnapshot compatibility)
-		{
-			return new NodeMetricsSnapshot(
-				compatibility.Name,
-				compatibility.Address,
-				compatibility.Port,
-				0,
-				ConnectionMetricsSnapshot.Empty,
-				NodeLatencyMetricsSnapshot.Empty,
-				Array.Empty<NamespaceMetricsSnapshot>());
 		}
 
 		private void WriteLabels(IReadOnlyDictionary<string, string> labels)
@@ -424,9 +381,7 @@ namespace Aerospike.Client
 			sb.Append(']');
 		}
 
-		private void WriteNode(
-			NodeMetricsSnapshot node,
-			MetricsNodeCompatibilitySnapshot compatibility)
+		private void WriteNode(NodeMetricsSnapshot node)
 		{
 			sb.Append('[');
 			sb.Append(node.Name);
@@ -435,64 +390,122 @@ namespace Aerospike.Client
 			sb.Append(',');
 			sb.Append(node.Port);
 			sb.Append(',');
-			WriteConn(
-				compatibility?.SyncConnections ??
-					new ConnectionStats(0, 0, 0, 0));
+			WriteConn(node.FileSyncConnections);
 			sb.Append(',');
-			WriteConn(
-				compatibility?.AsyncConnections ??
-					new ConnectionStats(0, 0, 0, 0));
+			WriteConn(node.FileAsyncConnections);
 			sb.Append(",[");
 
-			if (compatibility?.Namespaces.Count > 0)
+			List<NamespaceMetricsSnapshot> rows = node.Namespaces
+				.Where(ns => HasLatency(ns.Latency))
+				.OrderBy(ns => ns.Name, StringComparer.Ordinal)
+				.ToList();
+
+			// The node connection latency sits on the empty-name row.
+			if (node.Latency.Connection.Any(count => count != 0) &&
+				!rows.Any(ns => ns.Name.Length == 0))
 			{
-				foreach (MetricsNamespaceCompatibilitySnapshot ns in
-					compatibility.Namespaces)
-				{
-					WriteNamespace(ns);
-				}
+				node.FileNamespaces.TryGetValue(
+					string.Empty,
+					out MetricsNamespaceFile file);
+				// The info bytes of every tend are on the empty-name namespace, which has no
+				// data latency. The released file wrote them on this row.
+				NamespaceMetricsSnapshot empty = node.Namespaces.FirstOrDefault(
+					ns => ns.Name.Length == 0);
+				rows.Insert(
+					0,
+					new NamespaceMetricsSnapshot(
+						string.Empty,
+						0,
+						0,
+						0,
+						0,
+						0,
+						0,
+						empty?.BytesIn ?? 0,
+						empty?.BytesOut ?? 0,
+						null,
+						file.Errors,
+						file.Timeouts,
+						file.KeyBusy));
+			}
+
+			foreach (NamespaceMetricsSnapshot ns in rows)
+			{
+				WriteNamespace(node, ns);
+			}
+			if (rows.Count > 0)
+			{
 				sb.Remove(sb.Length - 2, 2);
 			}
 			sb.Append("]]");
 			sb.Append("]]");
 		}
 
-		private void WriteNamespace(MetricsNamespaceCompatibilitySnapshot ns)
+		private static bool HasLatency(NamespaceLatencyMetricsSnapshot latency)
+		{
+			return latency.Read.Any(count => count != 0) ||
+				latency.Write.Any(count => count != 0) ||
+				latency.Batch.Any(count => count != 0) ||
+				latency.Query.Any(count => count != 0);
+		}
+
+		private void WriteNamespace(NodeMetricsSnapshot node, NamespaceMetricsSnapshot ns)
 		{
 			sb.Append(ns.Name);
 			sb.Append(',');
-			sb.Append(ns.Errors);
+			// errors, timeouts and keyBusy come from the always-on Node counters
+			// (NamespaceMetricsSnapshot.File*), not from the sampled snapshot series. The
+			// released file shows these values with any sampler. The C writer differs: it
+			// writes the sampled series (as_metrics_writer.c:366-376).
+			sb.Append(ns.FileErrors);
 			sb.Append(',');
-			sb.Append(ns.Timeouts);
+			sb.Append(ns.FileTimeouts);
 			sb.Append(',');
-			sb.Append(ns.KeyBusy);
+			sb.Append(ns.FileKeyBusy);
 			sb.Append(',');
 			sb.Append(ns.BytesIn);
 			sb.Append(',');
 			sb.Append(ns.BytesOut);
 			sb.Append(",[");
 
-			for (int i = 0; i < ns.Latency.Count; i++)
+			for (int i = 0; i < Latency.GetMax(); i++)
 			{
 				if (i > 0)
 				{
 					sb.Append(',');
 				}
-				sb.Append(LatencyTypeToString((LatencyType)i));
+				LatencyType type = (LatencyType)i;
+				sb.Append(LatencyTypeToString(type));
 				sb.Append('[');
-				IReadOnlyList<long> buckets = ns.Latency[i];
-
-				for (int j = 0; j < buckets.Count; j++)
+				WriteBuckets(type switch
 				{
-					if (j > 0)
-					{
-						sb.Append(',');
-					}
-					sb.Append(buckets[j]);
-				}
+					LatencyType.CONN => ns.Name.Length == 0
+						? node.Latency.Connection
+						: null,
+					LatencyType.READ => ns.Latency.Read,
+					LatencyType.WRITE => ns.Latency.Write,
+					LatencyType.BATCH => ns.Latency.Batch,
+					_ => ns.Latency.Query
+				});
 				sb.Append(']');
 			}
 			sb.Append("]],[");
+		}
+
+		private void WriteBuckets(IReadOnlyList<long> buckets)
+		{
+			int count = buckets == null || buckets.Count == 0
+				? latencyColumns
+				: buckets.Count;
+
+			for (int j = 0; j < count; j++)
+			{
+				if (j > 0)
+				{
+					sb.Append(',');
+				}
+				sb.Append(buckets == null || buckets.Count == 0 ? 0 : buckets[j]);
+			}
 		}
 
 		private void WriteConn(ConnectionStats cs)

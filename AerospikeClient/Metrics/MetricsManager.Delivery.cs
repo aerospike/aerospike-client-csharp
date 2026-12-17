@@ -184,7 +184,6 @@ namespace Aerospike.Client
 			if (previousReporter == null)
 			{
 				ReporterProcessSampler.Reset();
-				CompatibilityProcessSampler.Reset();
 				nextReporter = new MetricsReporter(
 					config,
 					() => ExportCycle(cluster),
