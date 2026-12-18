@@ -15,10 +15,7 @@
  * the License.
  */
 
-using System.Collections.Concurrent;
-using System.Collections.ObjectModel;
 using System.Diagnostics;
-using static Aerospike.Client.Latency;
 
 namespace Aerospike.Client
 {

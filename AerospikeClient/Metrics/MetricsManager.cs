@@ -16,7 +16,6 @@
  */
 
 using Aerospike.Client.Config;
-using System.Collections.ObjectModel;
 
 namespace Aerospike.Client
 {

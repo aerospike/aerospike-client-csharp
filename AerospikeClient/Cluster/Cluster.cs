@@ -16,7 +16,6 @@
  */
 using Aerospike.Client.Config;
 using System.Collections.Concurrent;
-using System.Collections.ObjectModel;
 using System.Net;
 using System.Reflection;
 using System.Text;

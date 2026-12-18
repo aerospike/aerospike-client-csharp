@@ -3902,6 +3902,7 @@ namespace Aerospike.Test
 			Node first = cluster.Nodes[0];
 			string name = first.Name;
 			RecordAttempt(BeginLateAttempt(store, "rejoin"), first, 5);
+			first.AddError("rejoin");
 
 			RemoveClusterNode(cluster, first);
 			NodeMetricsSnapshot departed = scripted.GetMetricsSnapshot()
@@ -3915,8 +3916,16 @@ namespace Aerospike.Test
 				scripted.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == name),
 				"An active node of the same name hides the departed line.");
 			RecordAttempt(BeginLateAttempt(store, "rejoin"), second, 11);
+			second.AddError("rejoin");
+			second.AddError("rejoin");
 
 			Assert.AreEqual(16L, MetricsTestState.ReadNodes(store)[name].Namespaces.Single(row => row.Name == "rejoin").BytesIn);
+
+			// Plan 14.2 item 17: the file row shows restarted errors (the new Node object) and
+			// continued bytes (the store).
+			NodeMetricsSnapshot row = scripted.GetMetricsSnapshot().FileNodes.Single(item => item.Name == name);
+			Assert.AreEqual(2L, row.FileNamespaces["rejoin"].Errors);
+			Assert.AreEqual(16L, FindNamespace(row, "rejoin").BytesIn);
 		}
 
 		[TestMethod]
@@ -4265,7 +4274,7 @@ namespace Aerospike.Test
 			Node node = cluster.Nodes[0];
 			cluster.StartConnectionMetrics(node).Fail(ConnectionFailurePhase.Open);
 			// One pooled connection: Close() closes it and counts it.
-			node.PutConnection(node.GetConnection(1_000, 0, SuiteHelpers.ns));
+			node.PutConnection(node.GetConnection(1_000, 0));
 			node.AddError(SuiteHelpers.ns);
 			Assert.IsTrue(node.Active);
 

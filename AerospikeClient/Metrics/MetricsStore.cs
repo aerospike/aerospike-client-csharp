@@ -447,17 +447,8 @@ namespace Aerospike.Client
 			return true;
 		}
 
-		internal void CompleteConnection(Node node, string ns, long startTimestamp)
-		{
-			if (!Frozen)
-			{
-				CompleteConnectionAdmitted(node, ns, startTimestamp, config);
-			}
-		}
-
 		internal void CompleteConnectionAdmitted(
 			Node node,
-			string ns,
 			long startTimestamp,
 			MetricsSettings runtimeConfig)
 		{

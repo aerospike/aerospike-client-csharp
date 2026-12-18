@@ -1235,14 +1235,6 @@ namespace Aerospike.Client
 		/// <exception cref="AerospikeException">if a connection could not be provided</exception>
 		public Connection GetConnection(int timeoutMillis, int timeoutDelay)
 		{
-			return GetConnection(timeoutMillis, timeoutDelay, null);
-		}
-
-		internal Connection GetConnection(
-			int timeoutMillis,
-			int timeoutDelay,
-			string ns)
-		{
 			uint max = (uint)cluster.connPoolsPerNode;
 			uint initialIndex;
 			bool backward;
@@ -1339,11 +1331,6 @@ namespace Aerospike.Client
 		/// <see cref="PutConnection"/>. Used after a stale pooled connection is discarded.
 		/// </summary>
 		public Connection GetNewConnection(int timeoutMillis, int timeoutDelay)
-		{
-			return GetNewConnection(timeoutMillis, timeoutDelay, null);
-		}
-
-		internal Connection GetNewConnection(int timeoutMillis, int timeoutDelay, string ns)
 		{
 			foreach (Pool<Connection> pool in connectionPools)
 			{

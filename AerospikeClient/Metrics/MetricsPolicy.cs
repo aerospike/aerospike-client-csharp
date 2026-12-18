@@ -159,7 +159,10 @@ namespace Aerospike.Client
 		/// registered exporters select <see cref="MetricsExporterMode.Custom"/>, also when a legacy
 		/// listener is set (the listener keeps its own channel); an explicit legacy listener without
 		/// exporters selects <see cref="MetricsExporterMode.None"/>; and the legacy programmatic
-		/// default selects <see cref="MetricsExporterMode.File"/>.
+		/// default selects <see cref="MetricsExporterMode.File"/>. When the mode is null and
+		/// exporters are registered, the built-in file writer also runs, but only when
+		/// <see cref="ReportDir"/> is set explicitly (YAML key, SetReportDir, or a value other than
+		/// the default).
 		/// </summary>
 		public MetricsExporterMode? Exporter;
 

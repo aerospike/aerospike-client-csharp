@@ -4112,6 +4112,634 @@ namespace Aerospike.Test
 			}
 		}
 
+		// Tests of the learn-metrics file for the edge-case list of Q2 (plan 14.2).
+
+		private static string NewReportDir(string tag)
+		{
+			return Path.Combine(Path.GetTempPath(), $"as-metrics-{tag}-{Guid.NewGuid():N}");
+		}
+
+		private static void DeleteReportDir(string reportDir)
+		{
+			if (Directory.Exists(reportDir))
+			{
+				Directory.Delete(reportDir, true);
+			}
+		}
+
+		/// <summary>
+		/// Read a metrics file that a writer can still have open.
+		/// </summary>
+		private static string[] ReadSharedLines(string path)
+		{
+			using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+			using StreamReader reader = new(stream);
+			return reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+		}
+
+		private static string[] SingleFileLines(string reportDir)
+		{
+			return ReadSharedLines(Directory.GetFiles(reportDir, "metrics-*.log").Single());
+		}
+
+		private static int CountLines(string[] lines, string kind)
+		{
+			return lines.Count(line => RemoveTimestamp(line).StartsWith(kind));
+		}
+
+		private static NodeMetricsSnapshot FileNode(
+			string name,
+			params NamespaceMetricsSnapshot[] rows)
+		{
+			return new NodeMetricsSnapshot(
+				name,
+				"127.0.0.1",
+				3000,
+				0,
+				ConnectionMetricsSnapshot.Empty,
+				NodeLatencyMetricsSnapshot.Empty,
+				rows,
+				new ConnectionStats(1, 2, 3, 4),
+				new ConnectionStats(5, 6, 7, 8));
+		}
+
+		private static NamespaceMetricsSnapshot FileRowWithRead(string name)
+		{
+			return new NamespaceMetricsSnapshot(
+				name,
+				0,
+				0,
+				0,
+				0,
+				0,
+				0,
+				12,
+				13,
+				new NamespaceLatencyMetricsSnapshot(
+					read: new LatencyHistogramSnapshot([7L, 8L, 9L]),
+					write: new LatencyHistogramSnapshot([4L, 5L, 6L]),
+					batch: new LatencyHistogramSnapshot([10L, 11L, 12L]),
+					query: new LatencyHistogramSnapshot([13L, 14L, 15L])),
+				9,
+				10,
+				11);
+		}
+
+		private static MetricsSnapshot FileSnapshot(
+			NodeMetricsSnapshot[] active,
+			NodeMetricsSnapshot[] departed)
+		{
+			return new MetricsSnapshot(
+				DateTimeOffset.UtcNow,
+				true,
+				true,
+				true,
+				"csharp",
+				"9.9.9",
+				"cluster",
+				"app",
+				new Dictionary<string, string>(),
+				MetricsLatencyUnit.Milliseconds,
+				3,
+				1,
+				new ClusterMetricsSnapshot(0, 0, 0, 5),
+				null,
+				active,
+				departed,
+				false,
+				new MetricsFileFields("app", 12.75, 34, 6, 7, 8, 9, 10, 11),
+				active);
+		}
+
+		private static MetricsPolicy FileExportPolicy(string reportDir)
+		{
+			return new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.File,
+				ReportDir = reportDir,
+				ExportInterval = TimeSpan.FromHours(1),
+				OperationalEnabled = true,
+				Sampler = MetricsSampler.FromProbability(1)
+			};
+		}
+
+		private static Key FileTestKey(string id)
+		{
+			return new Key(SuiteHelpers.ns, SuiteHelpers.set, "metrics-file-" + id);
+		}
+
+		private static void SetNodeActive(Node node, bool value)
+		{
+			FieldInfo active = typeof(Node).GetField(
+				"active",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			Assert.IsNotNull(active);
+			active.SetValue(node, value);
+		}
+
+		[TestMethod]
+		public void MetricsFileNodeWithoutRowsWritesEmptyRowList()
+		{
+			// E11: a node with no file rows has an empty row list, as at stage.
+			string[] lines = ExportFileLines(FileSnapshot(
+				[FileNode("N1")],
+				[FileNode("N2")]));
+
+			Assert.AreEqual(2, lines.Length);
+			StringAssert.EndsWith(RemoveTimestamp(lines[0]), "[N1,127.0.0.1,3000,2,1,3,4,6,5,7,8,[]]]]]");
+			Assert.AreEqual(
+				" node[N2,127.0.0.1,3000,2,1,3,4,6,5,7,8,[]]]]",
+				RemoveTimestamp(lines[1]));
+		}
+
+		[TestMethod]
+		public void MetricsFileTierZeroYamlWritesHeaderAndClusterLineWithoutNamespaceRows()
+		{
+			foreach (string metricsSwitch in new[] { "enabled: true", "enable: true" })
+			{
+				string reportDir = NewReportDir("tier0");
+				string yaml = string.Join(
+					'\n',
+					"version: 1.2.0",
+					"dynamic:",
+					"  client:",
+					"    tend_interval: 5000",
+					"  metrics:",
+					"    " + metricsSwitch,
+					"    exporter: file",
+					$"    report_dir: \"{reportDir}\"",
+					"    export_interval: 1h",
+					"    extended:",
+					"      operational:",
+					"        enabled: false");
+
+				try
+				{
+					using ConfigClientScope scope = ConfigClientScope.Create(yaml);
+					Assert.IsTrue(scope.Client.Cluster.MetricsEnabled, metricsSwitch);
+					Key key = FileTestKey("tier0");
+					scope.Client.Put(null, key, new Bin("b", "v"));
+					scope.Client.Delete(null, key);
+
+					// Switching metrics off in the file makes the final write.
+					scope.RewriteYaml(DisabledYaml);
+
+					string[] lines = SingleFileLines(reportDir);
+					Assert.AreEqual(2, lines.Length, metricsSwitch);
+					StringAssert.StartsWith(RemoveTimestamp(lines[0]), " header(2) ");
+					System.Text.RegularExpressions.Match cluster =
+						System.Text.RegularExpressions.Regex.Match(
+							RemoveTimestamp(lines[1]),
+							@"^ cluster\[[^,]*,c#,[^,]*,[^,]*,[^,]*,\d+,\d+,\d+,(?<invalid>\d+),(?<command>\d+),(?<retry>\d+),(?<delay>\d+),\d+,\d+,\[");
+					Assert.IsTrue(cluster.Success, lines[1]);
+					Assert.AreEqual(
+						scope.Client.Cluster.InvalidNodeCount,
+						int.Parse(cluster.Groups["invalid"].Value),
+						metricsSwitch);
+
+					// E6: commandCount stays 0 when operational is off.
+					Assert.AreEqual("0", cluster.Groups["command"].Value, metricsSwitch);
+					Assert.AreEqual(
+						0,
+						RowPattern.Matches(lines[1]).Count,
+						"No namespace rows without operational: " + metricsSwitch);
+				}
+				finally
+				{
+					DeleteReportDir(reportDir);
+				}
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileApplicationWriterDisposeClosesFileAndRejectsExport()
+		{
+			string reportDir = NewReportDir("dispose");
+
+			try
+			{
+				MetricsWriter writer = new(reportDir);
+				MetricsSnapshot snapshot = FileSnapshot([FileNode("N1")], []);
+				writer.Export(snapshot);
+				writer.Dispose();
+				writer.Dispose();
+
+				Assert.Throws<ObjectDisposedException>(() => writer.Export(snapshot));
+				string path = Directory.GetFiles(reportDir, "metrics-*.log").Single();
+				Assert.AreEqual(2, File.ReadAllLines(path).Length);
+
+				// The file is closed: an exclusive open succeeds.
+				using FileStream exclusive = new(path, FileMode.Open, FileAccess.Read, FileShare.None);
+				Assert.IsTrue(exclusive.Length > 0);
+			}
+			finally
+			{
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileSameWriterAsListenerAndExporterIsRejected()
+		{
+			// The plan expected one write per channel. The released validation already rejects
+			// this setup, so the case can not occur (finding of 14.2 item 4).
+			string reportDir = NewReportDir("same-writer");
+			using ConfigClientScope scope = CreateDepartureScope();
+
+			try
+			{
+				using MetricsWriter writer = new(reportDir);
+				MetricsPolicy policy = new()
+				{
+					Listener = writer,
+					Exporter = MetricsExporterMode.Custom,
+					ExportInterval = TimeSpan.FromHours(1)
+				};
+				policy.AddExporter(writer);
+
+				AerospikeException e = Assert.Throws<AerospikeException>(
+					() => scope.Client.EnableMetrics(policy));
+
+				Assert.AreEqual(ResultCode.PARAMETER_ERROR, e.Result);
+				Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+			}
+			finally
+			{
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileListenerAndExporterWritersEachWriteTheirChannel()
+		{
+			string listenerDir = NewReportDir("listener");
+			string exporterDir = NewReportDir("exporter");
+			using ConfigClientScope scope = CreateDepartureScope();
+
+			try
+			{
+				using MetricsWriter listenerWriter = new(listenerDir);
+				using MetricsWriter exporterWriter = new(exporterDir);
+				MetricsPolicy policy = new()
+				{
+					Listener = listenerWriter,
+					Exporter = MetricsExporterMode.Custom,
+					ExportInterval = TimeSpan.FromHours(1)
+				};
+				policy.AddExporter(exporterWriter);
+				scope.Client.EnableMetrics(policy);
+				Cluster cluster = scope.Client.Cluster;
+				Node node = cluster.Nodes[0];
+				string name = node.Name;
+
+				RemoveNode(cluster, node);
+				new CycleDriver(GetMetricsManager(cluster)).Run(2);
+				scope.Client.DisableMetrics();
+
+				// Listener channel: one node line from OnNodeClose and the final cluster line.
+				string[] listenerLines = SingleFileLines(listenerDir);
+				Assert.AreEqual(1, CountLines(listenerLines, " node[" + name + ","));
+				Assert.AreEqual(1, CountLines(listenerLines, " cluster["));
+
+				// Exporter channel: one departed line, and a cluster line for each export.
+				string[] exporterLines = SingleFileLines(exporterDir);
+				Assert.AreEqual(1, CountLines(exporterLines, " node[" + name + ","));
+				Assert.AreEqual(3, CountLines(exporterLines, " cluster["));
+			}
+			finally
+			{
+				DeleteReportDir(listenerDir);
+				DeleteReportDir(exporterDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileListenerOnlyNodeCloseWritesOneNodeLine()
+		{
+			string reportDir = NewReportDir("listener-only");
+			using ConfigClientScope scope = CreateDepartureScope();
+
+			try
+			{
+				using MetricsWriter writer = new(reportDir);
+				scope.Client.EnableMetrics(new MetricsPolicy
+				{
+					Listener = writer,
+					Exporter = MetricsExporterMode.None,
+					ExportInterval = TimeSpan.FromHours(1)
+				});
+				Cluster cluster = scope.Client.Cluster;
+				Node node = cluster.Nodes[0];
+				string name = node.Name;
+
+				RemoveNode(cluster, node);
+
+				// The tend thread calls OnSnapshot for each metrics interval.
+				writer.OnSnapshot(cluster);
+				writer.OnSnapshot(cluster);
+
+				string[] lines = SingleFileLines(reportDir);
+				Assert.AreEqual(1, CountLines(lines, " node[" + name + ","));
+				Assert.AreEqual(2, CountLines(lines, " cluster["));
+				Assert.AreEqual(
+					1,
+					scope.Client.GetMetricsSnapshot().NodesDeparted.Count(item => item.Name == name),
+					"The departed entry stays for exporters; the listener writes no departed line.");
+
+				scope.Client.DisableMetrics();
+				lines = SingleFileLines(reportDir);
+				Assert.AreEqual(1, CountLines(lines, " node[" + name + ","));
+				Assert.AreEqual(3, CountLines(lines, " cluster["));
+			}
+			finally
+			{
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileFinalWriteAtDisableIsOneClusterLineAndLateCallLeavesFileUnchanged()
+		{
+			string reportDir = NewReportDir("final-disable");
+			Key key = FileTestKey("final-disable");
+
+			try
+			{
+				client.EnableMetrics(FileExportPolicy(reportDir));
+				client.Put(null, key, new Bin("b", "v"));
+				client.DisableMetrics();
+
+				string[] afterDisable = SingleFileLines(reportDir);
+				Assert.AreEqual(2, afterDisable.Length);
+				Assert.AreEqual(1, CountLines(afterDisable, " header(2) "));
+				Assert.AreEqual(1, CountLines(afterDisable, " cluster["));
+
+				// A call that completes after the disable does not write to the file.
+				client.Put(null, key, new Bin("b", "w"));
+				CollectionAssert.AreEqual(afterDisable, SingleFileLines(reportDir));
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileFinalWriteAtCloseWritesDepartedLine()
+		{
+			string reportDir = NewReportDir("final-close");
+			using ConfigClientScope scope = CreateDepartureScope();
+
+			try
+			{
+				scope.Client.EnableMetrics(FileExportPolicy(reportDir));
+				Cluster cluster = scope.Client.Cluster;
+				Node node = cluster.Nodes[0];
+				string name = node.Name;
+				RemoveNode(cluster, node);
+
+				scope.Client.Close();
+
+				string[] lines = SingleFileLines(reportDir);
+				Assert.AreEqual(3, lines.Length);
+				Assert.AreEqual(1, CountLines(lines, " header(2) "));
+				Assert.AreEqual(1, CountLines(lines, " cluster["));
+				Assert.AreEqual(1, CountLines(lines, " node[" + name + ","));
+			}
+			finally
+			{
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileReenableOpensNewFileWithOwnHeader()
+		{
+			// Rule: a header is written only when a new file opens. A disable closes the file,
+			// and the next enable opens a new file.
+			string reportDir = NewReportDir("reenable");
+			Key key = FileTestKey("reenable");
+
+			try
+			{
+				for (int round = 0; round < 2; round++)
+				{
+					client.EnableMetrics(FileExportPolicy(reportDir));
+					client.Put(null, key, new Bin("b", "v"));
+					client.DisableMetrics();
+				}
+
+				string[] files = Directory.GetFiles(reportDir, "metrics-*.log");
+				Assert.AreEqual(2, files.Length);
+
+				foreach (string file in files)
+				{
+					string[] lines = ReadSharedLines(file);
+					Assert.AreEqual(2, lines.Length);
+					Assert.AreEqual(1, CountLines(lines, " header(2) "));
+					Assert.AreEqual(1, CountLines(lines, " cluster["));
+				}
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileReshapeWhileOpenWritesNewHeaderBeforeNewWidthLines()
+		{
+			string reportDir = NewReportDir("reshape");
+			Key key = FileTestKey("reshape");
+
+			try
+			{
+				using MetricsWriter writer = new(reportDir);
+				MetricsPolicy first = FileExportPolicy(reportDir);
+				first.Exporter = MetricsExporterMode.None;
+				first.LatencyColumns = 3;
+				client.EnableMetrics(first);
+				client.Put(null, key, new Bin("b", "v"));
+				MetricsSnapshot before = client.GetMetricsSnapshot();
+				writer.Export(before);
+
+				MetricsPolicy second = FileExportPolicy(reportDir);
+				second.Exporter = MetricsExporterMode.None;
+				second.LatencyColumns = 5;
+				client.EnableMetrics(second);
+				client.Put(null, key, new Bin("b", "w"));
+				MetricsSnapshot after = client.GetMetricsSnapshot();
+				writer.Export(after);
+
+				string[] files = Directory.GetFiles(reportDir, "metrics-*.log");
+				Assert.AreEqual(2, files.Length);
+				HashSet<int> widths = new();
+
+				foreach (string file in files)
+				{
+					string[] lines = ReadSharedLines(file);
+					int columns = int.Parse(
+						System.Text.RegularExpressions.Regex.Match(lines[0], @"latency\((\d+),").Groups[1].Value);
+					widths.Add(columns);
+
+					foreach (string line in lines.Skip(1))
+					{
+						System.Text.RegularExpressions.MatchCollection buckets =
+							System.Text.RegularExpressions.Regex.Matches(
+								line,
+								@"(?:conn|write|read|batch|query)\[([\d,]*)\]");
+						Assert.IsTrue(buckets.Count > 0);
+
+						foreach (System.Text.RegularExpressions.Match bucket in buckets)
+						{
+							Assert.AreEqual(columns, bucket.Groups[1].Value.Split(',').Length, line);
+						}
+					}
+				}
+				CollectionAssert.AreEquivalent(new[] { 3, 5 }, widths.ToArray());
+
+				// The reshape resets histograms only. The byte counters continue.
+				long bytesBefore = SumBytesIn(before);
+				Assert.IsTrue(bytesBefore > 0);
+				Assert.IsTrue(SumBytesIn(after) >= bytesBefore);
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		private static long SumBytesIn(MetricsSnapshot snapshot)
+		{
+			return snapshot.FileNodes
+				.SelectMany(node => node.Namespaces)
+				.Where(row => row.Name == SuiteHelpers.ns)
+				.Sum(row => row.BytesIn);
+		}
+
+		[TestMethod]
+		public void MetricsFileRotatesAtReportSizeLimit()
+		{
+			string reportDir = NewReportDir("rotate");
+			const long limit = 1_000_000;
+
+			try
+			{
+				Directory.CreateDirectory(reportDir);
+				NamespaceMetricsSnapshot[] rows = Enumerable.Range(0, 30)
+					.Select(index => FileRowWithRead("ns" + index))
+					.ToArray();
+				MetricsSnapshot snapshot = FileSnapshot([FileNode("N1", rows)], []);
+				using (MetricsWriter writer = new(reportDir, limit))
+				{
+					for (int i = 0;
+						i < 5_000 && Directory.GetFiles(reportDir, "metrics-*.log").Length < 2;
+						i++)
+					{
+						writer.Export(snapshot);
+					}
+				}
+
+				string[] files = Directory.GetFiles(reportDir, "metrics-*.log");
+				Assert.AreEqual(2, files.Length);
+
+				foreach (string file in files)
+				{
+					StringAssert.StartsWith(
+						RemoveTimestamp(ReadSharedLines(file)[0]),
+						" header(2) ");
+				}
+
+				// The full file is at or above the limit. The new file has only the header.
+				Assert.AreEqual(1, files.Count(file => new FileInfo(file).Length >= limit));
+				Assert.AreEqual(1, files.Count(file => new FileInfo(file).Length < limit));
+			}
+			finally
+			{
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileMicrosecondUnitWritesBucketsInThatUnitUnderTheSameHeader()
+		{
+			// Rule: the file has no unit field. The header is the same for every unit, and the
+			// buckets use the unit of the policy.
+			string reportDir = NewReportDir("microseconds");
+			Key key = FileTestKey("microseconds");
+
+			try
+			{
+				MetricsPolicy policy = FileExportPolicy(reportDir);
+				policy.Exporter = MetricsExporterMode.None;
+				policy.LatencyUnit = MetricsLatencyUnit.Microseconds;
+				client.EnableMetrics(policy);
+				client.Put(null, key, new Bin("b", "v"));
+				MetricsSnapshot snapshot = client.GetMetricsSnapshot();
+
+				using (MetricsWriter writer = new(reportDir))
+				{
+					writer.Export(snapshot);
+				}
+				string[] lines = SingleFileLines(reportDir);
+				Assert.AreEqual(2, lines.Length);
+				StringAssert.EndsWith(
+					RemoveTimestamp(lines[0]),
+					"latency(7,1)[type[l1,l2,l3...]]");
+				Assert.IsFalse(lines[0].Contains("micro", StringComparison.OrdinalIgnoreCase));
+
+				// A round trip to the server takes more than 32 microseconds: the last bucket.
+				List<FileRow> written = snapshot.FileNodes
+					.SelectMany(node => ParseNodeRows(lines[1], node.Name))
+					.Where(row => row.Name == SuiteHelpers.ns)
+					.ToList();
+				Assert.AreEqual(1, written.Count);
+				Assert.AreEqual(7, written[0].Write.Length);
+				Assert.AreEqual(1L, written[0].Write[6]);
+			}
+			finally
+			{
+				client.DisableMetrics();
+				client.Delete(null, key);
+				DeleteReportDir(reportDir);
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileListsInactiveNodeThatIsStillInNodeArray()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				ExportInterval = TimeSpan.FromHours(1)
+			});
+			Node node = scope.Client.Cluster.Nodes[0];
+
+			try
+			{
+				SetNodeActive(node, false);
+				MetricsSnapshot snapshot = scope.Client.GetMetricsSnapshot();
+
+				Assert.IsFalse(snapshot.Nodes.Any(item => item.Name == node.Name));
+				Assert.IsTrue(snapshot.FileNodes.Any(item => item.Name == node.Name));
+				StringAssert.Contains(
+					ExportFileLines(snapshot)[0],
+					"[" + node.Name + ",");
+			}
+			finally
+			{
+				SetNodeActive(node, true);
+				scope.Client.DisableMetrics();
+			}
+		}
+
 		private sealed record FileRow(
 			string Name,
 			long Errors,

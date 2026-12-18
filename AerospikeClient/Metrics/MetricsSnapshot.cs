@@ -104,16 +104,17 @@ namespace Aerospike.Client
 		public IReadOnlyList<NodeMetricsSnapshot> Nodes { get; }
 
 		/// <summary>
-		/// Immutable metrics for departed nodes, ordered by node name. A pulled snapshot lists
-		/// every departed node that not all exporters have received yet. A snapshot that an
-		/// exporter receives lists the departed nodes that this exporter has not exported yet.
-		/// Pulling a snapshot does not clear this non-null collection.
+		/// Immutable final metrics for departed nodes, ordered by node name. The values are copied
+		/// when the node is removed. A write that arrives after the removal is not included.
+		/// A pulled snapshot lists every departed node that not all exporters have received yet.
+		/// A snapshot that an exporter receives lists the departed nodes that this exporter has
+		/// not exported yet. Pulling a snapshot does not clear this non-null collection.
 		/// </summary>
 		public IReadOnlyList<NodeMetricsSnapshot> NodesDeparted { get; }
 
 		/// <summary>
 		/// True when one or more departed node identities may have been omitted because the
-		/// bounded retention store was full. In a snapshot that an exporter receives, the value
+		/// bounded retention store (256 entries) was full. In a snapshot that an exporter receives, the value
 		/// is true until that exporter exports the snapshot successfully.
 		/// </summary>
 		public bool NodesDepartedPossiblyTruncated { get; }
@@ -681,7 +682,8 @@ namespace Aerospike.Client
 		public LatencyHistogramSnapshot Write { get; }
 		/// <summary>
 		/// Non-null cumulative batch RPC latency histogram. A heterogeneous RPC adds
-		/// one sample to every participating namespace.
+		/// one sample to every participating namespace. A sub-batch that retries on the same
+		/// node adds one sample that covers all attempts.
 		/// </summary>
 		public LatencyHistogramSnapshot Batch { get; }
 		/// <summary>Non-null cumulative query RPC latency histogram.</summary>

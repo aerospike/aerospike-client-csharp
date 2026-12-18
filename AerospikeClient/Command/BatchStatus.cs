@@ -89,11 +89,6 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal bool HasRowError()
-		{
-			return Volatile.Read(ref rowError) != 0;
-		}
-
 		public bool GetStatus()
 		{
 			return !error;

@@ -30,7 +30,6 @@ namespace Aerospike.Client
 		private MetricsCall metricsCall;
 		private LatencyType metricsLatencyType = LatencyType.NONE;
 		private MetricsAttempt commandMetricsAttempt;
-		private Node commandMetricsNode;
 		private bool commandMetricsStarted;
 		private bool commandMetricsClientTimeout;
 		private Node subBatchNode;
@@ -126,7 +125,7 @@ namespace Aerospike.Client
 			LatencyType latencyType = metricsEnabled ? GetLatencyType() : LatencyType.NONE;
 			bool isClientTimeout;
 			bool staleRetry = false;
-			long attemptBytesOut = 0;
+			long attemptBytesOut;
 			long staleBytesOut = 0;
 
 			// Execute command until successful, timed out or maximum iterations have been reached.
@@ -139,7 +138,6 @@ namespace Aerospike.Client
 				try
 				{
 					node = GetNode();
-					commandMetricsNode = node;
 					commandMetricsAttempt = metricsLatencyType == LatencyType.NONE
 						? null
 						: BeginCommandAttempt(node);
@@ -163,8 +161,8 @@ namespace Aerospike.Client
 				{
 					node.ValidateErrorCount();
 					Connection conn = staleRetry ?
-						node.GetNewConnection(socketTimeout, policy.TimeoutDelay, ns) :
-						node.GetConnection(socketTimeout, policy.TimeoutDelay, ns);
+						node.GetNewConnection(socketTimeout, policy.TimeoutDelay) :
+						node.GetConnection(socketTimeout, policy.TimeoutDelay);
 					int sentCounter = commandSentCounter;
 
 					try
@@ -588,7 +586,7 @@ namespace Aerospike.Client
 			}
 			catch (Connection.ReadTimeout timeout)
 			{
-				AddCommandMetricsBytes(node, timeout.offset, 0);
+				AddCommandMetricsBytes(timeout.offset, 0);
 				throw;
 			}
 			bytesIn += 8;
@@ -608,11 +606,11 @@ namespace Aerospike.Client
 			}
 			catch (Connection.ReadTimeout timeout)
 			{
-				AddCommandMetricsBytes(node, bytesIn + timeout.offset, 0);
+				AddCommandMetricsBytes(bytesIn + timeout.offset, 0);
 				throw;
 			}
 			bytesIn += receiveSize;
-			AddCommandMetricsBytes(node, bytesIn, 0);
+			AddCommandMetricsBytes(bytesIn, 0);
 			conn.UpdateLastUsed();
 
 			ulong type = (ulong)(sz >> 48) & 0xff;
@@ -647,7 +645,7 @@ namespace Aerospike.Client
 			dataOffset += 2;
 		}
 
-		private protected void AddCommandMetricsBytes(Node node, long bytesIn, long bytesOut)
+		private protected void AddCommandMetricsBytes(long bytesIn, long bytesOut)
 		{
 			commandMetricsAttempt?.AddBytes(bytesIn, bytesOut);
 		}

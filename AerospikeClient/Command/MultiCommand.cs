@@ -127,7 +127,7 @@ namespace Aerospike.Client
 				}
 				catch (ReadTimeout timeout)
 				{
-					AddCommandMetricsBytes(node, timeout.offset, 0);
+					AddCommandMetricsBytes(timeout.offset, 0);
 					throw;
 				}
 				bytesIn += 8;
@@ -137,7 +137,7 @@ namespace Aerospike.Client
 
 				if (size <= 0)
 				{
-					AddCommandMetricsBytes(node, 8, 0);
+					AddCommandMetricsBytes(8, 0);
 					continue;
 				}
 
@@ -160,12 +160,12 @@ namespace Aerospike.Client
 					// Read remaining message bytes in group.
 					conn.ReadFully(buf, size, Command.STATE_READ_DETAIL);
 					bytesIn += size;
-					AddCommandMetricsBytes(node, size + 8L, 0);
+					AddCommandMetricsBytes(size + 8L, 0);
 					conn.UpdateLastUsed();
 				}
 				catch (ReadTimeout rt)
 				{
-					AddCommandMetricsBytes(node, 8L + rt.offset, 0);
+					AddCommandMetricsBytes(8L + rt.offset, 0);
 
 					if (rt.offset >= 4)
 					{

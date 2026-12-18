@@ -534,7 +534,6 @@ namespace Aerospike.Client
 				store.AddConnectionOpenedAdmitted(target);
 				store.CompleteConnectionAdmitted(
 					target,
-					string.Empty,
 					startTimestamp,
 					runtimeConfig);
 			}

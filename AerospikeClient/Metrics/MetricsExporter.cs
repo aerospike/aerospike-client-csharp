@@ -19,7 +19,11 @@ namespace Aerospike.Client
 {
 	/// <summary>
 	/// Receives immutable periodic and final client metrics snapshots on the
-	/// client's serialized metrics reporter thread. Exporter failures are isolated.
+	/// client's serialized metrics reporter thread. Exporter failures are isolated: after three
+	/// consecutive failed exports the client suspends the exporter, skips it, and tries it again
+	/// on the tenth export interval after the suspension starts. One successful export ends
+	/// the suspension. A failed retry suspends the exporter again at once. The final export at
+	/// disable or close is never skipped.
 	/// Exporters are owned and disposed by the application that registered them.
 	/// </summary>
 	public interface IMetricsExporter
