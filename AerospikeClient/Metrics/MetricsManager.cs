@@ -113,6 +113,10 @@ namespace Aerospike.Client
 		private volatile ExporterSlot[] slots = Array.Empty<ExporterSlot>();
 		private readonly Dictionary<IMetricsExporter, ExporterSlot> slotsByExporter =
 			new(ReferenceEqualityComparer.Instance);
+		// Exporters of AddMetricsExporter. They last until the client closes. Both fields are
+		// guarded by LifecycleLock.
+		private IMetricsExporter[] registeredExporters = Array.Empty<IMetricsExporter>();
+		private bool closed;
 		internal MetricsReporter Reporter;
 		internal MetricsWriter FileWriter;
 		internal Action<MetricsReporter> ReporterStarter =
@@ -202,6 +206,127 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
+		/// Register an exporter for the life of the client. It runs when the exporter setting of
+		/// the policy lets registered exporters run, whether metrics are on or off.
+		/// </summary>
+		internal void AddExporter(IMetricsExporter exporter)
+		{
+			RejectLifecycleFromExporter();
+
+			if (exporter == null)
+			{
+				throw new AerospikeException(
+					ResultCode.PARAMETER_ERROR,
+					"Metrics exporter is required.");
+			}
+
+			lock (LifecycleLock)
+			{
+				if (closed)
+				{
+					Log.Warn("AddMetricsExporter is ignored: the client is closed.");
+					return;
+				}
+
+				IMetricsExporter[] previous = registeredExporters;
+
+				if (Array.Exists(previous, item => ReferenceEquals(item, exporter)))
+				{
+					return;
+				}
+				registeredExporters = [.. previous, exporter];
+
+				if (!cluster.MetricsEnabled)
+				{
+					return;
+				}
+
+				try
+				{
+					MetricsPolicy candidate = cluster.BuildMetricsCandidate();
+
+					if (!TryPublishExporters(candidate))
+					{
+						Apply(candidate, callListener: false);
+					}
+				}
+				catch
+				{
+					registeredExporters = previous;
+					throw;
+				}
+			}
+		}
+
+		/// <summary>
+		/// The policy of the source with the registered exporters added after its own. The merge
+		/// comes before the configuration overlay, because the overlay picks the default exporter
+		/// mode from the exporter list.
+		/// </summary>
+		internal MetricsPolicy WithRegistry(MetricsPolicy source)
+		{
+			IMetricsExporter[] registered = registeredExporters;
+
+			if (registered.Length == 0)
+			{
+				return source;
+			}
+
+			MetricsPolicy merged = new(source);
+
+			foreach (IMetricsExporter exporter in registered)
+			{
+				merged.AddExporter(exporter);
+			}
+			return merged;
+		}
+
+		/// <summary>
+		/// Add exporters to a running delivery without a reporter restart. It works only when
+		/// the exporter list is the one change and a reporter runs: the reporter reads the slot
+		/// array once per cycle, so a cycle in flight keeps the old array and the next cycle
+		/// reads the new one.
+		/// </summary>
+		private bool TryPublishExporters(MetricsPolicy candidate)
+		{
+			MetricsPolicy active = cluster.MetricsPolicy;
+
+			if (Reporter == null ||
+				active == null ||
+				!DeliverySettingsEqual(active, candidate) ||
+				!SessionSettingsEqual(active, candidate))
+			{
+				return false;
+			}
+
+			candidate.Validate();
+			MetricsExporterMode mode = candidate.ResolveExporterMode();
+			bool wantsWriter = WantsFileWriter(candidate, mode) &&
+				!string.IsNullOrEmpty(candidate.ReportDir);
+
+			if (mode != MetricsExporterMode.Custom || wantsWriter != (FileWriter != null))
+			{
+				return false;
+			}
+
+			List<IMetricsExporter> targets = new(candidate.Exporters);
+
+			if (wantsWriter)
+			{
+				targets.Add(FileWriter);
+			}
+
+			ExporterSlot[] created = CreateSlots(targets);
+
+			lock (cluster.listenerLock)
+			{
+				slots = created;
+				cluster.MetricsPolicy = candidate;
+			}
+			return true;
+		}
+
+		/// <summary>
 		/// Enable the metrics that the configuration file turns on at construction.
 		/// </summary>
 		internal void EnableConfigured(MetricsPolicy policy)
@@ -217,11 +342,15 @@ namespace Aerospike.Client
 		/// shape does not call the listener.
 		/// </summary>
 		internal void ApplyConfiguration(
-			MetricsPolicy candidate,
 			IConfigurationData candidateConfig,
 			IConfigurationData previousConfig,
 			string appId)
 		{
+			// Built under the lifecycle lock, so an exporter that AddMetricsExporter registered
+			// a moment ago stays in the targets.
+			MetricsPolicy candidate = cluster.BuildMetricsPolicy(
+				cluster.MetricsPolicyBase,
+				candidateConfig);
 			MetricsPolicy previous = cluster.MetricsPolicy;
 			candidate.restartRequired = previous != null &&
 				(candidate.LatencyColumns != previous.LatencyColumns ||
@@ -512,6 +641,10 @@ namespace Aerospike.Client
 		{
 			lock (LifecycleLock)
 			{
+				// The client does not close the registered exporters (spec 3.6).
+				closed = true;
+				registeredExporters = Array.Empty<IMetricsExporter>();
+
 				try
 				{
 					RetireInactiveNodes();
@@ -753,14 +886,7 @@ namespace Aerospike.Client
 
 		private static bool DeliveryEquals(MetricsPolicy left, MetricsPolicy right)
 		{
-			if (left.ResolveExporterMode() != right.ResolveExporterMode() ||
-				left.ExporterOmitted != right.ExporterOmitted ||
-				left.ReportDirExplicit != right.ReportDirExplicit ||
-				left.ReportDir != right.ReportDir ||
-				left.ReportSizeLimit != right.ReportSizeLimit ||
-				left.LatencyUnit != right.LatencyUnit ||
-				left.LatencyColumns != right.LatencyColumns ||
-				left.LatencyShift != right.LatencyShift ||
+			if (!DeliverySettingsEqual(left, right) ||
 				left.Exporters.Count != right.Exporters.Count)
 			{
 				return false;
@@ -774,6 +900,46 @@ namespace Aerospike.Client
 				}
 			}
 			return true;
+		}
+
+		/// <summary>
+		/// Every delivery setting except the exporter list.
+		/// </summary>
+		private static bool DeliverySettingsEqual(MetricsPolicy left, MetricsPolicy right) =>
+			left.ResolveExporterMode() == right.ResolveExporterMode() &&
+			left.ExporterOmitted == right.ExporterOmitted &&
+			left.ReportDirExplicit == right.ReportDirExplicit &&
+			left.ReportDir == right.ReportDir &&
+			left.ReportSizeLimit == right.ReportSizeLimit &&
+			left.LatencyUnit == right.LatencyUnit &&
+			left.LatencyColumns == right.LatencyColumns &&
+			left.LatencyShift == right.LatencyShift;
+
+		/// <summary>
+		/// The settings that a reconfigure applies to the session and the listener. A change in
+		/// one of them needs the full apply, so the exporter-only publish must not skip it.
+		/// </summary>
+		private static bool SessionSettingsEqual(MetricsPolicy left, MetricsPolicy right)
+		{
+			if (left.ExportInterval != right.ExportInterval ||
+				left.Interval != right.Interval ||
+				left.OperationalEnabled != right.OperationalEnabled ||
+				left.UsageEnabled != right.UsageEnabled ||
+				!ReferenceEquals(left.Listener, right.Listener) ||
+				left.Sampler.Range != right.Sampler.Range ||
+				left.Sampler.Threshold != right.Sampler.Threshold)
+			{
+				return false;
+			}
+
+			if (left.labels == null || right.labels == null)
+			{
+				return left.labels == right.labels;
+			}
+			return left.labels.Count == right.labels.Count &&
+				left.labels.All(pair =>
+					right.labels.TryGetValue(pair.Key, out string value) &&
+					value == pair.Value);
 		}
 
 		// ---- Export ----

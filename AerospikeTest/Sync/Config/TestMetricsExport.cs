@@ -4655,9 +4655,13 @@ namespace Aerospike.Test
 		{
 			internal readonly ManualResetEventSlim Entered = new(false);
 			internal readonly ManualResetEventSlim Release = new(false);
+			private int count;
+
+			internal int Count => Volatile.Read(ref count);
 
 			public void Export(MetricsSnapshot snapshot)
 			{
+				Interlocked.Increment(ref count);
 				Entered.Set();
 				Release.Wait();
 			}
@@ -4895,6 +4899,673 @@ namespace Aerospike.Test
 					.Count(line => line.Contains(" node[" + name + ","));
 			}
 			return count;
+		}
+
+		private static IMetricsExporter[] Registered(MetricsManager manager)
+		{
+			FieldInfo field = typeof(MetricsManager).GetField(
+				"registeredExporters",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			return (IMetricsExporter[])field.GetValue(manager);
+		}
+
+		private static MetricsManager.ExporterSlot[] Slots(MetricsManager manager)
+		{
+			FieldInfo field = typeof(MetricsManager).GetField(
+				"slots",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			return (MetricsManager.ExporterSlot[])field.GetValue(manager);
+		}
+
+		private static int SlotMapCount(MetricsManager manager)
+		{
+			FieldInfo field = typeof(MetricsManager).GetField(
+				"slotsByExporter",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			return ((System.Collections.ICollection)field.GetValue(manager)).Count;
+		}
+
+		private const string FastTendYaml = """
+			version: 1.2.0
+			dynamic:
+			  client:
+			    tend_interval: 250
+			""";
+
+		private static string FileOwnedYaml(string exportInterval)
+		{
+			return $"""
+				version: 1.2.0
+				dynamic:
+				  client:
+				    tend_interval: 5000
+				  metrics:
+				    enabled: true
+				    export_interval: {exportInterval}
+				""";
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterWhileOffRegistersWithoutStartingMetrics()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			CountingExporter exporter = new();
+
+			scope.Client.AddMetricsExporter(exporter);
+
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+			Assert.IsNull(manager.Reporter);
+			Assert.AreEqual(0, exporter.Count);
+
+			scope.Client.EnableMetrics(OmittedExporterPolicy());
+
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+			Assert.AreEqual(0, recorder.Dirs.Count);
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterWhileOnStartsExportAtNextInterval()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			CountingExporter exporter = new();
+			MetricsPolicy policy = OmittedExporterPolicy();
+			policy.ExportInterval = TimeSpan.FromMilliseconds(40);
+
+			scope.Client.EnableMetrics(policy);
+
+			IMetricsExporter[] before = Targets(manager);
+			Assert.AreEqual(1, before.Length);
+			Assert.IsInstanceOfType<MetricsWriter>(before[0]);
+
+			scope.Client.AddMetricsExporter(exporter);
+
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+			Assert.IsNull(manager.FileWriter);
+			Assert.IsTrue(exporter.WaitForCount(1, TimeSpan.FromSeconds(5)));
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterWithExplicitReportDirKeepsFileWriter()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			CountingExporter exporter = new();
+			MetricsPolicy policy = OmittedExporterPolicy();
+			policy.SetReportDir(Path.Combine(Path.GetTempPath(), $"as-metrics-q3-{Guid.NewGuid():N}"));
+
+			scope.Client.EnableMetrics(policy);
+			scope.Client.AddMetricsExporter(exporter);
+
+			IMetricsExporter[] targets = Targets(manager);
+			Assert.AreEqual(2, targets.Length);
+			Assert.AreSame(exporter, targets[0]);
+			Assert.IsNotNull(manager.FileWriter);
+			Assert.AreSame(manager.FileWriter, targets[1]);
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterIsIgnoredByExplicitNoneAndFileModes()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			CountingExporter exporter = new();
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				ExportInterval = TimeSpan.FromHours(1)
+			});
+			scope.Client.AddMetricsExporter(exporter);
+			Assert.AreEqual(0, Targets(manager).Length);
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.File,
+				ExportInterval = TimeSpan.FromHours(1)
+			});
+			IMetricsExporter[] fileTargets = Targets(manager);
+			Assert.AreEqual(1, fileTargets.Length);
+			Assert.IsInstanceOfType<MetricsWriter>(fileTargets[0]);
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.Custom,
+				ExportInterval = TimeSpan.FromHours(1)
+			});
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterSurvivesDisableAndExplicitEnable()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			CountingExporter exporter = new();
+			CountingExporter policyExporter = new();
+
+			scope.Client.AddMetricsExporter(exporter);
+			scope.Client.EnableMetrics(OmittedExporterPolicy());
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+
+			scope.Client.DisableMetrics();
+			scope.Client.EnableMetrics(CustomPolicy(policyExporter));
+			CollectionAssert.AreEqual(
+				new IMetricsExporter[] { policyExporter, exporter },
+				Targets(manager));
+
+			scope.Client.EnableMetrics(CustomPolicy());
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterWorksWhenFileOwnsStateAndSurvivesReload()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(FileOwnedYaml("40ms"));
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			CountingExporter exporter = new();
+
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+			Assert.AreEqual(
+				MetricsExporterMode.None,
+				scope.Client.Cluster.MetricsPolicy.ResolveExporterMode());
+
+			scope.Client.AddMetricsExporter(exporter);
+
+			Assert.AreEqual(
+				MetricsExporterMode.Custom,
+				scope.Client.Cluster.MetricsPolicy.ResolveExporterMode());
+			Assert.IsTrue(exporter.WaitForCount(1, TimeSpan.FromSeconds(5)));
+
+			scope.RewriteYaml(FileOwnedYaml("50ms"));
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+
+			scope.RewriteYaml(DisabledYaml);
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+
+			scope.RewriteYaml(FileOwnedYaml("50ms"));
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterIgnoresDuplicateReferences()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			CountingExporter exporter = new();
+			scope.Client.EnableMetrics(CustomPolicy());
+
+			scope.Client.AddMetricsExporter(exporter);
+			MetricsReporter reporter = manager.Reporter;
+			Assert.IsNotNull(reporter);
+
+			scope.Client.AddMetricsExporter(exporter);
+
+			Assert.AreSame(reporter, manager.Reporter);
+			Assert.AreEqual(1, Registered(manager).Length);
+			Assert.AreEqual(1, Targets(manager).Length);
+			Assert.AreEqual(1, SlotMapCount(manager));
+
+			scope.Client.EnableMetrics(CustomPolicy(exporter));
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterRejectsNull()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+
+			AerospikeException e = Assert.Throws<AerospikeException>(
+				() => scope.Client.AddMetricsExporter(null));
+
+			Assert.AreEqual(ResultCode.PARAMETER_ERROR, e.Result);
+			StringAssert.Contains(e.Message, "Metrics exporter is required.");
+			Assert.AreEqual(0, Registered(manager).Length);
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterKeepsPolicySettingsAndAppId()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create("""
+				version: 1.2.0
+				dynamic:
+				  client:
+				    app_id: q9-app
+				    tend_interval: 5000
+				  metrics:
+				    enabled: true
+				    latency_shift: 2
+				    export_interval: 1h
+				    labels:
+				      region: q9
+				""");
+			Cluster cluster = scope.Client.Cluster;
+			MetricsStore store = cluster.MetricsStore;
+			MetricsPolicy beforePolicy = cluster.MetricsPolicy;
+			MetricsSnapshot before = scope.Client.GetMetricsSnapshot();
+
+			scope.Client.AddMetricsExporter(new CountingExporter());
+
+			MetricsPolicy afterPolicy = cluster.MetricsPolicy;
+			MetricsSnapshot after = scope.Client.GetMetricsSnapshot();
+			Assert.AreSame(store, cluster.MetricsStore);
+			Assert.AreEqual(2, afterPolicy.LatencyShift);
+			Assert.AreEqual(beforePolicy.LatencyShift, afterPolicy.LatencyShift);
+			Assert.AreEqual(beforePolicy.ExportInterval, afterPolicy.ExportInterval);
+			CollectionAssert.AreEquivalent(
+				beforePolicy.labels.ToList(),
+				afterPolicy.labels.ToList());
+			Assert.AreEqual("q9-app", before.AppId);
+			Assert.AreEqual(before.AppId, after.AppId);
+			CollectionAssert.AreEquivalent(
+				before.Labels.ToList(),
+				after.Labels.ToList());
+			Assert.AreEqual("q9", after.Labels["region"]);
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterAfterCloseIsIgnoredWithWarning()
+		{
+			List<string> warnings = new();
+			int testThreadId = Environment.CurrentManagedThreadId;
+			ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			scope.Client.Close();
+			Log.SetLevel(Log.Level.WARN);
+			Log.SetCallback((level, message) =>
+			{
+				if (level == Log.Level.WARN &&
+					Environment.CurrentManagedThreadId == testThreadId)
+				{
+					warnings.Add(message);
+				}
+			});
+
+			try
+			{
+				scope.Client.AddMetricsExporter(new CountingExporter());
+
+				Assert.AreEqual(1, warnings.Count);
+				StringAssert.Contains(warnings[0], "AddMetricsExporter");
+				Assert.IsNull(manager.Reporter);
+				Assert.AreEqual(0, Registered(manager).Length);
+			}
+			finally
+			{
+				Log.SetCallback(null);
+				Log.SetLevel(Log.Level.INFO);
+				scope.Dispose();
+			}
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterFromExporterCallbackIsRejected()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			AddingExporter adding = new(scope.Client);
+			MetricsPolicy policy = CustomPolicy(adding);
+			policy.ExportInterval = TimeSpan.FromMilliseconds(40);
+
+			scope.Client.EnableMetrics(policy);
+
+			Assert.IsTrue(adding.Completed.Wait(TimeSpan.FromSeconds(5)));
+			AerospikeException e = Assert.IsInstanceOfType<AerospikeException>(adding.Failure);
+			Assert.AreEqual(ResultCode.PARAMETER_ERROR, e.Result);
+			Assert.AreEqual(0, Registered(manager).Length);
+			scope.Client.DisableMetrics();
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterKeepsFailureStateOfExistingSlots()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			DepartureRecorder failing = new() { Fail = true };
+			DepartureRecorder added = new();
+			scope.Client.EnableMetrics(CustomPolicy(failing));
+			CycleDriver driver = new(manager);
+
+			driver.Run(3, failing);
+			Assert.AreEqual(3, failing.Calls.Count);
+			MetricsManager.ExporterSlot failingSlot = Slots(manager)[0];
+
+			scope.Client.AddMetricsExporter(added);
+
+			MetricsManager.ExporterSlot[] slots = Slots(manager);
+			Assert.AreEqual(2, slots.Length);
+			Assert.AreSame(failingSlot, slots[0]);
+			Assert.AreNotSame(failingSlot, slots[1]);
+
+			driver.Run(9, failing, added);
+			Assert.AreEqual(3, failing.Calls.Count);
+			Assert.AreEqual(9, added.Calls.Count);
+
+			driver.Run(1, failing, added);
+			Assert.AreEqual(4, failing.Calls.Count);
+			Assert.AreEqual(10, added.Calls.Count);
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterGetsPendingDepartedEntries()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			Node node = scope.Client.Cluster.Nodes[0];
+			string name = node.Name;
+			DepartureRecorder working = new();
+			DepartureRecorder failing = new() { Fail = true };
+			DepartureRecorder added = new();
+			scope.Client.EnableMetrics(CustomPolicy(working, failing));
+			RemoveNode(scope.Client.Cluster, node);
+			CycleDriver driver = new(manager);
+
+			driver.Run(1, working, failing);
+			Assert.AreEqual(1, working.Lines(name));
+
+			scope.Client.AddMetricsExporter(added);
+			driver.Run(1, working, failing, added);
+
+			Assert.AreEqual(1, added.Lines(name));
+			Assert.AreEqual(1, working.Lines(name));
+
+			driver.Run(1, working, failing, added);
+			Assert.AreEqual(1, added.Lines(name));
+			Assert.AreEqual(1, working.Lines(name));
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterRollsBackWhenReporterStartFails()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			scope.Client.EnableMetrics(OmittedExporterPolicy());
+			IMetricsExporter[] before = Targets(manager);
+			Assert.AreEqual(1, before.Length);
+			manager.ReporterStarter = _ => throw new InvalidOperationException("expected");
+			CycleDriver driver = new(manager);
+			int writes = recorder.WriteCount;
+
+			Assert.Throws<InvalidOperationException>(
+				() => scope.Client.AddMetricsExporter(new CountingExporter()));
+
+			Assert.AreEqual(0, Registered(manager).Length);
+			Assert.IsNotNull(manager.Reporter);
+			CollectionAssert.AreEqual(before, Targets(manager));
+
+			driver.Run(1);
+			Assert.AreEqual(writes + 1, recorder.WriteCount);
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterRacingWithReloadKeepsRegistration()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(FileOwnedYaml("1h"));
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			CountingExporter[] exporters = Enumerable.Range(0, 8)
+				.Select(_ => new CountingExporter())
+				.ToArray();
+
+			Task reload = Task.Run(() =>
+			{
+				for (int i = 0; i < 20; i++)
+				{
+					scope.RewriteYaml(FileOwnedYaml($"{i + 2}h"));
+				}
+			});
+			Task add = Task.Run(() =>
+			{
+				foreach (CountingExporter exporter in exporters)
+				{
+					scope.Client.AddMetricsExporter(exporter);
+					Thread.Sleep(5);
+				}
+			});
+
+			Assert.IsTrue(Task.WaitAll([reload, add], TimeSpan.FromSeconds(60)));
+			IMetricsExporter[] targets = Targets(manager);
+			Assert.AreEqual(8, targets.Length);
+			CollectionAssert.AreEquivalent(exporters, targets);
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterConcurrentCallsRegisterEachOnce()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			scope.Client.EnableMetrics(OmittedExporterPolicy());
+			CountingExporter[] distinct = Enumerable.Range(0, 16)
+				.Select(_ => new CountingExporter())
+				.ToArray();
+			CountingExporter shared = new();
+			List<Task> tasks = new();
+
+			foreach (CountingExporter exporter in distinct)
+			{
+				tasks.Add(Task.Run(() => scope.Client.AddMetricsExporter(exporter)));
+			}
+
+			for (int i = 0; i < 4; i++)
+			{
+				tasks.Add(Task.Run(() => scope.Client.AddMetricsExporter(shared)));
+			}
+
+			Assert.IsTrue(Task.WaitAll(tasks.ToArray(), TimeSpan.FromSeconds(60)));
+			IMetricsExporter[] targets = Targets(manager);
+			Assert.AreEqual(17, targets.Length);
+			CollectionAssert.AreEquivalent(
+				distinct.Cast<IMetricsExporter>().Append(shared).ToArray(),
+				targets);
+		}
+
+		[TestMethod]
+		public void MetricsPolicyBuildResolvesModernDefaultAfterRegistry()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(FileOwnedYaml("1h"));
+			IConfigurationData data = ConfigTestHelpers
+				.GetConfigProvider(scope.Client).ConfigurationData;
+			CountingExporter exporter = new();
+
+			MetricsPolicy empty = scope.Client.Cluster.BuildMetricsPolicy(new MetricsPolicy(), data);
+			Assert.AreEqual(MetricsExporterMode.None, empty.Exporter);
+
+			scope.Client.AddMetricsExporter(exporter);
+
+			MetricsPolicy registered = scope.Client.Cluster.BuildMetricsPolicy(new MetricsPolicy(), data);
+			Assert.IsTrue(registered.ExporterOmitted);
+			Assert.AreEqual(MetricsExporterMode.Custom, registered.ResolveExporterMode());
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, registered.Exporters.ToArray());
+		}
+
+		[TestMethod]
+		public void MetricsEnableWithoutAddKeepsPolicyAndSlotsUnchanged()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			CountingExporter first = new();
+			CountingExporter second = new();
+			CountingExporter third = new();
+
+			scope.Client.EnableMetrics(CustomPolicy(first, second));
+
+			CollectionAssert.AreEqual(
+				new IMetricsExporter[] { first, second },
+				scope.Client.Cluster.MetricsPolicy.Exporters.ToArray());
+			Assert.AreEqual(2, SlotMapCount(manager));
+
+			scope.Client.EnableMetrics(CustomPolicy(third));
+
+			CollectionAssert.AreEqual(
+				new IMetricsExporter[] { third },
+				scope.Client.Cluster.MetricsPolicy.Exporters.ToArray());
+			Assert.AreEqual(1, SlotMapCount(manager));
+			CollectionAssert.AreEqual(new IMetricsExporter[] { third }, Targets(manager));
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterWithListenerPolicyRunsExporterAndListener()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(FastTendYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			SnapshotCountingListener listener = new();
+			CountingExporter exporter = new();
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Listener = listener,
+				Interval = 1,
+				ExportInterval = TimeSpan.FromMilliseconds(40)
+			});
+			Assert.AreEqual(
+				MetricsExporterMode.None,
+				scope.Client.Cluster.MetricsPolicy.ResolveExporterMode());
+			int snapshots = listener.SnapshotCount;
+
+			scope.Client.AddMetricsExporter(exporter);
+
+			Assert.AreEqual(
+				MetricsExporterMode.Custom,
+				scope.Client.Cluster.MetricsPolicy.ResolveExporterMode());
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+			Assert.IsTrue(exporter.WaitForCount(1, TimeSpan.FromSeconds(5)));
+			Assert.IsTrue(SpinWait.SpinUntil(
+				() => listener.SnapshotCount > snapshots,
+				TimeSpan.FromSeconds(10)));
+			Assert.AreEqual(1, listener.EnableCount);
+		}
+
+		[TestMethod]
+		public void MetricsPolicyResolvesCustomWhenListenerAndExportersAreSet()
+		{
+			MetricsPolicy both = new() { Listener = new EmptyMetricsListener() };
+			both.AddExporter(new CountingExporter());
+			Assert.AreEqual(MetricsExporterMode.Custom, both.ResolveExporterMode());
+			Assert.AreEqual(
+				MetricsExporterMode.Custom,
+				new MetricsPolicy(both).ResolveExporterMode());
+
+			MetricsPolicy listenerOnly = new() { Listener = new EmptyMetricsListener() };
+			Assert.AreEqual(MetricsExporterMode.None, listenerOnly.ResolveExporterMode());
+
+			MetricsPolicy none = new(both) { Exporter = MetricsExporterMode.None };
+			Assert.AreEqual(MetricsExporterMode.None, none.ResolveExporterMode());
+			Assert.AreEqual(
+				MetricsExporterMode.None,
+				new MetricsPolicy(none).ResolveExporterMode());
+
+			MetricsPolicy file = new(both) { Exporter = MetricsExporterMode.File };
+			Assert.AreEqual(MetricsExporterMode.File, file.ResolveExporterMode());
+			Assert.AreEqual(
+				MetricsExporterMode.File,
+				new MetricsPolicy(file).ResolveExporterMode());
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterWhileSlowExporterRunsDoesNotBlockAddOrTend()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			Node node = scope.Client.Cluster.Nodes[0];
+			BlockingExporter gate = new();
+			CountingExporter added = new();
+			MetricsPolicy policy = CustomPolicy(gate);
+			policy.ExportInterval = TimeSpan.FromMilliseconds(40);
+
+			scope.Client.EnableMetrics(policy);
+
+			try
+			{
+				Assert.IsTrue(gate.Entered.Wait(TimeSpan.FromSeconds(5)));
+				MetricsReporter reporter = manager.Reporter;
+
+				Task add = Task.Run(() => scope.Client.AddMetricsExporter(added));
+				Assert.IsTrue(add.Wait(TimeSpan.FromSeconds(2)), "The add waited for the slow exporter.");
+
+				Task remove = Task.Run(() => RemoveNode(scope.Client.Cluster, node));
+				Assert.IsTrue(remove.Wait(TimeSpan.FromSeconds(2)), "A node removal waited for the add.");
+				Assert.AreSame(reporter, manager.Reporter);
+
+				int calls = gate.Count;
+				gate.Release.Set();
+				Assert.IsTrue(added.WaitForCount(1, TimeSpan.FromSeconds(5)));
+				Assert.IsTrue(SpinWait.SpinUntil(
+					() => gate.Count > calls,
+					TimeSpan.FromSeconds(5)));
+			}
+			finally
+			{
+				gate.Release.Set();
+				scope.Client.DisableMetrics();
+			}
+		}
+
+		private sealed class AddingExporter : IMetricsExporter
+		{
+			private readonly AerospikeClient client;
+			internal readonly ManualResetEventSlim Completed = new(false);
+			internal Exception Failure;
+
+			internal AddingExporter(AerospikeClient client)
+			{
+				this.client = client;
+			}
+
+			public void Export(MetricsSnapshot snapshot)
+			{
+				if (Completed.IsSet)
+				{
+					return;
+				}
+
+				try
+				{
+					client.AddMetricsExporter(new CountingExporter());
+				}
+				catch (Exception e)
+				{
+					Failure = e;
+				}
+				Completed.Set();
+			}
+		}
+
+		private sealed class SnapshotCountingListener : IMetricsListener
+		{
+			private int snapshotCount;
+			private int enableCount;
+
+			internal int SnapshotCount => Volatile.Read(ref snapshotCount);
+			internal int EnableCount => Volatile.Read(ref enableCount);
+
+			public void OnEnable(Cluster cluster, MetricsPolicy policy) =>
+				Interlocked.Increment(ref enableCount);
+
+			public void OnSnapshot(Cluster cluster) =>
+				Interlocked.Increment(ref snapshotCount);
+
+			public void OnNodeClose(Node node)
+			{
+			}
+
+			public void OnDisable(Cluster cluster)
+			{
+			}
 		}
 
 		private sealed class RecoveringExporter : IMetricsExporter

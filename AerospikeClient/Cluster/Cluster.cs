@@ -1589,8 +1589,9 @@ namespace Aerospike.Client
 			}
 
 			IConfigurationData candidateConfig = candidateProvider.ConfigurationData;
-			MetricsPolicy candidatePolicy = new MetricsPolicy(metricsPolicyBase, candidateConfig);
-			candidatePolicy.Validate();
+			// Check the metrics section before any state changes. ApplyConfiguration builds the
+			// policy that it applies, with the registered exporters.
+			new MetricsPolicy(metricsPolicyBase, candidateConfig).Validate();
 			ClientPolicy candidateClientPolicy = MergeClientPolicy(candidateProvider);
 			ValidateClusterConfig(candidateClientPolicy, true);
 			AerospikeClient.MergedPolicyBundle candidatePolicies =
@@ -1606,7 +1607,6 @@ namespace Aerospike.Client
 				}
 
 				metricsManager.ApplyConfiguration(
-					candidatePolicy,
 					candidateConfig,
 					configData,
 					candidateClientPolicy.AppId);
@@ -1639,10 +1639,25 @@ namespace Aerospike.Client
 			}
 		}
 
-		internal MetricsPolicy MergeMetricsPolicyWithConfig(MetricsPolicy metricsPolicy)
+		internal MetricsPolicy MergeMetricsPolicyWithConfig(MetricsPolicy metricsPolicy) =>
+			BuildMetricsPolicy(metricsPolicy, configData);
+
+		internal MetricsPolicy MetricsPolicyBase => metricsPolicyBase;
+
+		/// <summary>
+		/// The policy of the source, the registered exporters and the file. The registry is
+		/// merged first, because the file overlay picks the default exporter mode from the
+		/// exporter list.
+		/// </summary>
+		internal MetricsPolicy BuildMetricsPolicy(MetricsPolicy source, IConfigurationData config) =>
+			new MetricsPolicy(metricsManager.WithRegistry(source ?? new MetricsPolicy()), config);
+
+		internal MetricsPolicy BuildMetricsCandidate() =>
+			BuildMetricsPolicy(metricsPolicyBase, configData);
+
+		internal void AddMetricsExporter(IMetricsExporter exporter)
 		{
-			metricsPolicy ??= new MetricsPolicy();
-			return new MetricsPolicy(metricsPolicy, configData);
+			metricsManager.AddExporter(exporter);
 		}
 
 		internal void SetMetricsPolicyBase(MetricsPolicy policy)
@@ -1656,7 +1671,8 @@ namespace Aerospike.Client
 		/// When the client uses a config file that has a metrics section, the file owns the metrics
 		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
 		/// section with the legacy enable key keeps its earlier rule: this call is refused when
-		/// enable is false.
+		/// enable is false. Use <see cref="AerospikeClient.AddMetricsExporter"/> to register
+		/// exporters in code when the file owns the state.
 		/// </summary>
 		/// <param name="policy"></param>
 		public void EnableMetrics(MetricsPolicy policy)

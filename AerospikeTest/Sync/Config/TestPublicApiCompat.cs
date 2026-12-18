@@ -92,5 +92,27 @@ namespace Aerospike.Test
 				[typeof(MetricsPolicy)]));
 			Assert.IsNotNull(typeof(Cluster).GetMethod("DisableMetrics", Type.EmptyTypes));
 		}
+
+		[TestMethod]
+		public void PublicApiAddMetricsExporterIsDefaultInterfaceMethod()
+		{
+			MethodInfo declared = typeof(IAerospikeClient).GetMethod(
+				"AddMetricsExporter",
+				[typeof(IMetricsExporter)]);
+			Assert.IsNotNull(declared, "IAerospikeClient.AddMetricsExporter");
+			Assert.IsFalse(declared.IsAbstract, "A default interface method keeps implementers valid.");
+
+			MethodInfo client = typeof(AerospikeClient).GetMethod(
+				"AddMetricsExporter",
+				[typeof(IMetricsExporter)]);
+			Assert.IsNotNull(client, "AerospikeClient.AddMetricsExporter");
+			Assert.IsTrue(client.IsPublic);
+
+			MethodInfo async = typeof(AsyncClient).GetMethod(
+				"AddMetricsExporter",
+				[typeof(IMetricsExporter)]);
+			Assert.IsNotNull(async, "AsyncClient.AddMetricsExporter");
+			Assert.AreEqual(typeof(AerospikeClient), async.DeclaringType);
+		}
 	}
 }

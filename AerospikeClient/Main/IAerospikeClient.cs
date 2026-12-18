@@ -142,7 +142,8 @@ namespace Aerospike.Client
 		/// When the client uses a config file that has a metrics section, the file owns the metrics
 		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
 		/// section with the legacy enable key keeps its earlier rule: this call is refused when
-		/// enable is false.
+		/// enable is false. Use <see cref="AddMetricsExporter"/> to register exporters in code
+		/// when the file owns the state.
 		/// </summary>
 		void EnableMetrics(MetricsPolicy metricsPolicy);
 
@@ -154,6 +155,23 @@ namespace Aerospike.Client
 		/// enable is true.
 		/// </summary>
 		void DisableMetrics();
+
+		/// <summary>
+		/// Register an application-owned metrics exporter on this client. The registration lasts
+		/// until the client closes. It stays when metrics are disabled and enabled again, when
+		/// <see cref="EnableMetrics"/> gets a new policy, and when the config file changes. Use it
+		/// when a config file with a <c>metrics</c> section owns the metrics state. The exporter runs
+		/// when the <c>exporter</c> setting is omitted or <c>custom</c>. There is no method to
+		/// remove an exporter. After <c>Close</c> the call has no effect and logs a warning. A null
+		/// exporter, or a call from an exporter callback, throws <see cref="AerospikeException"/>.
+		/// The default implementation calls the cluster, so an implementer with a null
+		/// <see cref="Cluster"/> must override it.
+		/// </summary>
+		/// <param name="exporter">exporter to register; must not be null</param>
+		void AddMetricsExporter(IMetricsExporter exporter)
+		{
+			Cluster.AddMetricsExporter(exporter);
+		}
 
 		/// <summary>
 		/// Return an immutable client metrics snapshot. The snapshot is available before metrics

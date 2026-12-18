@@ -604,7 +604,8 @@ namespace Aerospike.Client
 		/// When the client uses a config file that has a metrics section, the file owns the metrics
 		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
 		/// section with the legacy enable key keeps its earlier rule: this call is refused when
-		/// enable is false.
+		/// enable is false. Use <see cref="AddMetricsExporter"/> to register exporters in code
+		/// when the file owns the state.
 		/// </summary>
 		public void EnableMetrics(MetricsPolicy metricsPolicy)
 		{
@@ -621,6 +622,50 @@ namespace Aerospike.Client
 		public void DisableMetrics()
 		{
 			cluster.DisableMetrics();
+		}
+
+		/// <summary>
+		/// Register an application-owned metrics exporter on this client. The registration lasts
+		/// until the client closes. It stays when metrics are disabled and enabled again, when
+		/// <see cref="EnableMetrics"/> gets a new policy, and when the config file changes.
+		/// </summary>
+		/// <remarks>
+		/// <para>
+		/// Use this method when a config file with a <c>metrics</c> section owns the metrics state and
+		/// <see cref="EnableMetrics"/> is ignored. It also works at any other time, with metrics on
+		/// or off.
+		/// </para>
+		/// <para>
+		/// A registered exporter is added after the exporters of <see cref="MetricsPolicy.AddExporter"/>.
+		/// The <c>exporter</c> setting decides if it runs: omitted or <c>custom</c> runs it;
+		/// <c>file</c> and <c>none</c> do not. When <c>exporter</c> is omitted, the built-in file
+		/// writer also runs only if <c>report_dir</c> was set explicitly. So the first registered
+		/// exporter replaces the default file writer of an omitted <c>exporter</c>.
+		/// </para>
+		/// <para>
+		/// If metrics are on, the exporter gets its first export within one export interval after this
+		/// call. Usually the other exporters keep their timing. When the call changes the delivery
+		/// (for example, the first registered exporter replaces the default file writer), the export
+		/// timer restarts. The exporter also gets the pending departed nodes that it has not exported
+		/// yet. If metrics are off, the exporter starts with the next enable. A metrics policy that has
+		/// a listener and no <c>exporter</c> setting runs the registered exporters, and the listener
+		/// keeps receiving its calls.
+		/// </para>
+		/// <para>
+		/// The same object is registered once. The client does not call <c>Close</c> or
+		/// <c>Dispose</c> on the exporter. There is no method to remove an exporter in this release.
+		/// After <c>Close</c> the call has no effect and logs a warning. The method is thread safe.
+		/// It can wait for an export that runs now when the delivery changes. Do not call it from an
+		/// exporter callback: it throws.
+		/// </para>
+		/// </remarks>
+		/// <param name="exporter">exporter to register; must not be null</param>
+		/// <exception cref="AerospikeException">if <paramref name="exporter"/> is null, if the call
+		/// comes from an exporter callback, or if the new delivery can not start (the registration is
+		/// undone)</exception>
+		public void AddMetricsExporter(IMetricsExporter exporter)
+		{
+			cluster.AddMetricsExporter(exporter);
 		}
 
 		/// <summary>

@@ -156,8 +156,9 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Optional exclusive exporter mode. A null value preserves source-aware compatibility:
-		/// an explicit legacy listener selects <see cref="MetricsExporterMode.None"/>, registered
-		/// exporters select <see cref="MetricsExporterMode.Custom"/>, and the legacy programmatic
+		/// registered exporters select <see cref="MetricsExporterMode.Custom"/>, also when a legacy
+		/// listener is set (the listener keeps its own channel); an explicit legacy listener without
+		/// exporters selects <see cref="MetricsExporterMode.None"/>; and the legacy programmatic
 		/// default selects <see cref="MetricsExporterMode.File"/>.
 		/// </summary>
 		public MetricsExporterMode? Exporter;
@@ -447,7 +448,10 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
-		/// Register an application-owned custom exporter. Duplicate object references are ignored.
+		/// Register an application-owned custom exporter on this policy. Duplicate object references
+		/// are ignored. A later call of <see cref="AerospikeClient.EnableMetrics"/> with a new policy
+		/// replaces the exporters of the earlier policy. Exporters that were registered with
+		/// <see cref="AerospikeClient.AddMetricsExporter"/> stay registered.
 		/// </summary>
 		public void AddExporter(IMetricsExporter exporter)
 		{
@@ -590,13 +594,13 @@ namespace Aerospike.Client
 			{
 				return Exporter.Value;
 			}
-			if (Listener != null)
-			{
-				return MetricsExporterMode.None;
-			}
 			if (exporters.Count > 0)
 			{
 				return MetricsExporterMode.Custom;
+			}
+			if (Listener != null)
+			{
+				return MetricsExporterMode.None;
 			}
 			return MetricsExporterMode.File;
 		}
