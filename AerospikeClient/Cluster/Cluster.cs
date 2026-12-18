@@ -1608,6 +1608,7 @@ namespace Aerospike.Client
 				metricsManager.ApplyConfiguration(
 					candidatePolicy,
 					candidateConfig,
+					configData,
 					candidateClientPolicy.AppId);
 
 				if (stagedConfig != null)
@@ -1652,6 +1653,10 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Enable metrics collection for the cluster.
+		/// When the client uses a config file that has a metrics section, the file owns the metrics
+		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
+		/// section with the legacy enable key keeps its earlier rule: this call is refused when
+		/// enable is false.
 		/// </summary>
 		/// <param name="policy"></param>
 		public void EnableMetrics(MetricsPolicy policy)
@@ -1661,6 +1666,13 @@ namespace Aerospike.Client
 
 		internal bool AllowExplicitMetricsEnable()
 		{
+			if (configData.MetricsOwnedByFile())
+			{
+				Log.Warn("The config file has a metrics section, so the file owns the metrics state. " +
+					"EnableMetrics is ignored.");
+				return false;
+			}
+
 			bool? enabled = configData?.GetMetricsEnabled();
 
 			if (enabled.HasValue && !enabled.Value)
@@ -1672,6 +1684,13 @@ namespace Aerospike.Client
 			return true;
 		}
 
+		/// <summary>
+		/// Disable metrics collection for the cluster.
+		/// When the client uses a config file that has a metrics section, the file owns the metrics
+		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
+		/// section with the legacy enable key keeps its earlier rule: this call is refused when
+		/// enable is true.
+		/// </summary>
 		public void DisableMetrics()
 		{
 			metricsManager.Disable();
@@ -1679,6 +1698,13 @@ namespace Aerospike.Client
 
 		internal bool AllowExplicitMetricsDisable()
 		{
+			if (configData.MetricsOwnedByFile())
+			{
+				Log.Warn("The config file has a metrics section, so the file owns the metrics state. " +
+					"DisableMetrics is ignored.");
+				return false;
+			}
+
 			bool? enabled = configData?.GetMetricsEnabled();
 
 			if (enabled.HasValue && enabled.Value)

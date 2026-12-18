@@ -3259,7 +3259,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void ConfigMergesMetricsPolicyWithoutEnableField()
+		public void ConfigIgnoresEnableMetricsWhenSectionHasNoSwitch()
 		{
 			using ConfigClientScope scope = ConfigClientScope.Create(ConfigTestHelpers.GoodConfigYaml);
 			AerospikeClient configClient = scope.Client;
@@ -3272,18 +3272,9 @@ namespace Aerospike.Test
 			};
 
 			configClient.EnableMetrics(policy);
-			try
-			{
-				Assert.IsTrue(configClient.Cluster.MetricsEnabled);
-				Assert.AreEqual(2, configClient.Cluster.MetricsPolicy.LatencyShift);
-				Assert.AreEqual(7, configClient.Cluster.MetricsPolicy.LatencyColumns);
-				Assert.IsNotNull(configClient.Cluster.MetricsPolicy.labels);
-				Assert.AreEqual("us-west", configClient.Cluster.MetricsPolicy.labels["region"]);
-			}
-			finally
-			{
-				configClient.DisableMetrics();
-			}
+
+			Assert.IsFalse(configClient.Cluster.MetricsEnabled);
+			Assert.AreEqual(0, listener.EnableCount);
 		}
 
 		[TestMethod]

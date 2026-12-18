@@ -219,6 +219,7 @@ namespace Aerospike.Client
 		internal void ApplyConfiguration(
 			MetricsPolicy candidate,
 			IConfigurationData candidateConfig,
+			IConfigurationData previousConfig,
 			string appId)
 		{
 			MetricsPolicy previous = cluster.MetricsPolicy;
@@ -227,10 +228,16 @@ namespace Aerospike.Client
 				candidate.LatencyShift != previous.LatencyShift ||
 				candidate.LatencyUnit != previous.LatencyUnit);
 			bool desiredEnabled = cluster.MetricsEnabled;
+			bool? fileState = candidateConfig.GetMetricsFileState();
 
-			if (candidateConfig != null && candidateConfig.HasMetrics())
+			if (fileState.HasValue)
 			{
-				desiredEnabled = candidateConfig.GetMetricsEnabled().Value;
+				desiredEnabled = fileState.Value;
+			}
+			else if (previousConfig.MetricsOwnedByFile())
+			{
+				// The removed section owned the state, so metrics stop.
+				desiredEnabled = false;
 			}
 
 			if (!cluster.MetricsEnabled && desiredEnabled)

@@ -15,6 +15,7 @@
  * the License.
  */
 using Aerospike.Client.Config;
+using System.Reflection;
 
 namespace Aerospike.Test
 {
@@ -66,6 +67,43 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsSectionDetectionCountsAnyKeyAndIgnoresNestedDefaults()
+		{
+			Assert.IsFalse(new ConfigurationDatav1_2_0().HasMetricsSection());
+
+			ConfigurationDatav1_2_0 emptyLabels = new();
+			emptyLabels.dynamicConfig.metrics.labels = new Dictionary<string, string>();
+			Assert.IsFalse(emptyLabels.HasMetricsSection());
+
+			IConfigurationData nullData = null;
+			Assert.IsFalse(nullData.HasMetricsSection());
+
+			foreach (PropertyInfo[] path in LeafPaths(typeof(MetricsConfig)))
+			{
+				ConfigurationDatav1_2_0 data = new();
+				SetLeaf(data.dynamicConfig.metrics, path, 0);
+				Assert.IsTrue(
+					data.HasMetricsSection(),
+					$"Expected metrics section for {string.Join(".", path.Select(item => item.Name))}.");
+			}
+		}
+
+		[TestMethod]
+		public void HasMetricsKeepsReleasedMeaningForSectionWithoutSwitch()
+		{
+			ConfigurationDatav1_2_0 data = new();
+			data.dynamicConfig.metrics.latency_shift = 1;
+			Assert.IsFalse(data.HasMetrics());
+
+			data.dynamicConfig.metrics.enable = true;
+			Assert.IsTrue(data.HasMetrics());
+
+			data.dynamicConfig.metrics.enable = null;
+			data.dynamicConfig.metrics.enabled = true;
+			Assert.IsTrue(data.HasMetrics());
+		}
+
+		[TestMethod]
 		public void HasDBWCsendKeyWhenSet()
 		{
 			ConfigurationDatav1_0_0 data = new();
@@ -96,6 +134,51 @@ namespace Aerospike.Test
 			Assert.IsFalse(data.HasDBWCsendKey());
 			Assert.IsFalse(data.HasDBUDFCsendKey());
 			Assert.IsFalse(data.HasDBDCsendKey());
+		}
+
+		private static IEnumerable<PropertyInfo[]> LeafPaths(Type type)
+		{
+			foreach (PropertyInfo property in type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
+			{
+				Type valueType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+
+				if (valueType.Namespace == typeof(MetricsConfig).Namespace &&
+					valueType.IsClass &&
+					valueType != typeof(string))
+				{
+					foreach (PropertyInfo[] child in LeafPaths(valueType))
+					{
+						yield return new[] { property }.Concat(child).ToArray();
+					}
+				}
+				else
+				{
+					yield return new[] { property };
+				}
+			}
+		}
+
+		private static void SetLeaf(object target, PropertyInfo[] path, int index)
+		{
+			PropertyInfo property = path[index];
+
+			if (index + 1 < path.Length)
+			{
+				object child = property.GetValue(target);
+				SetLeaf(child, path, index + 1);
+				return;
+			}
+
+			Type valueType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+			object value =
+				valueType == typeof(bool) ? true :
+				valueType == typeof(int) ? 1 :
+				valueType == typeof(ulong) ? (ulong)1 :
+				valueType == typeof(string) ? "" :
+				valueType == typeof(Dictionary<string, string>)
+					? new Dictionary<string, string> { ["region"] = "test" } :
+					throw new InvalidOperationException($"Unsupported metrics property type {valueType}.");
+			property.SetValue(target, value);
 		}
 	}
 }

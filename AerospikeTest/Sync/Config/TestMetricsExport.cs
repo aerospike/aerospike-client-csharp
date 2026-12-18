@@ -2476,6 +2476,344 @@ namespace Aerospike.Test
 			    enabled: false
 			""";
 
+		private const string SwitchlessYaml = """
+			version: 1.2.0
+			dynamic:
+			  client:
+			    tend_interval: 5000
+			  metrics:
+			    latency_shift: 2
+			""";
+
+		private const string NestedOnlyYaml = """
+			version: 1.2.0
+			dynamic:
+			  client:
+			    tend_interval: 5000
+			  metrics:
+			    extended:
+			      operational:
+			        enabled: true
+			""";
+
+		private const string OwnedOnYaml = """
+			version: 1.2.0
+			dynamic:
+			  client:
+			    tend_interval: 5000
+			  metrics:
+			    enabled: true
+			    exporter: none
+			    export_interval: 1h
+			""";
+
+		private const string OwnedOffYaml = """
+			version: 1.2.0
+			dynamic:
+			  client:
+			    tend_interval: 5000
+			  metrics:
+			    enabled: false
+			    exporter: none
+			    export_interval: 1h
+			""";
+
+		private const string LegacyOnYaml = """
+			version: 1.2.0
+			dynamic:
+			  client:
+			    tend_interval: 5000
+			  metrics:
+			    enable: true
+			    exporter: none
+			    latency_shift: 2
+			    labels:
+			      region: us-west
+			""";
+
+		[TestMethod]
+		public void ConfigLegacyEnableTrueKeepsOverlayOfEnableMetrics()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(LegacyOnYaml);
+			CountingMetricsListener listener = new();
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Listener = listener,
+				Exporter = MetricsExporterMode.None
+			});
+
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+			Assert.AreEqual(1, listener.EnableCount);
+			Assert.AreEqual(2, scope.Client.Cluster.MetricsPolicy.LatencyShift);
+			Assert.AreEqual("us-west", scope.Client.Cluster.MetricsPolicy.labels["region"]);
+		}
+
+		[TestMethod]
+		public void ConfigIgnoresEnableMetricsWhenEnabledTrue()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(OwnedOnYaml);
+			CountingMetricsListener listener = new();
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Listener = listener,
+				Exporter = MetricsExporterMode.None
+			});
+
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+			Assert.AreEqual(0, listener.EnableCount);
+			Assert.AreNotSame(listener, scope.Client.Cluster.MetricsPolicy.Listener);
+		}
+
+		[TestMethod]
+		public void ConfigIgnoresEnableMetricsWhenEnabledFalse()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(OwnedOffYaml);
+			CountingMetricsListener listener = new();
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Listener = listener,
+				Exporter = MetricsExporterMode.None
+			});
+
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+			Assert.AreEqual(0, listener.EnableCount);
+		}
+
+		[TestMethod]
+		public void ConfigIgnoresDisableMetricsWhenEnabledTrue()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(OwnedOnYaml);
+
+			scope.Client.DisableMetrics();
+
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+		}
+
+		[TestMethod]
+		public void ConfigNestedKeysOnlySectionOwnsState()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(NestedOnlyYaml);
+			CountingMetricsListener listener = new();
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Listener = listener,
+				Exporter = MetricsExporterMode.None
+			});
+
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+			Assert.AreEqual(0, listener.EnableCount);
+		}
+
+		[TestMethod]
+		public void MetricsReloadAddingSectionWithoutSwitchTurnsApiMetricsOff()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			CountingExporter exporter = new();
+			MetricsPolicy policy = new()
+			{
+				Exporter = MetricsExporterMode.Custom,
+				ExportInterval = TimeSpan.FromHours(1)
+			};
+			policy.AddExporter(exporter);
+			scope.Client.EnableMetrics(policy);
+
+			scope.RewriteYaml(SwitchlessYaml);
+
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+			Assert.AreEqual(2, scope.Client.Cluster.MetricsPolicy.LatencyShift);
+			Assert.AreEqual(1, exporter.Count);
+		}
+
+		[TestMethod]
+		public void MetricsReloadChangingEnabledAppliesFileState()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(OwnedOnYaml);
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+
+			scope.RewriteYaml(OwnedOffYaml);
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+
+			scope.RewriteYaml(OwnedOnYaml);
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+
+			scope.RewriteYaml(SwitchlessYaml);
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+		}
+
+		[TestMethod]
+		public void MetricsReloadRemovingOwnedSectionTurnsMetricsOffAndFreesApi()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			MetricsPolicy basePolicy = scope.Client.Cluster.MetricsPolicy;
+			string reportDir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-owned-{Guid.NewGuid():N}");
+
+			scope.RewriteYaml(OwnedOnFileYaml(reportDir));
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+			int before = recorder.WriteCount;
+
+			scope.RewriteYaml(QuietYaml);
+
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+			Assert.AreEqual(before + 1, recorder.WriteCount);
+			AssertPolicyMatches(basePolicy, scope.Client.Cluster.MetricsPolicy);
+
+			MetricsPolicy apiPolicy = new()
+			{
+				Exporter = MetricsExporterMode.None
+			};
+			scope.Client.EnableMetrics(apiPolicy);
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+			scope.Client.DisableMetrics();
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+		}
+
+		[TestMethod]
+		public void ConfigLegacyEnableTrueRefusesDisableMetrics()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(LegacyOnYaml);
+
+			scope.Client.DisableMetrics();
+
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+		}
+
+		[TestMethod]
+		public void MetricsExplicitEnableWithoutSectionSurvivesReloadWithoutSection()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None
+			});
+
+			scope.RewriteYaml(QuietYamlWithTend(4500));
+
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+		}
+
+		[TestMethod]
+		public void ConfigOwnedSectionLogsWarningForIgnoredCalls()
+		{
+			List<string> warnings = new();
+			int testThreadId = Environment.CurrentManagedThreadId;
+			Log.SetLevel(Log.Level.WARN);
+			Log.SetCallback((level, message) =>
+			{
+				if (level == Log.Level.WARN &&
+					Environment.CurrentManagedThreadId == testThreadId)
+				{
+					warnings.Add(message);
+				}
+			});
+
+			try
+			{
+				using (ConfigClientScope owned = ConfigClientScope.Create(OwnedOnYaml))
+				{
+					owned.Client.DisableMetrics();
+				}
+
+				using ConfigClientScope switchless =
+					ConfigClientScope.Create(SwitchlessYaml);
+				switchless.Client.EnableMetrics(new MetricsPolicy
+				{
+					Exporter = MetricsExporterMode.None
+				});
+			}
+			finally
+			{
+				Log.SetCallback(null);
+				Log.SetLevel(Log.Level.INFO);
+			}
+
+			Assert.AreEqual(2, warnings.Count);
+			Assert.IsTrue(warnings.All(message => message.Contains("ignored")));
+		}
+
+		[TestMethod]
+		public void MetricsReloadRemovingLegacyEnableSectionKeepsState()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(LegacyOnYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			MetricsPolicy basePolicy = new();
+
+			scope.RewriteYaml(QuietYaml);
+
+			Assert.IsTrue(scope.Client.Cluster.MetricsEnabled);
+			AssertPolicyMatches(basePolicy, scope.Client.Cluster.MetricsPolicy);
+			scope.Client.DisableMetrics();
+			Assert.IsFalse(scope.Client.Cluster.MetricsEnabled);
+		}
+
+		[TestMethod]
+		public void MetricsInitialLoadSectionWithoutSwitchStartsOff()
+		{
+			using (ConfigClientScope good =
+				ConfigClientScope.Create(ConfigTestHelpers.GoodConfigYaml))
+			{
+				Assert.IsFalse(good.Client.Cluster.MetricsEnabled);
+				Assert.AreEqual(2, good.Client.Cluster.MetricsPolicy.LatencyShift);
+			}
+
+			using ConfigClientScope switchless =
+				ConfigClientScope.Create(SwitchlessYaml);
+			Assert.IsFalse(switchless.Client.Cluster.MetricsEnabled);
+			Assert.AreEqual(2, switchless.Client.Cluster.MetricsPolicy.LatencyShift);
+		}
+
+		private static string OwnedOnFileYaml(string reportDir)
+		{
+			return $"""
+				version: 1.2.0
+				dynamic:
+				  client:
+				    tend_interval: 5000
+				  metrics:
+				    enabled: true
+				    exporter: file
+				    report_dir: "{reportDir}"
+				    export_interval: 1h
+				""";
+		}
+
+		private static string QuietYamlWithTend(int tendInterval)
+		{
+			return $"""
+				version: 1.2.0
+				dynamic:
+				  client:
+				    tend_interval: {tendInterval}
+				""";
+		}
+
+		private static void AssertPolicyMatches(MetricsPolicy expected, MetricsPolicy actual)
+		{
+			Assert.AreEqual(expected.ResolveExporterMode(), actual.ResolveExporterMode());
+			Assert.AreEqual(expected.ReportDir, actual.ReportDir);
+			Assert.AreEqual(expected.ReportSizeLimit, actual.ReportSizeLimit);
+			Assert.AreEqual(expected.ExportInterval, actual.ExportInterval);
+			Assert.AreEqual(expected.LatencyUnit, actual.LatencyUnit);
+			Assert.AreEqual(expected.LatencyColumns, actual.LatencyColumns);
+			Assert.AreEqual(expected.LatencyShift, actual.LatencyShift);
+			Assert.AreEqual(expected.OperationalEnabled, actual.OperationalEnabled);
+			Assert.AreEqual(expected.UsageEnabled, actual.UsageEnabled);
+			Assert.AreSame(expected.Listener, actual.Listener);
+			CollectionAssert.AreEqual(
+				expected.Exporters.ToArray(),
+				actual.Exporters.ToArray());
+		}
+
 		private static MetricsPolicy OmittedExporterPolicy(params IMetricsExporter[] exporters)
 		{
 			MetricsPolicy policy = new()
@@ -4163,6 +4501,28 @@ namespace Aerospike.Test
 			}
 		}
 
+		private sealed class CountingMetricsListener : IMetricsListener
+		{
+			internal int EnableCount { get; private set; }
+
+			public void OnEnable(Cluster cluster, MetricsPolicy policy)
+			{
+				EnableCount++;
+			}
+
+			public void OnSnapshot(Cluster cluster)
+			{
+			}
+
+			public void OnNodeClose(Node node)
+			{
+			}
+
+			public void OnDisable(Cluster cluster)
+			{
+			}
+		}
+
 		private sealed class ThrowingEnableListener : IMetricsListener
 		{
 			public void OnEnable(Cluster cluster, MetricsPolicy policy) =>
@@ -4314,6 +4674,21 @@ namespace Aerospike.Test
 				$"as-metrics-stub-{Guid.NewGuid():N}");
 
 			internal List<string> Dirs { get; } = new();
+
+			internal int WriteCount
+			{
+				get
+				{
+					if (!Directory.Exists(dir))
+					{
+						return 0;
+					}
+
+					return Directory.GetFiles(dir, "metrics-*.log")
+						.SelectMany(File.ReadAllLines)
+						.Count(line => !line.Contains(" header(2) "));
+				}
+			}
 
 			internal MetricsWriter Create(
 				string reportDir,

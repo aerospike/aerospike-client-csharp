@@ -139,11 +139,19 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Enable extended periodic cluster and node latency metrics.
+		/// When the client uses a config file that has a metrics section, the file owns the metrics
+		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
+		/// section with the legacy enable key keeps its earlier rule: this call is refused when
+		/// enable is false.
 		/// </summary>
 		void EnableMetrics(MetricsPolicy metricsPolicy);
 
 		/// <summary>
 		/// Disable extended periodic cluster and node latency metrics.
+		/// When the client uses a config file that has a metrics section, the file owns the metrics
+		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
+		/// section with the legacy enable key keeps its earlier rule: this call is refused when
+		/// enable is true.
 		/// </summary>
 		void DisableMetrics();
 
