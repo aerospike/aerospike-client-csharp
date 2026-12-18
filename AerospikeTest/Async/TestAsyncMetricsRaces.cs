@@ -298,6 +298,46 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsAsyncBatchSubBatchRetryOnSameNodeRecordsOneSampleCoveringRetries()
+		{
+			const string secondNamespace = "metrics-record-ns2";
+			ScriptedMetricsClock clock = new();
+			using MetricsRecordTestServer server =
+				new("BB9METRICSREC01", ResultCode.DEVICE_OVERLOAD);
+			server.OnRecordRequest = _ => clock.Advance(TimeSpan.FromMilliseconds(30));
+			using AsyncClient scripted = MetricsRecordTestServer.CreateAsyncClient(
+				[SuiteHelpers.ns, secondNamespace],
+				server);
+			MetricsPolicy policy = MetricsRecordTestServer.CreateMetricsPolicy(1);
+			scripted.EnableMetrics(policy);
+			Node node = scripted.Cluster.Nodes[0];
+			MetricsStore store = MetricsRecordTestServer.InstallStore(scripted.Cluster, policy, clock);
+			BatchPolicy batchPolicy = new()
+			{
+				maxRetries = 2,
+				sleepBetweenRetries = 0,
+				socketTimeout = 3_000,
+				totalTimeout = 3_000
+			};
+
+			scripted.Get(
+				batchPolicy,
+				CancellationToken.None,
+				[
+					new Key(SuiteHelpers.ns, SuiteHelpers.set, "async-same-node-retry"),
+					new Key(secondNamespace, SuiteHelpers.set, "async-same-node-retry")
+				]).GetAwaiter().GetResult();
+
+			Assert.AreEqual(2, server.RecordRequests);
+			Assert.AreEqual(1L, node.GetErrorCount());
+
+			foreach (string ns in new[] { SuiteHelpers.ns, secondNamespace })
+			{
+				MetricsRecordChecks.AssertOneSample(store, node, ns, row => row.Batch, 60, 30);
+			}
+		}
+
+		[TestMethod]
 		public void NodeCountersCountFailuresWithMetricsNeverEnabledAsync()
 		{
 			AsyncClientPolicy policy = new()

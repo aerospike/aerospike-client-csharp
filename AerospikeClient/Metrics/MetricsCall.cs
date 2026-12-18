@@ -159,15 +159,17 @@ namespace Aerospike.Client
 		/// <summary>
 		/// Start one RPC attempt. A call that is not sampled, and a count-only call, record no
 		/// attempt, so the result is null. The namespace list is null when the attempt has one
-		/// namespace.
+		/// namespace. A carried start of 0 reads the clock. Another value is the start of the
+		/// first attempt of a batch sub-batch that retries on the same node.
 		/// </summary>
 		internal MetricsAttempt BeginAttempt(
 			string ns,
 			IReadOnlyList<string> namespaces,
-			LatencyType latencyType)
+			LatencyType latencyType,
+			long carriedStart = 0)
 		{
 			return sampled && !IsCountOnly(operation)
-				? new MetricsAttempt(store, ns, namespaces, latencyType)
+				? new MetricsAttempt(store, ns, namespaces, latencyType, carriedStart)
 				: null;
 		}
 
@@ -368,15 +370,18 @@ namespace Aerospike.Client
 			MetricsStore store,
 			string ns,
 			IReadOnlyList<string> namespaces,
-			LatencyType latencyType)
+			LatencyType latencyType,
+			long carriedStart)
 		{
 			this.store = store;
 			this.ns = ns;
 			this.namespaces = NormalizeNamespaces(namespaces);
 			bytesNamespace = this.namespaces?.Count > 1 ? string.Empty : ns;
 			this.latencyType = latencyType;
-			startTimestamp = store.Clock.GetTimestamp();
+			startTimestamp = carriedStart != 0 ? carriedStart : store.Clock.GetTimestamp();
 		}
+
+		internal long StartTimestamp => startTimestamp;
 
 		internal void AddBytes(long inCount, long outCount)
 		{

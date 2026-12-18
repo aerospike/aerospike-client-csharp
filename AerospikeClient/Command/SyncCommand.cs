@@ -33,6 +33,8 @@ namespace Aerospike.Client
 		private Node commandMetricsNode;
 		private bool commandMetricsStarted;
 		private bool commandMetricsClientTimeout;
+		private Node subBatchNode;
+		private long subBatchStart;
 		private bool queryServerMetrics;
 		private MetricsCall queryMetrics;
 		private readonly CommandOrigin origin;
@@ -140,7 +142,7 @@ namespace Aerospike.Client
 					commandMetricsNode = node;
 					commandMetricsAttempt = metricsLatencyType == LatencyType.NONE
 						? null
-						: metricsCall.BeginAttempt(ns, metricsNamespaces, metricsLatencyType);
+						: BeginCommandAttempt(node);
 
 					if (staleBytesOut > 0)
 					{
@@ -489,6 +491,28 @@ namespace Aerospike.Client
 			exception.Iteration = iteration;
 			exception.SetInDoubt(IsWrite(), commandSentCounter);
 			throw exception;
+		}
+
+		/// <summary>
+		/// A batch retry on the same node continues the timer of its sub-batch, so one latency
+		/// sample covers the retries. A retry on another node starts a new timer. An unsampled
+		/// call has no attempt, so the carried start stays 0 and no clock is read.
+		/// </summary>
+		private MetricsAttempt BeginCommandAttempt(Node node)
+		{
+			if (metricsLatencyType != LatencyType.BATCH)
+			{
+				return metricsCall.BeginAttempt(ns, metricsNamespaces, metricsLatencyType);
+			}
+
+			MetricsAttempt attempt = metricsCall.BeginAttempt(
+				ns,
+				metricsNamespaces,
+				metricsLatencyType,
+				node == subBatchNode ? subBatchStart : 0);
+			subBatchNode = node;
+			subBatchStart = attempt?.StartTimestamp ?? 0;
+			return attempt;
 		}
 
 		private protected void StartCommandMetrics()

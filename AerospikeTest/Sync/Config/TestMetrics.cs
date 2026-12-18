@@ -1726,6 +1726,152 @@ namespace Aerospike.Test
 			public void OnFailure(AerospikeException.Commit exception) => Done.TrySetResult();
 		}
 
+		private const string SecondNamespace = "metrics-record-ns2";
+		private static readonly TimeSpan AttemptTime = TimeSpan.FromMilliseconds(30);
+
+		private static BatchPolicy RetryBatchPolicy()
+		{
+			return new BatchPolicy
+			{
+				maxRetries = 2,
+				sleepBetweenRetries = 0,
+				socketTimeout = 3_000,
+				totalTimeout = 3_000
+			};
+		}
+
+		private static Key[] TwoNamespaceKeys(string name)
+		{
+			return
+			[
+				new Key(SuiteHelpers.ns, SuiteHelpers.set, name),
+				new Key(SecondNamespace, SuiteHelpers.set, name)
+			];
+		}
+
+		// A batch of one key runs as a single-record command, so a batch needs two keys.
+		private static Key[] SameNamespaceKeys(string name)
+		{
+			return
+			[
+				new Key(SuiteHelpers.ns, SuiteHelpers.set, name + "-1"),
+				new Key(SuiteHelpers.ns, SuiteHelpers.set, name + "-2")
+			];
+		}
+
+		[TestMethod]
+		public void MetricsBatchSubBatchRetryOnSameNodeRecordsOneSampleCoveringRetries()
+		{
+			ScriptedMetricsClock clock = new();
+			using MetricsRecordTestServer server =
+				new("BB9METRICSREC01", ResultCode.DEVICE_OVERLOAD);
+			server.OnRecordRequest = _ => clock.Advance(AttemptTime);
+			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
+				[SuiteHelpers.ns, SecondNamespace],
+				server);
+			MetricsPolicy policy = MetricsRecordTestServer.CreateMetricsPolicy(1);
+			scripted.EnableMetrics(policy);
+			Node node = scripted.Cluster.Nodes[0];
+			MetricsStore store = MetricsRecordTestServer.InstallStore(scripted.Cluster, policy, clock);
+
+			scripted.Get(RetryBatchPolicy(), TwoNamespaceKeys("same-node-retry"));
+
+			Assert.AreEqual(2, server.RecordRequests);
+			// The failed attempt counts one error. The retry and its success add no error.
+			Assert.AreEqual(1L, node.GetErrorCount());
+
+			foreach (string ns in new[] { SuiteHelpers.ns, SecondNamespace })
+			{
+				MetricsRecordChecks.AssertOneSample(store, node, ns, row => row.Batch, 60, 30);
+			}
+
+			// Bytes come from the successful attempt only: a call without a failure adds the same.
+			NodeMetricsSnapshot afterRetry = MetricsTestState.ReadNodes(store)[node.Name];
+			long retriedBytes = afterRetry.Namespaces.Sum(row => row.BytesOut);
+			Assert.IsTrue(retriedBytes > 0);
+
+			scripted.Get(RetryBatchPolicy(), TwoNamespaceKeys("same-node-retry"));
+
+			Assert.AreEqual(3, server.RecordRequests);
+			Assert.AreEqual(
+				2 * retriedBytes,
+				MetricsTestState.ReadNodes(store)[node.Name].Namespaces.Sum(row => row.BytesOut));
+		}
+
+		[TestMethod]
+		public void MetricsBatchSubBatchRetryOnAnotherNodeStartsNewSample()
+		{
+			ScriptedMetricsClock clock = new();
+			// The first request fails the batch. The single-key read that follows fails once too.
+			using MetricsRecordTestServer first = new(
+				"BB9METRICSREC01",
+				ResultCode.DEVICE_OVERLOAD,
+				ResultCode.DEVICE_OVERLOAD);
+			using MetricsRecordTestServer second = new("BB9METRICSREC02");
+			first.OnRecordRequest = _ => clock.Advance(AttemptTime);
+			second.OnRecordRequest = _ => clock.Advance(AttemptTime);
+			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
+				[SuiteHelpers.ns],
+				first,
+				second);
+			MetricsPolicy policy = MetricsRecordTestServer.CreateMetricsPolicy(1);
+			scripted.EnableMetrics(policy);
+			Node firstNode = scripted.Cluster.Nodes.Single(node => node.Name == first.NodeName);
+			Node secondNode = scripted.Cluster.Nodes.Single(node => node.Name == second.NodeName);
+			MetricsStore store = MetricsRecordTestServer.InstallStore(scripted.Cluster, policy, clock);
+
+			scripted.Get(RetryBatchPolicy(), SameNamespaceKeys("another-node-retry"));
+
+			// The retry moved to the second node. That sub-batch has its own timer.
+			Assert.AreEqual(1, first.RecordRequests);
+			Assert.AreEqual(1, second.RecordRequests);
+			MetricsRecordChecks.AssertOneSample(store, secondNode, SuiteHelpers.ns, row => row.Batch, 30, 60);
+			MetricsRecordChecks.AssertNoSample(store, firstNode, SuiteHelpers.ns, row => row.Batch);
+
+			// A single-key retry on the same node times only the last attempt.
+			Policy readPolicy = new()
+			{
+				replica = Replica.MASTER,
+				maxRetries = 2,
+				sleepBetweenRetries = 0,
+				socketTimeout = 3_000,
+				totalTimeout = 3_000
+			};
+			scripted.Get(readPolicy, new Key(SuiteHelpers.ns, SuiteHelpers.set, "single-key-retry"));
+
+			Assert.AreEqual(3, first.RecordRequests);
+			MetricsRecordChecks.AssertOneSample(store, firstNode, SuiteHelpers.ns, row => row.Read, 30, 60);
+		}
+
+		[TestMethod]
+		public void MetricsBatchSubBatchRetryUnsampledRecordsNothingAndReadsNoClock()
+		{
+			ScriptedMetricsClock clock = new();
+			// The first request opens the pooled connection. The batch call then reuses it.
+			using MetricsRecordTestServer server =
+				new("BB9METRICSREC01", ResultCode.OK, ResultCode.DEVICE_OVERLOAD);
+			server.OnRecordRequest = _ => clock.Advance(AttemptTime);
+			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
+				[SuiteHelpers.ns],
+				server);
+			scripted.Get(RetryBatchPolicy(), [new Key(SuiteHelpers.ns, SuiteHelpers.set, "unsampled-warmup")]);
+			MetricsPolicy policy = MetricsRecordTestServer.CreateMetricsPolicy(0);
+			scripted.EnableMetrics(policy);
+			Node node = scripted.Cluster.Nodes[0];
+			MetricsStore store = MetricsRecordTestServer.InstallStore(scripted.Cluster, policy, clock);
+			long errorsBefore = node.GetErrorCount();
+			int readsBefore = clock.TimestampReads;
+
+			scripted.Get(RetryBatchPolicy(), SameNamespaceKeys("unsampled-retry"));
+
+			Assert.AreEqual(3, server.RecordRequests);
+			Assert.AreEqual(readsBefore, clock.TimestampReads);
+			MetricsRecordChecks.AssertNoSample(store, node, SuiteHelpers.ns, row => row.Batch);
+			Assert.AreEqual(0L, MetricsTestState.ReadCluster(store).Latency.Batch.Sum());
+			// The always-on node counter still counts the failed attempt.
+			Assert.AreEqual(errorsBefore + 1, node.GetErrorCount());
+		}
+
 		[TestMethod]
 		public void MetricsBlockingSetupFailureDoesNotRecordSuccessLatency()
 		{

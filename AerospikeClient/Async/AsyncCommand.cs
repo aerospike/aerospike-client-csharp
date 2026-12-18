@@ -90,6 +90,8 @@ namespace Aerospike.Client
 		private ConnectionOpen connectionMetrics;
 		private int openingConnection;
 		private IReadOnlyList<string> metricsNamespaces;
+		private Node subBatchNode;
+		private long subBatchStart;
 
 		/// <summary>
 		/// Default Constructor.
@@ -152,6 +154,8 @@ namespace Aerospike.Client
 			this.queryServerMetrics = other.queryServerMetrics;
 			this.origin = other.origin;
 			this.metricsNamespaces = other.metricsNamespaces;
+			this.subBatchNode = other.subBatchNode;
+			this.subBatchStart = other.subBatchStart;
 			// Match counter so a pre-send ConnectionFailed on the retry cannot rewind prior sends.
 			this.commandSentCounterBeforeSend = other.commandSentCounter;
 			this.vectorSupported = other.vectorSupported;
@@ -335,7 +339,7 @@ namespace Aerospike.Client
 				node = (AsyncNode)GetNode(cluster);
 				commandMetricsAttempt = metricsLatencyType == LatencyType.NONE
 					? null
-					: metricsCall.BeginAttempt(ns, metricsNamespaces, metricsLatencyType);
+					: BeginCommandAttempt(node);
 				node.ValidateErrorCount();
 
 				conn = node.GetAsyncConnection();
@@ -1383,6 +1387,28 @@ namespace Aerospike.Client
 					queryServerMetrics = new QueryServerMetricsState(queryMetrics);
 				}
 			}
+		}
+
+		/// <summary>
+		/// A batch retry on the same node continues the timer of its sub-batch, so one latency
+		/// sample covers the retries. A retry on another node starts a new timer. An unsampled
+		/// call has no attempt, so the carried start stays 0 and no clock is read.
+		/// </summary>
+		private MetricsAttempt BeginCommandAttempt(Node attemptNode)
+		{
+			if (metricsLatencyType != LatencyType.BATCH)
+			{
+				return metricsCall.BeginAttempt(ns, metricsNamespaces, metricsLatencyType);
+			}
+
+			MetricsAttempt attempt = metricsCall.BeginAttempt(
+				ns,
+				metricsNamespaces,
+				metricsLatencyType,
+				attemptNode == subBatchNode ? subBatchStart : 0);
+			subBatchNode = attemptNode;
+			subBatchStart = attempt?.StartTimestamp ?? 0;
+			return attempt;
 		}
 
 		private void AddCommandMetricsRetry()
