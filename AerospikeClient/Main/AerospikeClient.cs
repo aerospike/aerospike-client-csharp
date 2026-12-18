@@ -651,7 +651,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginApiMetrics(
-					MetricsOperation.CountOnly,
+					MetricsOperation.CountOnlyData,
 					ApiExecutionMode.Blocking);
 			TxnRoll tr = new(cluster, txn);
 
@@ -694,7 +694,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginApiMetrics(
-					MetricsOperation.CountOnly,
+					MetricsOperation.CountOnlyData,
 					ApiExecutionMode.Blocking);
 			TxnRoll tr = new(cluster, txn);
 
@@ -2577,7 +2577,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginApiMetrics(
-					MetricsOperation.CountOnly,
+					MetricsOperation.CountOnlyData,
 					ApiExecutionMode.Background);
 			if (policy == null)
 			{
@@ -2625,7 +2625,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginApiMetrics(
-					MetricsOperation.CountOnly,
+					MetricsOperation.CountOnlyData,
 					ApiExecutionMode.Background);
 			if (policy == null)
 			{

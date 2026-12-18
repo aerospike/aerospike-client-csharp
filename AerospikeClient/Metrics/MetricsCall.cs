@@ -43,6 +43,7 @@ namespace Aerospike.Client
 		Batch,
 		Query,
 		CountOnly,
+		CountOnlyData,
 		Uninstrumented
 	}
 
@@ -123,7 +124,7 @@ namespace Aerospike.Client
 			this.executionMode = executionMode;
 			sampled = true;
 			queryMetrics = operation == MetricsOperation.Query;
-			startTimestamp = operation != MetricsOperation.CountOnly
+			startTimestamp = !IsCountOnly(operation)
 				? store.Clock.GetTimestamp()
 				: 0;
 		}
@@ -139,9 +140,17 @@ namespace Aerospike.Client
 			operation = MetricsOperation.Uninstrumented;
 		}
 
+		/// <summary>
+		/// CountOnly counts only the sampled command. CountOnlyData also counts API usage,
+		/// because the call runs a data command. Neither records latency or attempts.
+		/// </summary>
+		private static bool IsCountOnly(MetricsOperation operation) =>
+			operation == MetricsOperation.CountOnly ||
+			operation == MetricsOperation.CountOnlyData;
+
 		internal bool Sampled => sampled;
 		internal bool QueryMetricsEnabled => queryMetrics;
-		internal bool CountOnly => operation == MetricsOperation.CountOnly;
+		internal bool CountOnly => IsCountOnly(operation);
 		internal bool CommandOwnsCall =>
 			executionMode == ApiExecutionMode.Deferred &&
 			(operation == MetricsOperation.Read ||
@@ -157,7 +166,7 @@ namespace Aerospike.Client
 			IReadOnlyList<string> namespaces,
 			LatencyType latencyType)
 		{
-			return sampled && operation != MetricsOperation.CountOnly
+			return sampled && !IsCountOnly(operation)
 				? new MetricsAttempt(store, ns, namespaces, latencyType)
 				: null;
 		}

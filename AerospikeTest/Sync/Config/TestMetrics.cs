@@ -1582,6 +1582,151 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsUsageSkipsNonDataCountOnlyCalls()
+		{
+			client.DisableMetrics();
+			client.EnableMetrics(CreateInternalPolicy());
+
+			try
+			{
+				Action[] calls =
+				[
+					() => client.SetXDRFilter(
+						null,
+						"metrics-usage-missing-dc",
+						SuiteHelpers.ns,
+						Exp.Build(Exp.Val(true))),
+					() => client.RemoveUdf(null, "metrics-usage-missing.lua"),
+					() => client.DropIndex(
+						null,
+						SuiteHelpers.ns,
+						"metrics-usage-set",
+						"metrics_usage_missing_index"),
+					() => client.Truncate(null, SuiteHelpers.ns, "metrics-usage-truncate", null)
+				];
+
+				foreach (Action call in calls)
+				{
+					MetricsSnapshot before = client.GetMetricsSnapshot();
+
+					try
+					{
+						call();
+					}
+					catch (AerospikeException)
+					{
+						// The target does not exist. The usage rule does not depend on the result.
+					}
+
+					MetricsSnapshot after = client.GetMetricsSnapshot();
+					Assert.AreEqual(before.Usage.ApiBlocking, after.Usage.ApiBlocking);
+					Assert.AreEqual(before.Usage.ApiDeferred, after.Usage.ApiDeferred);
+					Assert.AreEqual(before.Usage.ApiBackground, after.Usage.ApiBackground);
+					Assert.AreEqual(
+						before.Cluster.CommandCount + 1,
+						after.Cluster.CommandCount);
+				}
+			}
+			finally
+			{
+				client.DisableMetrics();
+			}
+		}
+
+		[TestMethod]
+		public async Task MetricsUsageKeepsDataCountOnlyCalls()
+		{
+			client.DisableMetrics();
+			client.EnableMetrics(CreateInternalPolicy());
+
+			try
+			{
+				Statement statement = new();
+				statement.SetNamespace(SuiteHelpers.ns);
+				statement.SetSetName("metrics-usage-data");
+
+				AssertDataCall(() => client.Commit(new Txn()), blocking: 1, background: 0);
+				AssertDataCall(() => client.Abort(new Txn()), blocking: 1, background: 0);
+				AssertDataCall(
+					() => client.Execute(
+						null,
+						statement,
+						Operation.Put(new Bin("metrics-usage", 1))),
+					blocking: 0,
+					background: 1);
+				AssertDataCall(
+					() => client.Execute(
+						null,
+						statement,
+						"metrics-usage-missing",
+						"missing"),
+					blocking: 0,
+					background: 1);
+			}
+			finally
+			{
+				client.DisableMetrics();
+			}
+
+			AsyncClient asyncClient = (AsyncClient)SuiteHelpers.asyncClient;
+			asyncClient.DisableMetrics();
+			asyncClient.EnableMetrics(CreateInternalPolicy());
+
+			try
+			{
+				MetricsSnapshot before = asyncClient.GetMetricsSnapshot();
+				await RunAsyncTxnCall((listener) => asyncClient.Commit(listener, new Txn()));
+				await RunAsyncTxnCall((listener) => asyncClient.Abort(listener, new Txn()));
+
+				MetricsSnapshot after = asyncClient.GetMetricsSnapshot();
+				Assert.AreEqual(before.Usage.ApiDeferred + 2, after.Usage.ApiDeferred);
+				Assert.AreEqual(before.Cluster.CommandCount + 2, after.Cluster.CommandCount);
+			}
+			finally
+			{
+				asyncClient.DisableMetrics();
+			}
+		}
+
+		private void AssertDataCall(Action call, long blocking, long background)
+		{
+			MetricsSnapshot before = client.GetMetricsSnapshot();
+
+			try
+			{
+				call();
+			}
+			catch (AerospikeException)
+			{
+				// The usage rule does not depend on the result.
+			}
+
+			MetricsSnapshot after = client.GetMetricsSnapshot();
+			Assert.AreEqual(before.Usage.ApiBlocking + blocking, after.Usage.ApiBlocking);
+			Assert.AreEqual(before.Usage.ApiBackground + background, after.Usage.ApiBackground);
+			Assert.AreEqual(before.Cluster.CommandCount + 1, after.Cluster.CommandCount);
+		}
+
+		private static async Task RunAsyncTxnCall(Action<TxnCompletion> start)
+		{
+			TxnCompletion listener = new();
+			start(listener);
+			await listener.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+		}
+
+		private sealed class TxnCompletion : CommitListener, AbortListener
+		{
+			internal readonly TaskCompletionSource Done =
+				new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+			public void OnSuccess(CommitStatus.CommitStatusType status) => Done.TrySetResult();
+
+			public void OnSuccess(AbortStatus.AbortStatusType status) => Done.TrySetResult();
+
+			public void OnFailure(AerospikeException.Commit exception) => Done.TrySetResult();
+		}
+
+		[TestMethod]
 		public void MetricsBlockingSetupFailureDoesNotRecordSuccessLatency()
 		{
 			client.DisableMetrics();

@@ -201,7 +201,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginApiMetrics(
-					MetricsOperation.CountOnly,
+					MetricsOperation.CountOnlyData,
 					ApiExecutionMode.Deferred);
 			AsyncTxnRoll atr = new(
 				cluster, mergedTxnVerifyPolicyDefault, mergedTxnRollPolicyDefault, txn
@@ -258,7 +258,7 @@ namespace Aerospike.Client
 		{
 			using ApiMetricsCall metrics =
 				cluster.BeginApiMetrics(
-					MetricsOperation.CountOnly,
+					MetricsOperation.CountOnlyData,
 					ApiExecutionMode.Deferred);
 			AsyncTxnRoll atr = new(cluster, null, mergedTxnRollPolicyDefault, txn);
 

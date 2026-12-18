@@ -668,7 +668,12 @@ namespace Aerospike.Client
 			}
 
 			MetricsSettings current = config;
-			AddUsageAdmitted(mode, current);
+
+			// A CountOnly call is not a data command, so it adds no usage.
+			if (operation != MetricsOperation.CountOnly)
+			{
+				AddUsageAdmitted(mode, current);
+			}
 
 			if (!current.OperationalEnabled || !Sample(current))
 			{
