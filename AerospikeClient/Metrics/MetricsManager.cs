@@ -478,7 +478,7 @@ namespace Aerospike.Client
 			}
 
 			// The join comes before the final snapshot: a periodic cycle that runs later would
-			// acknowledge or export a departed line that the final export also sends.
+			// mark as delivered or export a departed line that the final export also sends.
 			Reporter?.Stop();
 			Reporter = null;
 			RetireInactiveNodes();
@@ -785,26 +785,39 @@ namespace Aerospike.Client
 				return;
 			}
 
-			bool allSucceeded = true;
+			MetricsDepartureCapture capture = snapshot.Departures;
+			object[] targets = new object[current.Length];
 			MetricsManager previous = exportingManager;
 			exportingManager = this;
 
 			try
 			{
-				foreach (ExporterSlot slot in current)
+				// Each exporter gets the departed nodes that it has not exported yet, and moves
+				// its own mark after a good export. A skipped or failed exporter keeps its mark.
+				for (int i = 0; i < current.Length; i++)
 				{
-					allSucceeded &= slot.Export(snapshot, final);
+					object key = ProgressKey(current[i].Exporter);
+					targets[i] = key;
+
+					if (current[i].Export(snapshot.ForExporter(key), final))
+					{
+						capture?.Store?.MarkDeparturesDelivered(key, capture);
+					}
 				}
 			}
 			finally
 			{
 				exportingManager = previous;
 			}
+			capture?.Store?.CompleteDepartures(targets);
+		}
 
-			if (allSucceeded)
-			{
-				snapshot.Departures?.Store?.AcknowledgeDepartures(snapshot.Departures);
-			}
+		/// <summary>
+		/// The built-in file writer keeps one key when a reload builds a new writer object.
+		/// </summary>
+		private object ProgressKey(IMetricsExporter exporter)
+		{
+			return ReferenceEquals(exporter, FileWriter) ? MetricsStore.FileWriterKey : exporter;
 		}
 
 		// ---- Snapshots ----
@@ -883,9 +896,16 @@ namespace Aerospike.Client
 			}
 
 			// A departed name that is also in the node array is hidden: the array is
-			// published before the added nodes attach to the store.
-			List<NodeMetricsSnapshot> departedNodes = departures.Nodes
+			// published before the added nodes attach to the store. A hidden entry stays
+			// pending, so no exporter marks it as delivered until the name leaves the array.
+			List<DepartedEntry> visibleDeparted = departures.Nodes
 				.Where(departed => !activeByName.ContainsKey(departed.Name))
+				.ToList();
+			departures.LimitToVisible(
+				new HashSet<string>(
+					visibleDeparted.Select(departed => departed.Name),
+					StringComparer.Ordinal));
+			List<NodeMetricsSnapshot> departedNodes = visibleDeparted
 				.Select(departed => departed.Final.Snapshot(departed.Runtime, shape, operational))
 				.ToList();
 

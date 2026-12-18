@@ -1992,61 +1992,472 @@ namespace Aerospike.Test
 		[TestMethod]
 		public void MetricsDepartedNodesStayPendingWhileAnExporterIsSuspended()
 		{
-			using ConfigClientScope scope = ConfigClientScope.Create("""
-				version: 1.2.0
-				dynamic:
-				  client:
-				    tend_interval: 5000
-				""");
+			using ConfigClientScope scope = CreateDepartureScope();
 			Node node = scope.Client.Cluster.Nodes[0];
 			string name = node.Name;
-			ScriptedExporter working = new(_ => false, name);
-			bool recovered = false;
-			ScriptedExporter suspended = new(_ => !recovered);
-			MetricsPolicy policy = new()
-			{
-				Exporter = MetricsExporterMode.Custom,
-				ExportInterval = TimeSpan.FromHours(1)
-			};
-			policy.AddExporter(working);
-			policy.AddExporter(suspended);
-			scope.Client.EnableMetrics(policy);
-			MethodInfo removeNodes = typeof(Cluster).GetMethod(
-				"RemoveNodes",
-				BindingFlags.Instance | BindingFlags.NonPublic);
-			removeNodes.Invoke(
-				scope.Client.Cluster,
-				[new HashSet<Node>(ReferenceEqualityComparer.Instance) { node }]);
-			MethodInfo exportCycle = typeof(MetricsManager).GetMethod(
-				"ExportCycle",
-				BindingFlags.Instance | BindingFlags.NonPublic);
-			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
-			int recoveredCycle = 0;
+			DepartureRecorder working = new();
+			DepartureRecorder suspended = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, suspended));
+			RemoveNode(scope.Client.Cluster, node);
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
 
 			for (int cycle = 1; cycle <= 30; cycle++)
 			{
-				if (cycle == 6)
-				{
-					recovered = true;
-				}
-				working.Cycle = cycle;
-				suspended.Cycle = cycle;
-				exportCycle.Invoke(manager, null);
-
-				if (recovered && recoveredCycle == 0 && suspended.LastSucceeded)
-				{
-					recoveredCycle = cycle;
-				}
+				suspended.Fail = cycle < 6;
+				driver.Run(1, working, suspended);
 			}
 
-			// A skipped or failed exporter counts as not succeeded, so the entry stays
-			// pending and the working exporter gets it again. It drains in the first cycle
-			// where every exporter succeeds.
-			Assert.IsTrue(recoveredCycle >= 7);
-			int[] withDeparted = working.CyclesWithTrackedDeparted.ToArray();
+			// Each exporter gets a departed node once. The suspended exporter holds the entry
+			// for itself, so the working exporter gets no repeat while it waits.
+			CollectionAssert.AreEqual(new[] { 1 }, working.CyclesWith(name));
+			DepartureCall recovered = suspended.Calls.First(call => call.Succeeded);
+			Assert.IsTrue(recovered.Cycle >= 7);
+			CollectionAssert.Contains(recovered.Names, name);
+		}
+
+		[TestMethod]
+		public void MetricsSuspendedExporterGetsDepartedEntryAfterRetrySucceeds()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			Node node = scope.Client.Cluster.Nodes[0];
+			string name = node.Name;
+			DepartureRecorder working = new();
+			DepartureRecorder suspended = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, suspended));
+			RemoveNode(scope.Client.Cluster, node);
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			for (int cycle = 1; cycle <= 30; cycle++)
+			{
+				suspended.Fail = cycle < 6;
+				driver.Run(1, working, suspended);
+			}
+
+			CollectionAssert.Contains(suspended.Calls[0].Names, name);
+			DepartureCall recovered = suspended.Calls.First(call => call.Succeeded);
+			CollectionAssert.Contains(recovered.Names, name);
+			Assert.IsFalse(
+				suspended.Calls.Any(call => call.Cycle > recovered.Cycle && call.Names.Contains(name)));
+		}
+
+		[TestMethod]
+		public void MetricsDepartedEntryLeavesSharedSetAfterEveryTargetHadIt()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			Node node = scope.Client.Cluster.Nodes[0];
+			string name = node.Name;
+			DepartureRecorder working = new();
+			DepartureRecorder second = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, second));
+			RemoveNode(scope.Client.Cluster, node);
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			// Only the working exporter succeeded, so the entry stays in the shared set.
+			driver.Run(1, working, second);
+			Assert.IsTrue(store.CaptureDepartures().Nodes.Any(item => item.Name == name));
+			Assert.IsTrue(
+				scope.Client.GetMetricsSnapshot().NodesDeparted.Any(item => item.Name == name));
+
+			second.Fail = false;
+			driver.Run(1, working, second);
+			Assert.IsFalse(store.CaptureDepartures().Nodes.Any(item => item.Name == name));
+			Assert.IsFalse(
+				scope.Client.GetMetricsSnapshot().NodesDeparted.Any(item => item.Name == name));
+			CollectionAssert.AreEqual(new[] { 1, 2 }, second.CyclesWith(name));
+		}
+
+		[TestMethod]
+		public void MetricsExporterAddedWhileEntriesArePendingGetsAllOfThemOnce()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder working = new();
+			DepartureRecorder failing = new() { Fail = true };
+			DepartureRecorder added = new();
+			scope.Client.EnableMetrics(CustomPolicy(working, failing));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			Depart(store, "O4-A");
+			Depart(store, "O4-B");
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			driver.Run(1, working, failing);
+			CollectionAssert.AreEquivalent(new[] { "O4-A", "O4-B" }, working.Calls[0].Names);
+
+			scope.Client.EnableMetrics(CustomPolicy(working, failing, added));
+			driver.Run(1, working, failing, added);
+
+			CollectionAssert.AreEquivalent(new[] { "O4-A", "O4-B" }, added.Calls.Single().Names);
+			Assert.AreEqual(0, working.Calls[1].Names.Length, "The working exporter got a repeat.");
+			Assert.AreEqual(1, working.Lines("O4-A"));
+			Assert.AreEqual(1, working.Lines("O4-B"));
+		}
+
+		[TestMethod]
+		public void MetricsExporterThatLeavesTheTargetsDoesNotHoldEntries()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder working = new();
+			DepartureRecorder failing = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, failing));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			Depart(store, "O5-A");
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			driver.Run(1, working, failing);
+			CollectionAssert.AreEqual(new[] { "O5-A" }, working.Calls[0].Names);
+
+			scope.Client.EnableMetrics(CustomPolicy(working));
+			driver.Run(1, working);
+
+			Assert.AreEqual(0, working.Calls[1].Names.Length, "The working exporter got a repeat.");
+			Assert.AreEqual(0, store.CaptureDepartures().Nodes.Count);
+		}
+
+		[TestMethod]
+		public void MetricsHiddenDepartedEntryStaysPendingUntilVisible()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			Node node = scope.Client.Cluster.Nodes[0];
+			string name = node.Name;
+			DepartureRecorder exporter = new();
+			scope.Client.EnableMetrics(CustomPolicy(exporter));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			// The node is still in the node array, so its departed entry is hidden.
+			store.GetOrAddNode(name);
+			store.RetireNode(MetricsTestState.Runtime(name));
+			driver.Run(1, exporter);
+			Assert.AreEqual(0, exporter.Offered(name));
+			Assert.IsTrue(
+				store.CaptureDepartures().Nodes.Any(item => item.Name == name),
+				"The hidden entry must stay pending.");
+
+			RemoveNode(scope.Client.Cluster, node);
+			driver.Run(1, exporter);
+			Assert.AreEqual(1, exporter.Lines(name));
+		}
+
+		[TestMethod]
+		public void MetricsHiddenDepartedEntryOfRejoinedNodeIsRemoved()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			Node node = scope.Client.Cluster.Nodes[0];
+			string name = node.Name;
+			DepartureRecorder exporter = new();
+			scope.Client.EnableMetrics(CustomPolicy(exporter));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			store.GetOrAddNode(name).AddOpened();
+			long opened = MetricsTestState.ReadNodes(store)[name].Connections.Opened;
+			store.RetireNode(MetricsTestState.Runtime(name));
+			driver.Run(1, exporter);
+			Assert.AreEqual(0, exporter.Offered(name));
+
+			store.GetOrAddNode(name);
+			Assert.IsFalse(store.CaptureDepartures().Nodes.Any(item => item.Name == name));
+			driver.Run(1, exporter);
+
+			Assert.AreEqual(0, exporter.Offered(name));
+			Assert.AreEqual(opened, MetricsTestState.ReadNodes(store)[name].Connections.Opened);
+		}
+
+		[TestMethod]
+		public void MetricsFinalExportOnDisableSendsPendingEntriesOnceToEachExporter()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder working = new();
+			DepartureRecorder suspended = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, suspended));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			Depart(store, "O8-A");
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			// The suspended exporter failed 3 times and is skipped in the 4th cycle.
+			driver.Run(4, working, suspended);
+			Assert.AreEqual(1, working.Lines("O8-A"));
+			Assert.AreEqual(0, suspended.Lines("O8-A"));
+
+			suspended.Fail = false;
+			working.Cycle = 99;
+			suspended.Cycle = 99;
+			scope.Client.DisableMetrics();
+
+			Assert.AreEqual(1, working.Lines("O8-A"));
+			Assert.AreEqual(1, suspended.Lines("O8-A"));
+		}
+
+		[TestMethod]
+		public void MetricsRejoinRemovesPendingEntryForEveryExporter()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder working = new();
+			DepartureRecorder suspended = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, suspended));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			// Three failures suspend the exporter before the node leaves.
+			driver.Run(3, working, suspended);
+			Depart(store, "O9-A");
+			driver.Run(1, working, suspended);
+			Assert.AreEqual(1, working.Lines("O9-A"));
+
+			store.GetOrAddNode("O9-A");
+			Assert.AreEqual(0, store.CaptureDepartures().Nodes.Count);
+
+			// The suspended exporter recovers on its retry in cycle 13.
+			suspended.Fail = false;
+			driver.Run(9, working, suspended);
+
+			Assert.IsTrue(suspended.Calls.Any(call => call.Succeeded));
+			Assert.AreEqual(0, suspended.Offered("O9-A"));
+			Assert.AreEqual(1, working.Lines("O9-A"));
+		}
+
+		[TestMethod]
+		public void MetricsSecondDepartureOfSameNameReachesEveryExporterOnce()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder working = new();
+			DepartureRecorder suspended = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, suspended));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			driver.Run(3, working, suspended);
+			Depart(store, "O10-A");
+			driver.Run(1, working, suspended);
+			store.GetOrAddNode("O10-A");
+			suspended.Fail = false;
+			driver.Run(9, working, suspended);
+			Assert.AreEqual(1, working.Lines("O10-A"));
+			Assert.AreEqual(0, suspended.Offered("O10-A"));
+
+			// A second failure window: three failures suspend the exporter again, and then
+			// the same name leaves a second time.
+			suspended.Fail = true;
+			driver.Run(3, working, suspended);
+			Depart(store, "O10-A");
+			driver.Run(9, working, suspended);
+			suspended.Fail = false;
+			driver.Run(5, working, suspended);
+
+			Assert.AreEqual(2, working.Lines("O10-A"));
+			Assert.AreEqual(1, suspended.Lines("O10-A"));
+			Assert.AreEqual(1, suspended.Offered("O10-A"));
+		}
+
+		[TestMethod]
+		public void MetricsExporterThatLeavesAndReturnsKeepsItsProgress()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder working = new();
+			DepartureRecorder failing = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, failing));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			Depart(store, "O11-A");
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			driver.Run(1, working, failing);
+			CollectionAssert.AreEqual(new[] { "O11-A" }, working.Calls[0].Names);
+
+			scope.Client.EnableMetrics(CustomPolicy(working));
+			scope.Client.EnableMetrics(CustomPolicy(working, failing));
+			failing.Fail = false;
+			driver.Run(1, working, failing);
+
+			Assert.AreEqual(1, failing.Lines("O11-A"));
+			Assert.AreEqual(1, working.Lines("O11-A"));
+			Assert.AreEqual(0, working.Calls[1].Names.Length, "The working exporter got a repeat.");
+		}
+
+		[TestMethod]
+		public void MetricsDepartureTruncationFlagIsPerExporter()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder working = new();
+			DepartureRecorder failing = new() { Fail = true };
+			scope.Client.EnableMetrics(CustomPolicy(working, failing));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+
+			for (int i = 0; i < 257; i++)
+			{
+				Depart(store, "O12-N" + i);
+			}
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			driver.Run(1, working, failing);
+			Assert.AreEqual(256, working.Calls[0].Names.Length);
+			Assert.IsTrue(working.Calls[0].Truncated);
+
+			driver.Run(1, working, failing);
+			Assert.AreEqual(0, working.Calls[1].Names.Length);
+			Assert.IsFalse(working.Calls[1].Truncated);
+
+			failing.Fail = false;
+			driver.Run(1, working, failing);
+			DepartureCall late = failing.Calls[2];
+			Assert.AreEqual(256, late.Names.Length);
+			Assert.IsTrue(late.Succeeded);
+			Assert.IsTrue(late.Truncated);
+			Assert.AreEqual(0, working.Calls[2].Names.Length);
+			Assert.IsFalse(working.Calls[2].Truncated);
+		}
+
+		[TestMethod]
+		public void MetricsDepartedEntriesStayPendingWithZeroTargets()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder exporter = new();
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				ExportInterval = TimeSpan.FromHours(1)
+			});
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			Depart(store, "O13-A");
+			CycleDriver driver = new(GetMetricsManager(scope.Client.Cluster));
+
+			driver.Run(3);
+			Assert.IsTrue(
+				scope.Client.GetMetricsSnapshot().NodesDeparted.Any(item => item.Name == "O13-A"));
+
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.Custom,
+				ExportInterval = TimeSpan.FromHours(1)
+			});
+			driver.Run(3);
+			Assert.IsTrue(
+				scope.Client.GetMetricsSnapshot().NodesDeparted.Any(item => item.Name == "O13-A"));
+
+			scope.Client.EnableMetrics(CustomPolicy(exporter));
+			driver.Run(2, exporter);
+			Assert.AreEqual(1, exporter.Lines("O13-A"));
+			Assert.AreEqual(0, store.CaptureDepartures().Nodes.Count);
+		}
+
+		[TestMethod]
+		public void MetricsFileWriterTargetWritesDepartedLineOnce()
+		{
+			string reportDir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-o14-{Guid.NewGuid():N}");
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder failing = new() { Fail = true };
+			MetricsPolicy policy = OmittedExporterPolicy(failing);
+			policy.SetReportDir(reportDir);
+
+			try
+			{
+				scope.Client.EnableMetrics(policy);
+				MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+				Assert.IsNotNull(manager.FileWriter);
+				Depart(scope.Client.Cluster.MetricsStore, "O14-A");
+				CycleDriver driver = new(manager);
+
+				driver.Run(5, failing);
+
+				Assert.AreEqual(1, CountDepartedLines(reportDir, "O14-A"));
+			}
+			finally
+			{
+				scope.Client.DisableMetrics();
+
+				if (Directory.Exists(reportDir))
+				{
+					Directory.Delete(reportDir, true);
+				}
+			}
+		}
+
+		[TestMethod]
+		public void MetricsFileWriterRebuiltByShapeReloadDoesNotRepeatDepartedLine()
+		{
+			string reportDir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-o18-{Guid.NewGuid():N}");
+			using ConfigClientScope scope = CreateDepartureScope();
+			DepartureRecorder failing = new() { Fail = true };
+			MetricsPolicy policy = OmittedExporterPolicy(failing);
+			policy.SetReportDir(reportDir);
+
+			try
+			{
+				scope.Client.EnableMetrics(policy);
+				MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+				MetricsWriter first = manager.FileWriter;
+				Assert.IsNotNull(first);
+				Depart(scope.Client.Cluster.MetricsStore, "O18-A");
+				CycleDriver driver = new(manager);
+
+				driver.Run(2, failing);
+				Assert.AreEqual(1, CountDepartedLines(reportDir, "O18-A"));
+
+				// A new latency shift makes the delivery build a new file writer.
+				MetricsPolicy reshaped = OmittedExporterPolicy(failing);
+				reshaped.SetReportDir(reportDir);
+				reshaped.LatencyShift = 2;
+				scope.Client.EnableMetrics(reshaped);
+				Assert.IsNotNull(manager.FileWriter);
+				Assert.AreNotSame(first, manager.FileWriter);
+
+				driver.Run(2, failing);
+				Assert.AreEqual(1, CountDepartedLines(reportDir, "O18-A"));
+			}
+			finally
+			{
+				scope.Client.DisableMetrics();
+
+				if (Directory.Exists(reportDir))
+				{
+					Directory.Delete(reportDir, true);
+				}
+			}
+		}
+
+		[TestMethod]
+		public void MetricsSnapshotForExporterFiltersDeparturesAndKeepsOtherMembers()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			scope.Client.EnableMetrics(CustomPolicy(new DepartureRecorder()));
+			MetricsStore store = scope.Client.Cluster.MetricsStore;
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			object keyA = new();
+			object keyB = new();
+			Depart(store, "O15-A");
+			Depart(store, "O15-B");
+
+			MetricsSnapshot first = manager.BuildSnapshot(null, true);
+			Assert.AreEqual(2, first.NodesDeparted.Count);
+			Assert.AreSame(first, first.ForExporter(keyA), "Nothing is filtered.");
+
+			store.MarkDeparturesDelivered(keyA, first.Departures);
+			Depart(store, "O15-C");
+			MetricsSnapshot second = manager.BuildSnapshot(null, true);
+			Assert.AreEqual(3, second.NodesDeparted.Count);
+			Assert.AreSame(second, second.ForExporter(keyB), "Nothing is filtered for this key.");
+
+			MetricsSnapshot view = second.ForExporter(keyA);
+			Assert.AreNotSame(second, view);
 			CollectionAssert.AreEqual(
-				Enumerable.Range(1, recoveredCycle).ToArray(),
-				withDeparted);
+				new[] { "O15-C" },
+				view.NodesDeparted.Select(item => item.Name).ToArray());
+			Assert.AreSame(second.Nodes, view.Nodes);
+			Assert.AreSame(second.Cluster, view.Cluster);
+			Assert.AreSame(second.Usage, view.Usage);
+			Assert.AreSame(second.Labels, view.Labels);
+			Assert.AreSame(second.File, view.File);
+			Assert.AreSame(second.FileNodes, view.FileNodes);
+			Assert.AreEqual(second.Timestamp, view.Timestamp);
+			Assert.AreEqual(second.NodesDepartedPossiblyTruncated, view.NodesDepartedPossiblyTruncated);
+
+			store.MarkDeparturesDelivered(keyA, second.Departures);
+			MetricsSnapshot third = manager.BuildSnapshot(null, true);
+			Assert.AreEqual(0, third.ForExporter(keyA).NodesDeparted.Count);
+			Assert.AreEqual(3, third.ForExporter(keyB).NodesDeparted.Count);
 		}
 
 		private const string QuietYaml = """
@@ -2648,7 +3059,7 @@ namespace Aerospike.Test
 			Assert.AreEqual(1, first.Nodes.Count);
 			Assert.AreEqual(1L, MetricsTestState.ReadDeparted(store, first.Nodes[0]).Connections.Opened);
 
-			store.AcknowledgeDepartures(first);
+			AcknowledgeAll(store, first);
 			Assert.AreEqual(
 				0,
 				store.CaptureDepartures().Nodes.Count,
@@ -2681,7 +3092,7 @@ namespace Aerospike.Test
 			Assert.AreEqual(256, capture.Nodes.Count);
 			Assert.IsTrue(capture.PossiblyTruncated);
 
-			store.AcknowledgeDepartures(capture);
+			AcknowledgeAll(store, capture);
 			MetricsDepartureCapture after = store.CaptureDepartures();
 			Assert.IsFalse(after.PossiblyTruncated);
 
@@ -2726,7 +3137,7 @@ namespace Aerospike.Test
 				MetricsTestState.ReadDeparted(store, capture.Nodes.Single()).Connections.Opened);
 			Assert.IsFalse(capture.PossiblyTruncated);
 
-			store.AcknowledgeDepartures(capture);
+			AcknowledgeAll(store, capture);
 			MetricsDepartureCapture after = store.CaptureDepartures();
 			Assert.AreEqual(0, after.Nodes.Count);
 			Assert.IsFalse(after.PossiblyTruncated);
@@ -2749,7 +3160,7 @@ namespace Aerospike.Test
 
 			NodeMetrics second = store.GetOrAddNode("N1");
 			second.AddOpened();
-			store.AcknowledgeDepartures(departed);
+			AcknowledgeAll(store, departed);
 
 			Assert.AreEqual(
 				0,
@@ -2758,7 +3169,7 @@ namespace Aerospike.Test
 			Assert.AreEqual(2L, MetricsTestState.ReadNodes(store)["N1"].Connections.Opened);
 
 			store.RetireNode(MetricsTestState.Runtime("N1"));
-			store.AcknowledgeDepartures(departed);
+			AcknowledgeAll(store, departed);
 
 			MetricsDepartureCapture repeated =
 				store.CaptureDepartures();
@@ -2766,6 +3177,80 @@ namespace Aerospike.Test
 			Assert.AreEqual(
 				2L,
 				MetricsTestState.ReadDeparted(store, repeated.Nodes.Single()).Connections.Opened);
+		}
+
+		/// <summary>
+		/// Mark a capture as delivered to one exporter and complete it, as one cycle with a
+		/// single exporter does.
+		/// </summary>
+		private static void AcknowledgeAll(MetricsStore store, MetricsDepartureCapture capture)
+		{
+			object target = new object();
+			store.MarkDeparturesDelivered(target, capture);
+			store.CompleteDepartures(new[] { target });
+		}
+
+		[TestMethod]
+		public void MetricsStoreCompleteDeparturesUsesLowestMarkOfTargets()
+		{
+			MetricsStore store = new(new MetricsPolicy());
+			object first = new();
+			object second = new();
+			Depart(store, "N1");
+			MetricsDepartureCapture capture = store.CaptureDepartures();
+
+			store.MarkDeparturesDelivered(first, capture);
+			store.CompleteDepartures(new[] { first, second });
+			Assert.AreEqual(1, store.CaptureDepartures().Nodes.Count, "One exporter has not had it.");
+
+			store.MarkDeparturesDelivered(second, capture);
+			store.CompleteDepartures(Array.Empty<object>());
+			Assert.AreEqual(1, store.CaptureDepartures().Nodes.Count, "No target completes nothing.");
+
+			store.CompleteDepartures(new[] { first, second });
+			Assert.AreEqual(0, store.CaptureDepartures().Nodes.Count);
+
+			// A capture from before a second departure of the same name does not complete it.
+			Depart(store, "N2");
+			MetricsDepartureCapture stale = store.CaptureDepartures();
+			store.GetOrAddNode("N2");
+			store.RetireNode(MetricsTestState.Runtime("N2"));
+			store.MarkDeparturesDelivered(first, stale);
+			store.CompleteDepartures(new[] { first });
+			Assert.AreEqual(
+				1,
+				store.CaptureDepartures().Nodes.Count(item => item.Name == "N2"),
+				"The newer departure of the name stays pending.");
+		}
+
+		[TestMethod]
+		public void MetricsStoreMarkNeverMovesDown()
+		{
+			MetricsStore store = new(new MetricsPolicy());
+			object target = new();
+			Depart(store, "N1");
+			MetricsDepartureCapture older = store.CaptureDepartures();
+			Depart(store, "N2");
+			MetricsDepartureCapture newer = store.CaptureDepartures();
+			Assert.IsTrue(newer.MaxRevision > older.MaxRevision);
+
+			store.MarkDeparturesDelivered(target, newer);
+			store.MarkDeparturesDelivered(target, older);
+			Assert.AreEqual(newer.MaxRevision, store.CaptureDepartures().DeliveredThrough(target));
+
+			// A capture that never limits itself marks through its highest revision.
+			Assert.AreEqual(newer.MaxRevision, newer.DeliverableThrough);
+
+			// A hidden entry keeps the mark below its own revision.
+			Depart(store, "N3");
+			MetricsDepartureCapture hidden = store.CaptureDepartures();
+			long hiddenRevision = hidden.Nodes.Single(item => item.Name == "N3").Revision;
+			hidden.LimitToVisible(new[] { "N1", "N2" });
+			Assert.AreEqual(hiddenRevision - 1, hidden.DeliverableThrough);
+
+			// The limit can only lower the value.
+			hidden.LimitToVisible(new[] { "N1", "N2", "N3" });
+			Assert.AreEqual(hiddenRevision - 1, hidden.DeliverableThrough);
 		}
 
 		[TestMethod]
@@ -3885,6 +4370,156 @@ namespace Aerospike.Test
 					throw new InvalidOperationException("expected");
 				}
 			}
+		}
+
+		/// <summary>
+		/// One call of a <see cref="DepartureRecorder"/>: the cycle, the departed names in the
+		/// snapshot, the truncation flag, and whether the call succeeded.
+		/// </summary>
+		private sealed record DepartureCall(
+			int Cycle,
+			string[] Names,
+			bool Truncated,
+			bool Succeeded);
+
+		/// <summary>
+		/// An exporter that records the departed nodes of each snapshot. It fails while
+		/// <see cref="Fail"/> is true.
+		/// </summary>
+		private sealed class DepartureRecorder : IMetricsExporter
+		{
+			internal bool Fail;
+			internal int Cycle;
+			internal List<DepartureCall> Calls { get; } = new();
+
+			public void Export(MetricsSnapshot snapshot)
+			{
+				Calls.Add(new DepartureCall(
+					Cycle,
+					snapshot.NodesDeparted.Select(item => item.Name).ToArray(),
+					snapshot.NodesDepartedPossiblyTruncated,
+					!Fail));
+
+				if (Fail)
+				{
+					throw new InvalidOperationException("expected");
+				}
+			}
+
+			/// <summary>
+			/// The lines of the name in the calls that succeeded.
+			/// </summary>
+			internal int Lines(string name) => Calls
+				.Where(call => call.Succeeded)
+				.Sum(call => call.Names.Count(item => item == name));
+
+			/// <summary>
+			/// The lines of the name in every call, also the failed ones.
+			/// </summary>
+			internal int Offered(string name) => Calls
+				.Sum(call => call.Names.Count(item => item == name));
+
+			internal int[] CyclesWith(string name) => Calls
+				.Where(call => call.Names.Contains(name))
+				.Select(call => call.Cycle)
+				.ToArray();
+		}
+
+		/// <summary>
+		/// Runs export cycles by the reflection call of <c>ExportCycle</c>, so that no timer
+		/// decides when a cycle runs.
+		/// </summary>
+		private sealed class CycleDriver
+		{
+			private static readonly MethodInfo ExportCycle = typeof(MetricsManager).GetMethod(
+				"ExportCycle",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+
+			private readonly MetricsManager manager;
+			private int cycle;
+
+			internal CycleDriver(MetricsManager manager)
+			{
+				this.manager = manager;
+			}
+
+			internal void Run(int count, params DepartureRecorder[] recorders)
+			{
+				for (int i = 0; i < count; i++)
+				{
+					cycle++;
+
+					foreach (DepartureRecorder recorder in recorders)
+					{
+						recorder.Cycle = cycle;
+					}
+					ExportCycle.Invoke(manager, null);
+				}
+			}
+		}
+
+		/// <summary>
+		/// A client whose tend thread is stopped, so that a removed node stays removed and
+		/// no tend call adds a node back. A node that is added back would remove its pending
+		/// departed entry.
+		/// </summary>
+		private static ConfigClientScope CreateDepartureScope()
+		{
+			ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsTestState.StopTend(scope.Client.Cluster);
+			return scope;
+		}
+
+		private static void RemoveNode(Cluster cluster, Node node)
+		{
+			MethodInfo removeNodes = typeof(Cluster).GetMethod(
+				"RemoveNodes",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			removeNodes.Invoke(
+				cluster,
+				[new HashSet<Node>(ReferenceEqualityComparer.Instance) { node }]);
+		}
+
+		private static MetricsPolicy CustomPolicy(params IMetricsExporter[] exporters)
+		{
+			MetricsPolicy policy = new()
+			{
+				Exporter = MetricsExporterMode.Custom,
+				ExportInterval = TimeSpan.FromHours(1)
+			};
+
+			foreach (IMetricsExporter exporter in exporters)
+			{
+				policy.AddExporter(exporter);
+			}
+			return policy;
+		}
+
+		/// <summary>
+		/// A node name that is not in the node array leaves the store, as after a removal.
+		/// </summary>
+		private static void Depart(MetricsStore store, string name)
+		{
+			AddDeparture(store, name, "127.0.0.1", 3000, 0, metrics => metrics.AddOpened());
+		}
+
+		/// <summary>
+		/// Count the departed lines of a node name in every metrics file of the directory. The
+		/// files are read while a writer can still have them open.
+		/// </summary>
+		private static int CountDepartedLines(string reportDir, string name)
+		{
+			int count = 0;
+
+			foreach (string path in Directory.GetFiles(reportDir, "metrics-*.log"))
+			{
+				using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+				using StreamReader reader = new(stream);
+				count += reader.ReadToEnd()
+					.Split('\n')
+					.Count(line => line.Contains(" node[" + name + ","));
+			}
+			return count;
 		}
 
 		private sealed class RecoveringExporter : IMetricsExporter

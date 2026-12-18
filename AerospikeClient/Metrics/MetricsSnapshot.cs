@@ -104,14 +104,17 @@ namespace Aerospike.Client
 		public IReadOnlyList<NodeMetricsSnapshot> Nodes { get; }
 
 		/// <summary>
-		/// Immutable metrics for nodes removed since the last all-success export,
-		/// ordered by node name. Pulling a snapshot does not clear this non-null collection.
+		/// Immutable metrics for departed nodes, ordered by node name. A pulled snapshot lists
+		/// every departed node that not all exporters have received yet. A snapshot that an
+		/// exporter receives lists the departed nodes that this exporter has not exported yet.
+		/// Pulling a snapshot does not clear this non-null collection.
 		/// </summary>
 		public IReadOnlyList<NodeMetricsSnapshot> NodesDeparted { get; }
 
 		/// <summary>
-		/// True when one or more departed node identities may have been omitted
-		/// because the bounded retention store was full.
+		/// True when one or more departed node identities may have been omitted because the
+		/// bounded retention store was full. In a snapshot that an exporter receives, the value
+		/// is true until that exporter exports the snapshot successfully.
 		/// </summary>
 		public bool NodesDepartedPossiblyTruncated { get; }
 
@@ -127,6 +130,33 @@ namespace Aerospike.Client
 		internal IReadOnlyList<NodeMetricsSnapshot> FileNodes { get; }
 
 		internal MetricsDepartureCapture Departures { get; }
+
+		private MetricsSnapshot(
+			MetricsSnapshot source,
+			IReadOnlyList<NodeMetricsSnapshot> nodesDeparted,
+			bool nodesDepartedPossiblyTruncated)
+		{
+			Timestamp = source.Timestamp;
+			MetricsEnabled = source.MetricsEnabled;
+			OperationalMetricsEnabled = source.OperationalMetricsEnabled;
+			UsageMetricsEnabled = source.UsageMetricsEnabled;
+			ClientType = source.ClientType;
+			ClientVersion = source.ClientVersion;
+			ClusterName = source.ClusterName;
+			AppId = source.AppId;
+			Labels = source.Labels;
+			LatencyUnit = source.LatencyUnit;
+			LatencyColumns = source.LatencyColumns;
+			LatencyShift = source.LatencyShift;
+			Cluster = source.Cluster;
+			Usage = source.Usage;
+			Nodes = source.Nodes;
+			NodesDeparted = nodesDeparted;
+			NodesDepartedPossiblyTruncated = nodesDepartedPossiblyTruncated;
+			File = source.File;
+			FileNodes = source.FileNodes;
+			Departures = source.Departures;
+		}
 
 		internal MetricsSnapshot(
 			DateTimeOffset timestamp,
@@ -170,6 +200,40 @@ namespace Aerospike.Client
 			File = file ?? MetricsFileFields.Empty;
 			FileNodes = fileNodes == null ? Nodes : MetricsSnapshot.Copy(fileNodes);
 			Departures = departures;
+		}
+
+		/// <summary>
+		/// The snapshot that one exporter receives. It lists only the departed nodes that the
+		/// exporter has not exported yet, and its truncation flag is the flag of that exporter.
+		/// It is this snapshot when nothing differs. Else it is a copy that shares every other
+		/// member.
+		/// </summary>
+		internal MetricsSnapshot ForExporter(object progressKey)
+		{
+			MetricsDepartureCapture capture = Departures;
+
+			if (capture?.Store == null)
+			{
+				return this;
+			}
+
+			long delivered = capture.DeliveredThrough(progressKey);
+			bool truncated = capture.TruncationRevision > delivered;
+			List<NodeMetricsSnapshot> pending = new(NodesDeparted.Count);
+
+			foreach (NodeMetricsSnapshot node in NodesDeparted)
+			{
+				if (!capture.TryGetRevision(node.Name, out long revision) || revision > delivered)
+				{
+					pending.Add(node);
+				}
+			}
+
+			if (pending.Count == NodesDeparted.Count && truncated == NodesDepartedPossiblyTruncated)
+			{
+				return this;
+			}
+			return new MetricsSnapshot(this, Copy(pending), truncated);
 		}
 
 		internal static IReadOnlyList<T> Copy<T>(IEnumerable<T> source)

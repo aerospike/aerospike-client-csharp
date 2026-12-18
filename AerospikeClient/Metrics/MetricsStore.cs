@@ -25,13 +25,21 @@ namespace Aerospike.Client
 	{
 		private const int MaximumDepartureNames = 256;
 
+		/// <summary>
+		/// The progress key of the built-in file writer. A reload that changes the file shape
+		/// builds a new writer object. The writer keeps its progress through this key.
+		/// </summary>
+		internal static readonly object FileWriterKey = new();
+
 		private readonly ConcurrentDictionary<string, NodeMetrics> nodes =
 			new(StringComparer.Ordinal);
 		private readonly object departedLock = new();
 		private readonly Dictionary<string, DepartedEntry> departed =
 			new(StringComparer.Ordinal);
 		private long departureRevision;
-		private long departureTruncationGeneration;
+		private long departureTruncationRevision;
+		private readonly Dictionary<object, long> deliveredThrough =
+			new(ReferenceEqualityComparer.Instance);
 		private volatile MetricsSettings config;
 		private readonly IMetricsRandom random;
 		private readonly object createLock = new();
@@ -264,9 +272,10 @@ namespace Aerospike.Client
 		/// <summary>
 		/// Retire the object of a node name and keep a copy of its final values in the departed
 		/// map. A write that reaches the retired object later is ignored. The copy seeds a node
-		/// of the same name that joins later. It is exported once, then it stays as a seed until
-		/// the map needs the space. <paramref name="runtime"/> holds the values of the node
-		/// that its object does not (address, port, error rate, file-only members).
+		/// of the same name that joins later. Each exporter gets it once. After every exporter
+		/// had it, it stays as a seed until the map needs the space. <paramref name="runtime"/>
+		/// holds the values of the node that its object does not (address, port, error rate,
+		/// file-only members).
 		/// </summary>
 		internal void RetireNode(NodeMetricsSnapshot runtime)
 		{
@@ -299,7 +308,7 @@ namespace Aerospike.Client
 
 						if (reusable == null)
 						{
-							departureTruncationGeneration++;
+							departureTruncationRevision = ++departureRevision;
 							return;
 						}
 						departed.Remove(reusable.Name);
@@ -321,7 +330,6 @@ namespace Aerospike.Client
 			lock (departedLock)
 			{
 				List<DepartedEntry> pending = new();
-				List<(string Name, long Revision)> revisions = new();
 
 				foreach (DepartedEntry entry in departed.Values
 					.Where(entry => entry.Pending)
@@ -334,22 +342,23 @@ namespace Aerospike.Client
 						Revision = entry.Revision,
 						Pending = true
 					});
-					revisions.Add((entry.Name, entry.Revision));
 				}
 
 				return new MetricsDepartureCapture(
 					this,
 					pending,
-					revisions,
-					departureTruncationGeneration);
+					departureRevision,
+					departureTruncationRevision,
+					new Dictionary<object, long>(deliveredThrough, ReferenceEqualityComparer.Instance));
 			}
 		}
 
 		/// <summary>
-		/// Mark the entries of a good export as exported. An entry that was retired again
-		/// since the capture has a newer revision and stays pending.
+		/// Record that the exporter of <paramref name="progressKey"/> exported the capture. The
+		/// mark only moves up. An entry that was retired again since the capture has a higher
+		/// revision, so the exporter still gets it later.
 		/// </summary>
-		internal void AcknowledgeDepartures(MetricsDepartureCapture capture)
+		internal void MarkDeparturesDelivered(object progressKey, MetricsDepartureCapture capture)
 		{
 			if (capture == null || !ReferenceEquals(capture.Store, this))
 			{
@@ -358,20 +367,43 @@ namespace Aerospike.Client
 
 			lock (departedLock)
 			{
-				foreach ((string name, long revision) in capture.Revisions)
+				deliveredThrough.TryGetValue(progressKey, out long current);
+				deliveredThrough[progressKey] = Math.Max(current, capture.DeliverableThrough);
+			}
+		}
+
+		/// <summary>
+		/// End of an export cycle. An entry leaves the pending set when every exporter in
+		/// <paramref name="progressKeys"/> had it. With no exporter, nothing completes.
+		/// </summary>
+		internal void CompleteDepartures(IReadOnlyList<object> progressKeys)
+		{
+			if (progressKeys == null || progressKeys.Count == 0)
+			{
+				return;
+			}
+
+			lock (departedLock)
+			{
+				long lowest = long.MaxValue;
+
+				foreach (object key in progressKeys)
 				{
-					if (departed.TryGetValue(name, out DepartedEntry entry) &&
-						entry.Revision == revision)
+					deliveredThrough.TryGetValue(key, out long delivered);
+					lowest = Math.Min(lowest, delivered);
+				}
+
+				foreach (DepartedEntry entry in departed.Values)
+				{
+					if (entry.Pending && entry.Revision <= lowest)
 					{
 						entry.Pending = false;
 					}
 				}
 
-				if (capture.TruncationGeneration != 0 &&
-					capture.TruncationGeneration ==
-						departureTruncationGeneration)
+				if (departureTruncationRevision != 0 && departureTruncationRevision <= lowest)
 				{
-					departureTruncationGeneration = 0;
+					departureTruncationRevision = 0;
 				}
 			}
 		}
@@ -1166,34 +1198,86 @@ namespace Aerospike.Client
 	}
 
 	/// <summary>
-	/// The departed entries that are not yet exported. The revisions let an acknowledgement
-	/// skip an entry that was retired again after the capture.
+	/// The pending departed entries at one moment, with the revision counters and the progress
+	/// of each exporter. An exporter that exported the capture moves its mark to
+	/// <see cref="DeliverableThrough"/>. An entry that is retired again after the capture has a
+	/// higher revision, so it is not marked.
 	/// </summary>
 	internal sealed class MetricsDepartureCapture
 	{
 		internal static readonly MetricsDepartureCapture Empty = new(
 			null,
 			Array.Empty<DepartedEntry>(),
-			Array.Empty<(string Name, long Revision)>(),
-			0);
+			0,
+			0,
+			null);
 
 		internal readonly MetricsStore Store;
 		internal readonly IReadOnlyList<DepartedEntry> Nodes;
-		internal readonly IReadOnlyList<(string Name, long Revision)> Revisions;
-		internal readonly long TruncationGeneration;
+		internal readonly long MaxRevision;
+		internal readonly long TruncationRevision;
+		private readonly Dictionary<object, long> delivered;
+		private readonly Dictionary<string, long> revisionByName;
+		private long deliverableThrough;
 
 		internal MetricsDepartureCapture(
 			MetricsStore store,
 			IReadOnlyList<DepartedEntry> nodes,
-			IReadOnlyList<(string Name, long Revision)> revisions,
-			long truncationGeneration)
+			long maxRevision,
+			long truncationRevision,
+			Dictionary<object, long> delivered)
 		{
 			Store = store;
 			Nodes = nodes;
-			Revisions = revisions;
-			TruncationGeneration = truncationGeneration;
+			MaxRevision = maxRevision;
+			TruncationRevision = truncationRevision;
+			this.delivered = delivered;
+			deliverableThrough = maxRevision;
+			revisionByName = new Dictionary<string, long>(nodes.Count, StringComparer.Ordinal);
+
+			foreach (DepartedEntry entry in nodes)
+			{
+				revisionByName[entry.Name] = entry.Revision;
+			}
 		}
 
-		internal bool PossiblyTruncated => TruncationGeneration != 0;
+		internal bool PossiblyTruncated => TruncationRevision != 0;
+
+		/// <summary>
+		/// The highest revision that an exporter can mark as delivered from this capture. A
+		/// hidden entry keeps it below its own revision.
+		/// </summary>
+		internal long DeliverableThrough => deliverableThrough;
+
+		/// <summary>
+		/// The mark of an exporter when the capture was taken. Zero for an exporter that never
+		/// exported.
+		/// </summary>
+		internal long DeliveredThrough(object progressKey)
+		{
+			return delivered != null && delivered.TryGetValue(progressKey, out long value)
+				? value
+				: 0;
+		}
+
+		internal bool TryGetRevision(string name, out long revision)
+		{
+			return revisionByName.TryGetValue(name, out revision);
+		}
+
+		/// <summary>
+		/// An entry whose name is not visible stays pending: no mark may reach its revision.
+		/// The value can only go down.
+		/// </summary>
+		internal void LimitToVisible(IReadOnlyCollection<string> visibleNames)
+		{
+			foreach (DepartedEntry entry in Nodes)
+			{
+				if (!visibleNames.Contains(entry.Name))
+				{
+					deliverableThrough = Math.Min(deliverableThrough, entry.Revision - 1);
+				}
+			}
+		}
 	}
 }
