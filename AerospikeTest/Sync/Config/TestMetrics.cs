@@ -1077,7 +1077,6 @@ namespace Aerospike.Test
 			NodeMetricsSnapshot nodeView = viewNodes[node.Name];
 			NamespaceMetricsSnapshot firstView = nodeView.Namespaces.Single(row => row.Name == first);
 			NamespaceMetricsSnapshot secondView = nodeView.Namespaces.Single(row => row.Name == second);
-			NamespaceMetricsSnapshot unattributed = nodeView.Namespaces.Single(row => row.Name == string.Empty);
 
 			Assert.AreEqual(1L, firstView.Errors);
 			Assert.AreEqual(1L, secondView.DeviceOverload);
@@ -1090,11 +1089,218 @@ namespace Aerospike.Test
 			Assert.AreEqual(
 				1L,
 				secondView.Latency.Batch.Buckets.Sum());
-			Assert.AreEqual(12L, unattributed.BytesIn);
-			Assert.AreEqual(34L, unattributed.BytesOut);
+			// The full sub-batch bytes go to each namespace of the sub-batch.
+			Assert.AreEqual(12L, firstView.BytesIn);
+			Assert.AreEqual(34L, firstView.BytesOut);
+			Assert.AreEqual(12L, secondView.BytesIn);
+			Assert.AreEqual(34L, secondView.BytesOut);
+			Assert.IsFalse(nodeView.Namespaces.Any(row => row.Name == string.Empty));
+		}
+
+		[TestMethod]
+		public void MetricsMultiNamespaceBatchLeavesNoEmptyNameBytes()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+			string first = SuiteHelpers.ns;
+			string second = first + "-other";
+
+			MetricsTestState.RecordBatchSuccess(store, node, null, [first, second], 5, 6);
+
+			NodeMetrics entry = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(0L, entry.BytesInCounter.GetCountByNS(string.Empty));
+			Assert.AreEqual(0L, entry.BytesOutCounter.GetCountByNS(string.Empty));
+			NodeMetricsSnapshot view = MetricsTestState.ReadNodes(store)[node.Name];
 			Assert.AreEqual(
 				0L,
-				unattributed.Latency.Batch.Buckets.Sum());
+				view.Namespaces.Where(row => row.Name == string.Empty).Sum(row => row.BytesIn));
+			Assert.AreEqual(5L, MetricsTestState.FindNamespace(view, first).BytesIn);
+			Assert.AreEqual(5L, MetricsTestState.FindNamespace(view, second).BytesIn);
+		}
+
+		[TestMethod]
+		public void MetricsSingleNamespaceBatchBytesStayOnItsNamespace()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+
+			MetricsTestState.RecordBatchSuccess(
+				store,
+				node,
+				SuiteHelpers.ns,
+				[SuiteHelpers.ns],
+				5,
+				6);
+
+			NodeMetrics entry = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(5L, entry.BytesInCounter.GetCountByNS(SuiteHelpers.ns));
+			Assert.AreEqual(6L, entry.BytesOutCounter.GetCountByNS(SuiteHelpers.ns));
+			CollectionAssert.AreEqual(
+				new[] { SuiteHelpers.ns },
+				entry.BytesInCounter.GetNamespaces().ToArray());
+			CollectionAssert.AreEqual(
+				new[] { SuiteHelpers.ns },
+				entry.BytesOutCounter.GetNamespaces().ToArray());
+		}
+
+		[TestMethod]
+		public void MetricsAttemptWithoutNamespaceListKeepsBytesOnItsNamespace()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+
+			MetricsTestState.RecordBatchSuccess(store, node, SuiteHelpers.ns, null, 3, 4);
+			// No name at all: no namespace row gets bytes (the node totals do, see N13).
+			MetricsTestState.RecordBatchSuccess(store, node, null, null, 100, 200);
+
+			NodeMetrics entry = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(3L, entry.BytesInCounter.GetCountByNS(SuiteHelpers.ns));
+			Assert.AreEqual(4L, entry.BytesOutCounter.GetCountByNS(SuiteHelpers.ns));
+			CollectionAssert.AreEqual(
+				new[] { SuiteHelpers.ns },
+				entry.BytesInCounter.GetNamespaces().ToArray());
+			CollectionAssert.AreEqual(
+				new[] { SuiteHelpers.ns },
+				entry.BytesOutCounter.GetNamespaces().ToArray());
+		}
+
+		[TestMethod]
+		public void MetricsSingleEntryNamespaceListWithoutNsRecordsBytes()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+
+			MetricsTestState.RecordBatchSuccess(store, node, null, [SuiteHelpers.ns], 3, 4);
+
+			NodeMetrics entry = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(3L, entry.BytesInCounter.GetCountByNS(SuiteHelpers.ns));
+			Assert.AreEqual(4L, entry.BytesOutCounter.GetCountByNS(SuiteHelpers.ns));
+		}
+
+		[TestMethod]
+		public void MetricsListenerCountersShowMultiNamespaceBatchBytesPerNamespace()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+			string first = SuiteHelpers.ns;
+			string second = first + "-other";
+
+			MetricsTestState.RecordBatchSuccess(store, node, null, [first, second], 12, 34);
+
+			NodeMetrics entry = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(12L, entry.BytesInCounter.GetCountByNS(first));
+			Assert.AreEqual(12L, entry.BytesInCounter.GetCountByNS(second));
+			Assert.AreEqual(34L, entry.BytesOutCounter.GetCountByNS(first));
+			Assert.AreEqual(34L, entry.BytesOutCounter.GetCountByNS(second));
+			Assert.AreEqual(0L, entry.BytesInCounter.GetCountByNS(string.Empty));
+			Assert.AreEqual(0L, entry.BytesOutCounter.GetCountByNS(string.Empty));
+		}
+
+		[TestMethod]
+		public void MetricsNodeByteTotalsStayTrueForMultiNamespaceBatch()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+
+			MetricsTestState.RecordBatchSuccess(
+				store,
+				node,
+				null,
+				[SuiteHelpers.ns, SuiteHelpers.ns + "-other"],
+				12,
+				34);
+
+			// The namespace rows over-count the batch. The node total does not.
+			NodeMetrics entry = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(12L, entry.BytesInTotal);
+			Assert.AreEqual(34L, entry.BytesOutTotal);
+		}
+
+		[TestMethod]
+		public void MetricsNodeByteTotalsCountInfoAndTendBytes()
+		{
+			using MetricsInfoTestServer server =
+				new(ScriptedInfo("metrics-expected-cluster"));
+			using AerospikeClient scripted = CreateScriptedClient(server);
+			scripted.EnableMetrics(ScriptedMetricsPolicy());
+			Node node = scripted.Cluster.Nodes[0];
+			NodeMetrics metrics = node.GetMetrics();
+			long inBefore = node.GetBytesInTotal();
+			long outBefore = node.GetBytesOutTotal();
+			long inRowBefore = metrics.BytesInCounter.GetCountByNS(string.Empty);
+			long outRowBefore = metrics.BytesOutCounter.GetCountByNS(string.Empty);
+
+			node.AddBytesIn(null, 7);
+			node.AddBytesOut(null, 9);
+
+			Assert.AreEqual(inBefore + 7, node.GetBytesInTotal());
+			Assert.AreEqual(outBefore + 9, node.GetBytesOutTotal());
+			Assert.AreEqual(
+				inRowBefore + 7,
+				metrics.BytesInCounter.GetCountByNS(string.Empty));
+			Assert.AreEqual(
+				outRowBefore + 9,
+				metrics.BytesOutCounter.GetCountByNS(string.Empty));
+		}
+
+		[TestMethod]
+		public void MetricsDirectCounterTotalIsPerNamespaceSumForMixedBatch()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+			string first = SuiteHelpers.ns;
+			string second = first + "-other";
+
+			MetricsTestState.RecordBatchSuccess(store, node, null, [first, second], 12, 34);
+
+			// Release note E13: a direct GetTotal() over-counts a mixed batch.
+			NodeMetrics entry = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(24L, entry.BytesInCounter.GetTotal());
+			Assert.AreEqual(68L, entry.BytesOutCounter.GetTotal());
+			Assert.AreEqual(12L, entry.BytesInCounter.GetCountByNS(first));
+			Assert.AreEqual(12L, entry.BytesInCounter.GetCountByNS(second));
+			Assert.AreEqual(0L, entry.BytesInCounter.GetCountByNS(string.Empty));
+			Assert.AreEqual(12L, entry.BytesInTotal);
+			Assert.AreEqual(34L, entry.BytesOutTotal);
+		}
+
+		[TestMethod]
+		public void MetricsNodeByteTotalsCountAttemptWithoutNamespace()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(
+				CreateInternalPolicy(),
+				new TestMetricsClock(),
+				new TestMetricsRandom(0));
+
+			MetricsTestState.RecordBatchSuccess(store, node, null, null, 11, 13);
+
+			NodeMetrics entry = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(11L, entry.BytesInTotal);
+			Assert.AreEqual(13L, entry.BytesOutTotal);
+			Assert.AreEqual(0, entry.BytesInCounter.GetNamespaces().Count);
+			Assert.AreEqual(0, entry.BytesOutCounter.GetNamespaces().Count);
 		}
 
 		[TestMethod]
@@ -2032,13 +2238,26 @@ namespace Aerospike.Test
 			NodeMetricsSnapshot afterRetry = MetricsTestState.ReadNodes(store)[node.Name];
 			long retriedBytes = afterRetry.Namespaces.Sum(row => row.BytesOut);
 			Assert.IsTrue(retriedBytes > 0);
+			// Each namespace row shows the full bytes of the successful attempt.
+			long rowBytes = MetricsTestState.FindNamespace(afterRetry, SuiteHelpers.ns).BytesOut;
+			Assert.IsTrue(rowBytes > 0);
+			Assert.AreEqual(
+				rowBytes,
+				MetricsTestState.FindNamespace(afterRetry, SecondNamespace).BytesOut);
+			Assert.AreEqual(2 * rowBytes, retriedBytes);
 
 			scripted.Get(RetryBatchPolicy(), TwoNamespaceKeys("same-node-retry"));
 
 			Assert.AreEqual(3, server.RecordRequests);
-			Assert.AreEqual(
-				2 * retriedBytes,
-				MetricsTestState.ReadNodes(store)[node.Name].Namespaces.Sum(row => row.BytesOut));
+			NodeMetricsSnapshot afterSecond = MetricsTestState.ReadNodes(store)[node.Name];
+			Assert.AreEqual(2 * retriedBytes, afterSecond.Namespaces.Sum(row => row.BytesOut));
+
+			foreach (string ns in new[] { SuiteHelpers.ns, SecondNamespace })
+			{
+				Assert.AreEqual(
+					2 * rowBytes,
+					MetricsTestState.FindNamespace(afterSecond, ns).BytesOut);
+			}
 		}
 
 		[TestMethod]

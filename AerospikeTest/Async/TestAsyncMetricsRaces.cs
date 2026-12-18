@@ -338,6 +338,34 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsAsyncClusterStatsBytesEqualNodeTotals()
+		{
+			const long batchBytes = 1_000_000;
+			using MetricsRecordTestServer server = new("BB9METRICSREC01");
+			using AsyncClient scripted = MetricsRecordTestServer.CreateAsyncClient(
+				[SuiteHelpers.ns],
+				server);
+			MetricsTestState.StopTend(scripted.Cluster);
+			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
+			Node node = scripted.Cluster.Nodes[0];
+			NodeStats before = scripted.GetClusterStats().nodes.Single(item => item.node == node);
+
+			MetricsTestState.RecordBatchSuccess(
+				scripted.Cluster.MetricsStore,
+				node,
+				null,
+				[SuiteHelpers.ns, "metrics-record-ns2"],
+				batchBytes,
+				batchBytes);
+
+			NodeStats after = scripted.GetClusterStats().nodes.Single(item => item.node == node);
+			long received = after.asyncStats.BytesReceived - before.asyncStats.BytesReceived;
+			long sent = after.asyncStats.BytesSent - before.asyncStats.BytesSent;
+			Assert.AreEqual(batchBytes, received);
+			Assert.AreEqual(batchBytes, sent);
+		}
+
+		[TestMethod]
 		public void NodeCountersCountFailuresWithMetricsNeverEnabledAsync()
 		{
 			AsyncClientPolicy policy = new()

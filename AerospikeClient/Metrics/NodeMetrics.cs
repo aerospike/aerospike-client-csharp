@@ -56,6 +56,8 @@ namespace Aerospike.Client
 		private long openFailures;
 		private long tlsHandshakeFailures;
 		private long authFailures;
+		private long bytesInTotal;
+		private long bytesOutTotal;
 		private bool retired;
 		private int disposed;
 
@@ -134,6 +136,36 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
+		/// The bytes received by the node. A batch that spans several namespaces adds its bytes
+		/// to each namespace counter, so the sum of <see cref="BytesInCounter"/> can be higher.
+		/// This total counts every byte once.
+		/// </summary>
+		internal long BytesInTotal
+		{
+			get
+			{
+				lock (operationalLock)
+				{
+					return BytesInCounter == null ? 0 : bytesInTotal;
+				}
+			}
+		}
+
+		/// <summary>
+		/// The bytes sent by the node. See <see cref="BytesInTotal"/>.
+		/// </summary>
+		internal long BytesOutTotal
+		{
+			get
+			{
+				lock (operationalLock)
+				{
+					return BytesOutCounter == null ? 0 : bytesOutTotal;
+				}
+			}
+		}
+
+		/// <summary>
 		/// Add elapsed time in milliseconds to latency buckets corresponding to latency type.
 		/// </summary>
 		/// <param name="ns">namespace</param>
@@ -173,6 +205,8 @@ namespace Aerospike.Client
 			{
 				if (!retired)
 				{
+					bytesInTotal += bytesIn;
+					bytesOutTotal += bytesOut;
 					BytesInCounter?.Increment(ns, bytesIn);
 					BytesOutCounter?.Increment(ns, bytesOut);
 				}
@@ -185,6 +219,7 @@ namespace Aerospike.Client
 			{
 				if (!retired)
 				{
+					bytesInTotal += count;
 					BytesInCounter?.Increment(ns, count);
 				}
 			}
@@ -196,6 +231,7 @@ namespace Aerospike.Client
 			{
 				if (!retired)
 				{
+					bytesOutTotal += count;
 					BytesOutCounter?.Increment(ns, count);
 				}
 			}
@@ -359,6 +395,8 @@ namespace Aerospike.Client
 					openFailures += source.openFailures;
 					tlsHandshakeFailures += source.tlsHandshakeFailures;
 					authFailures += source.authFailures;
+					bytesInTotal += source.bytesInTotal;
+					bytesOutTotal += source.bytesOutTotal;
 					Histograms sourceHistograms = source.Histograms;
 					bool histogramsMatch = sourceHistograms != null &&
 						Histograms?.Matches(sourceHistograms.GetShape()) == true;
@@ -507,7 +545,6 @@ namespace Aerospike.Client
 		internal void RecordSuccess(
 			string ns,
 			IReadOnlyList<string> namespaces,
-			string bytesNamespace,
 			LatencyType type,
 			long elapsedNanoseconds,
 			long bytesIn,
@@ -520,10 +557,22 @@ namespace Aerospike.Client
 					return;
 				}
 
-				if (bytesNamespace != null)
+				bytesInTotal += bytesIn;
+				bytesOutTotal += bytesOut;
+
+				// A sub-batch that spans several namespaces adds its full bytes to each one.
+				if (namespaces != null)
 				{
-					BytesInCounter?.Increment(bytesNamespace, bytesIn);
-					BytesOutCounter?.Increment(bytesNamespace, bytesOut);
+					foreach (string value in namespaces)
+					{
+						BytesInCounter?.Increment(value, bytesIn);
+						BytesOutCounter?.Increment(value, bytesOut);
+					}
+				}
+				else if (ns != null)
+				{
+					BytesInCounter?.Increment(ns, bytesIn);
+					BytesOutCounter?.Increment(ns, bytesOut);
 				}
 
 				if (elapsedNanoseconds > 0)

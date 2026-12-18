@@ -359,7 +359,6 @@ namespace Aerospike.Client
 		private readonly MetricsStore store;
 		private readonly string ns;
 		private readonly IReadOnlyList<string> namespaces;
-		private readonly string bytesNamespace;
 		private readonly LatencyType latencyType;
 		private readonly long startTimestamp;
 		private long bytesIn;
@@ -376,7 +375,6 @@ namespace Aerospike.Client
 			this.store = store;
 			this.ns = ns;
 			this.namespaces = NormalizeNamespaces(namespaces);
-			bytesNamespace = this.namespaces?.Count > 1 ? string.Empty : ns;
 			this.latencyType = latencyType;
 			startTimestamp = carriedStart != 0 ? carriedStart : store.Clock.GetTimestamp();
 		}
@@ -402,7 +400,6 @@ namespace Aerospike.Client
 					node,
 					ns,
 					namespaces,
-					bytesNamespace,
 					latencyType,
 					store.Clock.GetElapsedNanoseconds(startTimestamp),
 					Volatile.Read(ref bytesIn),

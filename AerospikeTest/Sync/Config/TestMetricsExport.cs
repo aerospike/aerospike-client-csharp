@@ -1154,6 +1154,67 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsFileMultiNamespaceBatchBytesAppearOnEachNamespaceRow()
+		{
+			const string first = "metrics-bytes-file-a";
+			const string second = "metrics-bytes-file-b";
+			// The scripted server gives a node with no data traffic. The tend stops, so no info
+			// call adds bytes.
+			using MetricsRecordTestServer server = new("BB9METRICSREC01");
+			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
+				[SuiteHelpers.ns],
+				server);
+			MetricsTestState.StopTend(scripted.Cluster);
+			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
+			Node node = scripted.Cluster.Nodes[0];
+			// The empty-name row can hold info bytes. The test compares it with a reading
+			// taken before the batch.
+			MetricsSnapshot before = scripted.GetMetricsSnapshot();
+			long emptyInBefore = EmptyNameBytesIn(before, node);
+			long emptyOutBefore = EmptyNameBytesOut(before, node);
+
+			MetricsTestState.RecordBatchSuccess(
+				scripted.Cluster.MetricsStore,
+				node,
+				null,
+				[first, second],
+				1234,
+				5678);
+
+			MetricsSnapshot snapshot = scripted.GetMetricsSnapshot();
+			List<FileRow> rows = ParseNodeRows(ExportFileLines(snapshot)[0], node.Name);
+
+			foreach (string name in new[] { first, second })
+			{
+				FileRow row = rows.Single(item => item.Name == name);
+				Assert.AreEqual(1234L, row.BytesIn);
+				Assert.AreEqual(5678L, row.BytesOut);
+			}
+			Assert.AreEqual(emptyInBefore, EmptyNameBytesIn(snapshot, node));
+			Assert.AreEqual(emptyOutBefore, EmptyNameBytesOut(snapshot, node));
+
+			// The writer adds a synthetic empty-name row when connection latency exists. That
+			// row shows the info bytes only.
+			foreach (FileRow row in rows.Where(item => item.Name.Length == 0))
+			{
+				Assert.AreEqual(emptyInBefore, row.BytesIn);
+				Assert.AreEqual(emptyOutBefore, row.BytesOut);
+			}
+		}
+
+		private static long EmptyNameBytesIn(MetricsSnapshot snapshot, Node node)
+		{
+			return snapshot.Nodes.Single(item => item.Name == node.Name)
+				.Namespaces.Where(item => item.Name.Length == 0).Sum(item => item.BytesIn);
+		}
+
+		private static long EmptyNameBytesOut(MetricsSnapshot snapshot, Node node)
+		{
+			return snapshot.Nodes.Single(item => item.Name == node.Name)
+				.Namespaces.Where(item => item.Name.Length == 0).Sum(item => item.BytesOut);
+		}
+
+		[TestMethod]
 		public void MetricsSnapshotCopiesExternalMutationsOnceForPublicAndFilePayloads()
 		{
 			client.EnableMetrics(new MetricsPolicy
@@ -2705,6 +2766,45 @@ namespace Aerospike.Test
 			Assert.AreEqual(
 				2L,
 				MetricsTestState.ReadDeparted(store, repeated.Nodes.Single()).Connections.Opened);
+		}
+
+		[TestMethod]
+		public void MetricsNodeByteTotalsCarryOverOnRejoin()
+		{
+			Node node = client.Cluster.Nodes[0];
+			MetricsStore store = new(new MetricsPolicy { OperationalEnabled = true });
+
+			MetricsTestState.RecordBatchSuccess(
+				store,
+				node,
+				null,
+				[SuiteHelpers.ns, SuiteHelpers.ns + "-other"],
+				100,
+				200);
+			NodeMetrics first = store.GetOrAddNode(node.Name);
+			Assert.AreEqual(100L, first.BytesInTotal);
+			Assert.AreEqual(200L, first.BytesOutTotal);
+
+			store.RetireNode(MetricsTestState.Runtime(node.Name));
+
+			// A write through the retired object changes nothing.
+			first.AddBytes(SuiteHelpers.ns, 5, 5);
+			Assert.AreEqual(100L, first.BytesInTotal);
+
+			NodeMetrics rejoined = store.GetOrAddNode(node.Name);
+			Assert.AreNotSame(first, rejoined);
+			Assert.AreEqual(100L, rejoined.BytesInTotal);
+			Assert.AreEqual(200L, rejoined.BytesOutTotal);
+
+			MetricsTestState.RecordBatchSuccess(
+				store,
+				node,
+				SuiteHelpers.ns,
+				[SuiteHelpers.ns],
+				40,
+				60);
+			Assert.AreEqual(140L, rejoined.BytesInTotal);
+			Assert.AreEqual(260L, rejoined.BytesOutTotal);
 		}
 
 		[TestMethod]

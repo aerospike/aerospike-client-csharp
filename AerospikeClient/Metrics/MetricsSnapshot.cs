@@ -463,9 +463,17 @@ namespace Aerospike.Client
 		public long RecordTooBig { get; }
 		/// <summary>Cumulative sampled device-overload results.</summary>
 		public long DeviceOverload { get; }
-		/// <summary>Cumulative bytes received by successful sampled commands.</summary>
+		/// <summary>
+		/// Cumulative bytes received by successful sampled commands. A batch that spans several
+		/// namespaces adds the full sub-batch bytes to each namespace. The sum over namespaces
+		/// can exceed the bytes on the wire.
+		/// </summary>
 		public long BytesIn { get; }
-		/// <summary>Cumulative bytes sent by successful sampled commands.</summary>
+		/// <summary>
+		/// Cumulative bytes sent by successful sampled commands. A batch that spans several
+		/// namespaces adds the full sub-batch bytes to each namespace. The sum over namespaces
+		/// can exceed the bytes on the wire.
+		/// </summary>
 		public long BytesOut { get; }
 		/// <summary>
 		/// Non-null successful RPC-attempt latency histograms. For a heterogeneous

@@ -94,6 +94,36 @@ namespace Aerospike.Test
 			DepartedEntry entry) =>
 			entry.Final.Snapshot(entry.Runtime, store.Settings.Shape, true);
 
+		/// <summary>
+		/// Stop the tend thread, so that no info call adds bytes during a test.
+		/// </summary>
+		internal static void StopTend(Cluster cluster)
+		{
+			Thread tendThread = (Thread)typeof(Cluster).GetField(
+				"tendThread",
+				BindingFlags.Instance | BindingFlags.NonPublic).GetValue(cluster);
+			cluster.tendValid = false;
+			cluster.InterruptTendSleep();
+			Assert.IsTrue(tendThread.Join(TimeSpan.FromSeconds(30)));
+		}
+
+		/// <summary>
+		/// Record one successful batch attempt with the given names and bytes on the node.
+		/// </summary>
+		internal static void RecordBatchSuccess(
+			MetricsStore store,
+			Node node,
+			string ns,
+			IReadOnlyList<string> namespaces,
+			long bytesIn,
+			long bytesOut)
+		{
+			MetricsAttempt attempt = store.BeginCommandCall(Latency.LatencyType.BATCH)
+				.BeginAttempt(ns, namespaces, Latency.LatencyType.BATCH);
+			attempt.AddBytes(bytesIn, bytesOut);
+			Assert.IsTrue(attempt.TrySucceed(node));
+		}
+
 		internal static NamespaceMetricsSnapshot FindNamespace(
 			NodeMetricsSnapshot node,
 			string name) =>
