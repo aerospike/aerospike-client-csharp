@@ -1870,6 +1870,119 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsExporterSuspendedRetriesOnEveryTenthInterval()
+		{
+			MetricsSnapshot snapshot = client.GetMetricsSnapshot();
+			ScriptedExporter failing = new(cycle => cycle >= 21 && cycle <= 23);
+			ScriptedExporter healthy = new(_ => false);
+			MetricsManager.ExporterSlot failingSlot = new(failing);
+			MetricsManager.ExporterSlot healthySlot = new(healthy);
+
+			for (int cycle = 1; cycle <= 60; cycle++)
+			{
+				failing.Cycle = cycle;
+				healthy.Cycle = cycle;
+				failingSlot.Export(snapshot, false);
+				healthySlot.Export(snapshot, false);
+
+				if (cycle == 25)
+				{
+					// A final export is not skipped and does not change the suspension.
+					failing.Cycle = -1;
+					Assert.IsTrue(failingSlot.Export(snapshot, true));
+				}
+			}
+
+			int[] expected = Enumerable.Range(1, 23)
+				.Append(-1)
+				.Concat(Enumerable.Range(33, 28))
+				.ToArray();
+			CollectionAssert.AreEqual(expected, failing.Calls.ToArray());
+			CollectionAssert.AreEqual(
+				Enumerable.Range(1, 60).ToArray(),
+				healthy.Calls.ToArray());
+		}
+
+		[TestMethod]
+		public void MetricsExporterFailedRetrySuspendsAgainAtOnce()
+		{
+			MetricsSnapshot snapshot = client.GetMetricsSnapshot();
+			ScriptedExporter failing = new(cycle => cycle >= 21 && cycle <= 53);
+			MetricsManager.ExporterSlot slot = new(failing);
+
+			for (int cycle = 1; cycle <= 63; cycle++)
+			{
+				failing.Cycle = cycle;
+				slot.Export(snapshot, false);
+			}
+
+			int[] expected = Enumerable.Range(1, 23)
+				.Concat(new[] { 33, 43, 53, 63 })
+				.ToArray();
+			CollectionAssert.AreEqual(expected, failing.Calls.ToArray());
+		}
+
+		[TestMethod]
+		public void MetricsDepartedNodesStayPendingWhileAnExporterIsSuspended()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create("""
+				version: 1.2.0
+				dynamic:
+				  client:
+				    tend_interval: 5000
+				""");
+			Node node = scope.Client.Cluster.Nodes[0];
+			string name = node.Name;
+			ScriptedExporter working = new(_ => false, name);
+			bool recovered = false;
+			ScriptedExporter suspended = new(_ => !recovered);
+			MetricsPolicy policy = new()
+			{
+				Exporter = MetricsExporterMode.Custom,
+				ExportInterval = TimeSpan.FromHours(1)
+			};
+			policy.AddExporter(working);
+			policy.AddExporter(suspended);
+			scope.Client.EnableMetrics(policy);
+			MethodInfo removeNodes = typeof(Cluster).GetMethod(
+				"RemoveNodes",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			removeNodes.Invoke(
+				scope.Client.Cluster,
+				[new HashSet<Node>(ReferenceEqualityComparer.Instance) { node }]);
+			MethodInfo exportCycle = typeof(MetricsManager).GetMethod(
+				"ExportCycle",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			int recoveredCycle = 0;
+
+			for (int cycle = 1; cycle <= 30; cycle++)
+			{
+				if (cycle == 6)
+				{
+					recovered = true;
+				}
+				working.Cycle = cycle;
+				suspended.Cycle = cycle;
+				exportCycle.Invoke(manager, null);
+
+				if (recovered && recoveredCycle == 0 && suspended.LastSucceeded)
+				{
+					recoveredCycle = cycle;
+				}
+			}
+
+			// A skipped or failed exporter counts as not succeeded, so the entry stays
+			// pending and the working exporter gets it again. It drains in the first cycle
+			// where every exporter succeeds.
+			Assert.IsTrue(recoveredCycle >= 7);
+			int[] withDeparted = working.CyclesWithTrackedDeparted.ToArray();
+			CollectionAssert.AreEqual(
+				Enumerable.Range(1, recoveredCycle).ToArray(),
+				withDeparted);
+		}
+
+		[TestMethod]
 		public void MetricsReporterUsesDeterministicFixedDelayScheduling()
 		{
 			ManualMetricsClock clock = new();
@@ -3302,6 +3415,44 @@ namespace Aerospike.Test
 			{
 				Entered.Set();
 				Release.Wait();
+			}
+		}
+
+		/// <summary>
+		/// An exporter that fails by the cycle number that the test sets. It records the cycle of
+		/// every call and the cycles whose snapshot holds a departed line of the tracked node.
+		/// </summary>
+		private sealed class ScriptedExporter : IMetricsExporter
+		{
+			private readonly Func<int, bool> fails;
+			private readonly string trackedName;
+
+			internal int Cycle;
+			internal bool LastSucceeded;
+			internal List<int> Calls { get; } = new();
+			internal List<int> CyclesWithTrackedDeparted { get; } = new();
+
+			internal ScriptedExporter(Func<int, bool> fails, string trackedName = null)
+			{
+				this.fails = fails;
+				this.trackedName = trackedName;
+			}
+
+			public void Export(MetricsSnapshot snapshot)
+			{
+				Calls.Add(Cycle);
+
+				if (trackedName != null &&
+					snapshot.NodesDeparted.Any(item => item.Name == trackedName))
+				{
+					CyclesWithTrackedDeparted.Add(Cycle);
+				}
+				LastSucceeded = !fails(Cycle);
+
+				if (!LastSucceeded)
+				{
+					throw new InvalidOperationException("expected");
+				}
 			}
 		}
 

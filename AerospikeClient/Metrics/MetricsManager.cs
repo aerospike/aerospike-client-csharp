@@ -32,12 +32,14 @@ namespace Aerospike.Client
 	{
 		/// <summary>
 		/// One exporter and its failure state. After <see cref="FailureThreshold"/> consecutive
-		/// failures the exporter is skipped for <see cref="SuspendedCycles"/> cycles.
+		/// failures the exporter is skipped, and it is offered again on every
+		/// <see cref="RetryEvery"/>th cycle until one export succeeds. A failed retry suspends it
+		/// again at once.
 		/// </summary>
 		internal sealed class ExporterSlot
 		{
 			internal const int FailureThreshold = 3;
-			internal const int SuspendedCycles = 3;
+			internal const int RetryEvery = 10;
 
 			internal readonly IMetricsExporter Exporter;
 			private int consecutiveFailures;
@@ -92,8 +94,7 @@ namespace Aerospike.Client
 						{
 							if (++consecutiveFailures >= FailureThreshold)
 							{
-								consecutiveFailures = 0;
-								suspendRemaining = SuspendedCycles;
+								suspendRemaining = RetryEvery - 1;
 							}
 						}
 					}
