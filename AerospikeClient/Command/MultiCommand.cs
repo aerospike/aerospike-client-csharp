@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2025 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -113,7 +113,7 @@ namespace Aerospike.Client
 			while (true)
 			{
 				// Read header
-				conn.ReadFully(protoBuf, 8, Command.STATE_READ_HEADER);
+				conn.ReadFully(protoBuf, 8, Command.STATE_READ_HEADER, deadline);
 				bytesIn += 8;
 
 				long proto = ByteUtil.BytesToLong(protoBuf, 0);
@@ -141,7 +141,7 @@ namespace Aerospike.Client
 				try
 				{
 					// Read remaining message bytes in group.
-					conn.ReadFully(buf, size, Command.STATE_READ_DETAIL);
+					conn.ReadFully(buf, size, Command.STATE_READ_DETAIL, deadline);
 					bytesIn += size;
 					if (node.AreMetricsEnabled())
 					{

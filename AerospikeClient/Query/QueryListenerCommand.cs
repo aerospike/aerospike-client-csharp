@@ -44,6 +44,9 @@ namespace Aerospike.Client
 
 		public override void Execute()
 		{
+			// Bound response reads by the tracker's totalTimeout deadline.
+			deadline = tracker.Deadline;
+
 			try
 			{
 				ExecuteCommand();

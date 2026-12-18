@@ -435,18 +435,20 @@ namespace Aerospike.Client
 			}
 		}
 
-		public override void ReadFully(byte[] buffer, int length, byte state)
+		public override void ReadFully(byte[] buffer, int length, byte state, DateTime deadline)
 		{
+			bool hasDeadline = deadline != DateTime.MinValue;
+			int socketTimeout = socket.ReceiveTimeout;
 			int count = 0;
 
 			// The SSL stream may have already read the socket data into the stream,
 			// so do not poll when SSL stream is readable.
-			if (!sslStream.CanRead && socket.ReceiveTimeout > 0)
+			if (!hasDeadline && !sslStream.CanRead && socketTimeout > 0)
 			{
 				// Check if data is available for reading.
 				// Poll is used because the timeout value is respected under 500ms.
 				// The read method does not timeout until after 500ms.
-				if (!socket.Poll(socket.ReceiveTimeout * 1000, SelectMode.SelectRead))
+				if (!socket.Poll(socketTimeout * 1000, SelectMode.SelectRead))
 				{
 					throw new ReadTimeout(buffer, 0, length, state);
 				}
@@ -456,6 +458,20 @@ namespace Aerospike.Client
 
 			while (pos < length)
 			{
+				if (hasDeadline)
+				{
+					// Socket polling is unreliable under TLS (decrypted bytes may already be
+					// buffered in the stream), so bound the blocking read itself. The receive
+					// timeout is reset when the connection is next checked out.
+					int waitMillis = ReadWaitMillis(buffer, pos, length, state, socketTimeout, deadline);
+
+					if (waitMillis != socketTimeout)
+					{
+						socket.ReceiveTimeout = waitMillis;
+						socketTimeout = waitMillis;
+					}
+				}
+
 				try
 				{
 					count = sslStream.Read(buffer, pos, length - pos);

@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2025 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -422,7 +422,7 @@ namespace Aerospike.Client
 			int bytesIn = 0;
 
 			// Read header.
-			conn.ReadFully(dataBuffer, 8, Command.STATE_READ_HEADER);
+			conn.ReadFully(dataBuffer, 8, Command.STATE_READ_HEADER, deadline);
 			bytesIn += 8;
 
 			long sz = ByteUtil.BytesToLong(dataBuffer, 0);
@@ -434,7 +434,7 @@ namespace Aerospike.Client
 			}
 
 			SizeBuffer(receiveSize);
-			conn.ReadFully(dataBuffer, receiveSize, Command.STATE_READ_DETAIL);
+			conn.ReadFully(dataBuffer, receiveSize, Command.STATE_READ_DETAIL, deadline);
 			bytesIn += receiveSize;
 			if (node.AreMetricsEnabled())
 			{

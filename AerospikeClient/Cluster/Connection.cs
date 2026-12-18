@@ -260,13 +260,30 @@ namespace Aerospike.Client
 
 		public virtual void ReadFully(byte[] buffer, int length, byte state)
 		{
+			ReadFully(buffer, length, state, DateTime.MinValue);
+		}
+
+		/// <summary>
+		/// Read until buffer is full. When <paramref name="deadline"/> is set, throw
+		/// <see cref="ReadTimeout"/> once it passes and bound each socket wait by the time
+		/// remaining until it, so a response that trickles in cannot outlast totalTimeout.
+		/// </summary>
+		/// <param name="buffer">receive buffer</param>
+		/// <param name="length">number of bytes to read</param>
+		/// <param name="state">command read state, stored in <see cref="ReadTimeout"/> on timeout</param>
+		/// <param name="deadline">UTC command deadline, or <see cref="DateTime.MinValue"/> for none</param>
+		public virtual void ReadFully(byte[] buffer, int length, byte state, DateTime deadline)
+		{
+			bool hasDeadline = deadline != DateTime.MinValue;
+			int socketTimeout = socket.ReceiveTimeout;
 			int count = 0;
-			if (socket.ReceiveTimeout > 0)
+
+			if (!hasDeadline && socketTimeout > 0)
 			{
 				// Check if data is available for reading.
 				// Poll is used because the timeout value is respected under 500ms.
 				// The Receive method does not timeout until after 500ms.
-				if (!socket.Poll(socket.ReceiveTimeout * 1000, SelectMode.SelectRead))
+				if (!socket.Poll(socketTimeout * 1000, SelectMode.SelectRead))
 				{
 					throw new ReadTimeout(buffer, 0, length, state);
 				}
@@ -276,6 +293,18 @@ namespace Aerospike.Client
 
 			while (pos < length)
 			{
+				if (hasDeadline)
+				{
+					// Wait for data before every receive, so the whole read and not just each
+					// wait is bounded by the deadline.
+					int waitMillis = ReadWaitMillis(buffer, pos, length, state, socketTimeout, deadline);
+
+					if (!socket.Poll(waitMillis * 1000, SelectMode.SelectRead))
+					{
+						throw new ReadTimeout(buffer, pos, length, state);
+					}
+				}
+
 				try
 				{
 					count = socket.Receive(buffer, pos, length - pos, SocketFlags.None);
@@ -297,6 +326,30 @@ namespace Aerospike.Client
 				MarkEverReceived();
 				pos += count;
 			}
+		}
+
+		/// <summary>
+		/// Milliseconds the next socket wait may block: the time left until
+		/// <paramref name="deadline"/>, capped by <paramref name="socketTimeout"/> when that is set.
+		/// Throws <see cref="ReadTimeout"/> once the deadline has passed.
+		/// </summary>
+		internal static int ReadWaitMillis(byte[] buffer, int pos, int length, byte state, int socketTimeout, DateTime deadline)
+		{
+			double remaining = (deadline - DateTime.UtcNow).TotalMilliseconds;
+
+			if (remaining <= 0)
+			{
+				throw new ReadTimeout(buffer, pos, length, state);
+			}
+
+			// Keep the value small enough to convert to Poll microseconds.
+			long millis = Math.Min((long)Math.Ceiling(remaining), int.MaxValue / 1000);
+
+			if (socketTimeout > 0 && socketTimeout < millis)
+			{
+				return socketTimeout;
+			}
+			return (int)millis;
 		}
 
 		/// <summary>
