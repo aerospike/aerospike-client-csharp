@@ -15,6 +15,8 @@
  * the License.
  */
 using System.Collections.Generic;
+using System.Reflection;
+using System.Threading;
 using Aerospike.Client;
 using Aerospike.Client.Config;
 
@@ -673,7 +675,14 @@ namespace Aerospike.Test
 
 			ISeedCandidateProvider clusterProvider = client.cluster.seedCandidateProvider;
 			IAddressTranslator clusterTranslator = client.cluster.addressTranslator;
+
+			// When the tend thread is running, it closes the provider and translator on exit, after
+			// Close() returns. Wait for it before checking the close counts.
+			Thread tend = (Thread)typeof(Cluster)
+				.GetField("tendThread", BindingFlags.Instance | BindingFlags.NonPublic)
+				.GetValue(client.cluster);
 			Close(client, path);
+			Assert.IsTrue(tend == null || tend.Join(TimeSpan.FromSeconds(10)), "tend thread did not exit");
 
 			Assert.AreEqual(1, providers.Count, "seed candidate provider factory calls");
 			Assert.AreEqual(1, translators.Count, "address translator factory calls");
