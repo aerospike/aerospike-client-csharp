@@ -1982,6 +1982,295 @@ namespace Aerospike.Test
 				withDeparted);
 		}
 
+		private const string QuietYaml = """
+			version: 1.2.0
+			dynamic:
+			  client:
+			    tend_interval: 5000
+			""";
+
+		private const string DisabledYaml = """
+			version: 1.2.0
+			dynamic:
+			  client:
+			    tend_interval: 5000
+			  metrics:
+			    enabled: false
+			""";
+
+		private static MetricsPolicy OmittedExporterPolicy(params IMetricsExporter[] exporters)
+		{
+			MetricsPolicy policy = new()
+			{
+				ExportInterval = TimeSpan.FromHours(1)
+			};
+
+			foreach (IMetricsExporter exporter in exporters)
+			{
+				policy.AddExporter(exporter);
+			}
+			return policy;
+		}
+
+		private static string ReportDirYaml(string reportDirLine, string exporterLine = "")
+		{
+			return $"""
+				version: 1.2.0
+				dynamic:
+				  client:
+				    tend_interval: 5000
+				  metrics:
+				    enabled: true
+				    export_interval: 1h
+				    {reportDirLine}
+				    {exporterLine}
+				""";
+		}
+
+		private static IMetricsExporter[] Targets(MetricsManager manager)
+		{
+			FieldInfo field = typeof(MetricsManager).GetField(
+				"slots",
+				BindingFlags.Instance | BindingFlags.NonPublic);
+			return ((MetricsManager.ExporterSlot[])field.GetValue(manager))
+				.Select(slot => slot.Exporter)
+				.ToArray();
+		}
+
+		[TestMethod]
+		public void MetricsExporterOmittedWithoutExplicitReportDirRunsRegisteredOnly()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			CountingExporter exporter = new();
+
+			scope.Client.EnableMetrics(OmittedExporterPolicy(exporter));
+
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+			Assert.AreEqual(0, recorder.Dirs.Count);
+		}
+
+		[TestMethod]
+		public void MetricsYamlReportDirWithRegisteredExportersAlsoWritesFile()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			string reportDir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-x5-yaml-{Guid.NewGuid():N}");
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			CountingExporter exporter = new();
+
+			try
+			{
+				scope.Client.EnableMetrics(OmittedExporterPolicy(exporter));
+				scope.RewriteYaml(ReportDirYaml($"report_dir: \"{reportDir}\""));
+
+				IMetricsExporter[] targets = Targets(manager);
+				Assert.AreEqual(2, targets.Length);
+				Assert.AreSame(exporter, targets[0]);
+				Assert.IsInstanceOfType<MetricsWriter>(targets[1]);
+				Assert.AreSame(manager.FileWriter, targets[1]);
+
+				// The configuration file keeps metrics on, so a reload turns them off.
+				scope.RewriteYaml(DisabledYaml);
+
+				StringAssert.Contains(
+					File.ReadAllText(
+						Directory.GetFiles(reportDir, "metrics-*.log").Single()),
+					" header(2) ");
+			}
+			finally
+			{
+				scope.Client.DisableMetrics();
+
+				if (Directory.Exists(reportDir))
+				{
+					Directory.Delete(reportDir, true);
+				}
+			}
+		}
+
+		[TestMethod]
+		public void MetricsSetReportDirWithRegisteredExportersAlsoWritesFile()
+		{
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			string reportDir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-x5-code-{Guid.NewGuid():N}");
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			CountingExporter exporter = new();
+			MetricsPolicy policy = OmittedExporterPolicy(exporter);
+			policy.SetReportDir(reportDir);
+
+			try
+			{
+				scope.Client.EnableMetrics(policy);
+
+				IMetricsExporter[] targets = Targets(manager);
+				Assert.AreEqual(2, targets.Length);
+				Assert.AreSame(exporter, targets[0]);
+				Assert.IsInstanceOfType<MetricsWriter>(targets[1]);
+
+				scope.Client.DisableMetrics();
+
+				StringAssert.Contains(
+					File.ReadAllText(
+						Directory.GetFiles(reportDir, "metrics-*.log").Single()),
+					" header(2) ");
+			}
+			finally
+			{
+				scope.Client.DisableMetrics();
+
+				if (Directory.Exists(reportDir))
+				{
+					Directory.Delete(reportDir, true);
+				}
+			}
+		}
+
+		[TestMethod]
+		public void MetricsExporterOmittedWithoutExportersKeepsFileDefault()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+
+			scope.Client.EnableMetrics(OmittedExporterPolicy());
+
+			IMetricsExporter[] targets = Targets(manager);
+			Assert.AreEqual(1, targets.Length);
+			Assert.IsInstanceOfType<MetricsWriter>(targets[0]);
+			CollectionAssert.AreEqual(new[] { "." }, recorder.Dirs);
+		}
+
+		[TestMethod]
+		public void MetricsExplicitEmptyReportDirInstallsNoWriter()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			CountingExporter exporter = new();
+			MetricsPolicy policy = OmittedExporterPolicy(exporter);
+			policy.SetReportDir("");
+
+			scope.Client.EnableMetrics(policy);
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+
+			scope.RewriteYaml(ReportDirYaml("report_dir: \"\""));
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+			Assert.AreEqual(0, recorder.Dirs.Count);
+		}
+
+		[TestMethod]
+		public void MetricsReloadChangingReportDirExplicitnessRebuildsDelivery()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			CountingExporter exporter = new();
+
+			scope.Client.EnableMetrics(OmittedExporterPolicy(exporter));
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+
+			// The same ReportDir value, but explicit now: the writer joins the targets.
+			scope.RewriteYaml(ReportDirYaml("report_dir: \".\""));
+			IMetricsExporter[] added = Targets(manager);
+			Assert.AreEqual(2, added.Length);
+			Assert.IsInstanceOfType<MetricsWriter>(added[1]);
+			CollectionAssert.AreEqual(new[] { "." }, recorder.Dirs);
+			MetricsWriter writer = (MetricsWriter)added[1];
+
+			// The base policy did not set the directory, so the writer closes.
+			scope.RewriteYaml(ReportDirYaml(""));
+			CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, Targets(manager));
+			Assert.IsNull(manager.FileWriter);
+			MetricsSnapshot snapshot = scope.Client.GetMetricsSnapshot();
+			AssertThrows<ObjectDisposedException>(() => writer.Export(snapshot));
+		}
+
+		[TestMethod]
+		public void MetricsReportDirExplicitFlagFollowsCopyYamlAndSetters()
+		{
+			MetricsPolicy fresh = new();
+			Assert.IsFalse(fresh.ReportDirExplicit);
+			Assert.IsTrue(fresh.ExporterOmitted);
+
+			MetricsPolicy setter = new();
+			setter.SetReportDir(".");
+			Assert.IsTrue(setter.ReportDirExplicit);
+
+			MetricsPolicy assigned = new() { ReportDir = "elsewhere" };
+			Assert.IsTrue(assigned.ReportDirExplicit);
+			MetricsPolicy emptied = new() { ReportDir = "" };
+			Assert.IsTrue(emptied.ReportDirExplicit);
+
+			Assert.IsTrue(new MetricsPolicy(setter).ReportDirExplicit);
+			Assert.IsFalse(new MetricsPolicy(fresh).ReportDirExplicit);
+			Assert.IsFalse(new MetricsPolicy { Exporter = MetricsExporterMode.None }.ExporterOmitted);
+
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			scope.Client.EnableMetrics(new MetricsPolicy
+			{
+				Exporter = MetricsExporterMode.None,
+				ExportInterval = TimeSpan.FromHours(1)
+			});
+
+			scope.RewriteYaml(ReportDirYaml("report_dir: \".\"", "exporter: none"));
+			Assert.IsTrue(scope.Client.Cluster.MetricsPolicy.ReportDirExplicit);
+			Assert.IsTrue(new MetricsPolicy(scope.Client.Cluster.MetricsPolicy).ReportDirExplicit);
+
+			scope.RewriteYaml(ReportDirYaml("", "exporter: none"));
+			Assert.IsFalse(scope.Client.Cluster.MetricsPolicy.ReportDirExplicit);
+		}
+
+		[TestMethod]
+		public void MetricsExporterExplicitModesKeepTheirTargets()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(QuietYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			CountingExporter exporter = new();
+
+			foreach (MetricsExporterMode mode in new[]
+			{
+				MetricsExporterMode.File,
+				MetricsExporterMode.Custom,
+				MetricsExporterMode.None
+			})
+			{
+				MetricsPolicy policy = OmittedExporterPolicy(exporter);
+				policy.SetReportDir("explicit-dir");
+				policy.SetExporter(mode);
+
+				scope.Client.EnableMetrics(policy);
+
+				IMetricsExporter[] targets = Targets(manager);
+
+				switch (mode)
+				{
+					case MetricsExporterMode.File:
+						Assert.AreEqual(1, targets.Length);
+						Assert.IsInstanceOfType<MetricsWriter>(targets[0]);
+						break;
+
+					case MetricsExporterMode.Custom:
+						CollectionAssert.AreEqual(new IMetricsExporter[] { exporter }, targets);
+						break;
+
+					default:
+						Assert.AreEqual(0, targets.Length);
+						break;
+				}
+			}
+		}
+
 		[TestMethod]
 		public void MetricsReporterUsesDeterministicFixedDelayScheduling()
 		{
@@ -3415,6 +3704,37 @@ namespace Aerospike.Test
 			{
 				Entered.Set();
 				Release.Wait();
+			}
+		}
+
+		/// <summary>
+		/// Replaces the writer factory of a manager. The writer goes to a temp directory, so a
+		/// test never writes a metrics file in the working directory.
+		/// </summary>
+		private sealed class WriterRecorder : IDisposable
+		{
+			private readonly string dir = Path.Combine(
+				Path.GetTempPath(),
+				$"as-metrics-stub-{Guid.NewGuid():N}");
+
+			internal List<string> Dirs { get; } = new();
+
+			internal MetricsWriter Create(
+				string reportDir,
+				long limit,
+				int columns,
+				int shift)
+			{
+				Dirs.Add(reportDir);
+				return new MetricsWriter(dir, limit, columns, shift);
+			}
+
+			public void Dispose()
+			{
+				if (Directory.Exists(dir))
+				{
+					Directory.Delete(dir, true);
+				}
 			}
 		}
 

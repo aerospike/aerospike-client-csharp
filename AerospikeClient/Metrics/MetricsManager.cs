@@ -623,12 +623,16 @@ namespace Aerospike.Client
 			targets = new List<IMetricsExporter>();
 			writer = null;
 
-			if (mode == MetricsExporterMode.File && !string.IsNullOrEmpty(policy.ReportDir))
+			if (mode == MetricsExporterMode.Custom)
+			{
+				targets.AddRange(policy.Exporters);
+			}
+
+			if (WantsFileWriter(policy, mode) && !string.IsNullOrEmpty(policy.ReportDir))
 			{
 				bool reuseWriter =
 					previousWriter != null &&
 					previousPolicy != null &&
-					previousPolicy.ResolveExporterMode() == MetricsExporterMode.File &&
 					previousPolicy.ReportDir == policy.ReportDir &&
 					previousPolicy.ReportSizeLimit == policy.ReportSizeLimit &&
 					previousPolicy.LatencyUnit == policy.LatencyUnit &&
@@ -644,10 +648,6 @@ namespace Aerospike.Client
 						policy.LatencyShift);
 				targets.Add(writer);
 			}
-			else if (mode == MetricsExporterMode.Custom)
-			{
-				targets.AddRange(policy.Exporters);
-			}
 
 			bool unchanged =
 				previousPolicy != null &&
@@ -655,10 +655,19 @@ namespace Aerospike.Client
 				(targets.Count == 0
 					? previousReporter == null
 					: previousReporter != null &&
-						(mode != MetricsExporterMode.File ||
-							ReferenceEquals(previousWriter, writer)));
+						(writer == null || ReferenceEquals(previousWriter, writer)));
 			return !unchanged;
 		}
+
+		/// <summary>
+		/// The file writer runs in File mode. When the exporter is omitted and exporters are
+		/// registered, it also runs if the user set the report directory.
+		/// </summary>
+		private static bool WantsFileWriter(MetricsPolicy policy, MetricsExporterMode mode) =>
+			mode == MetricsExporterMode.File ||
+			(mode == MetricsExporterMode.Custom &&
+				policy.ExporterOmitted &&
+				policy.ReportDirExplicit);
 
 		private ExporterSlot[] CreateSlots(List<IMetricsExporter> targets)
 		{
@@ -738,6 +747,8 @@ namespace Aerospike.Client
 		private static bool DeliveryEquals(MetricsPolicy left, MetricsPolicy right)
 		{
 			if (left.ResolveExporterMode() != right.ResolveExporterMode() ||
+				left.ExporterOmitted != right.ExporterOmitted ||
+				left.ReportDirExplicit != right.ReportDirExplicit ||
 				left.ReportDir != right.ReportDir ||
 				left.ReportSizeLimit != right.ReportSizeLimit ||
 				left.LatencyUnit != right.LatencyUnit ||

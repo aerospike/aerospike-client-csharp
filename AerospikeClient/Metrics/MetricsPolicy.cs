@@ -162,6 +162,20 @@ namespace Aerospike.Client
 		/// </summary>
 		public MetricsExporterMode? Exporter;
 
+		// True when the user set the report directory by YAML or by SetReportDir.
+		private bool reportDirSet;
+
+		/// <summary>
+		/// True when the exporter mode is not set and the policy picks the exporters itself.
+		/// </summary>
+		internal bool ExporterOmitted => !Exporter.HasValue;
+
+		/// <summary>
+		/// True when the user chose the report directory: the YAML key is present, SetReportDir
+		/// was called, or the field has a value other than the default.
+		/// </summary>
+		internal bool ReportDirExplicit => reportDirSet || ReportDir != ".";
+
 		/// <summary>
 		/// Number of elapsed time range buckets in latency histograms.
 		/// Default: 7
@@ -298,6 +312,7 @@ namespace Aerospike.Client
 			if (metrics.report_dir != null)
 			{
 				this.ReportDir = metrics.report_dir;
+				this.reportDirSet = true;
 			}
 			if (metrics.report_size_limit != null)
 			{
@@ -373,6 +388,7 @@ namespace Aerospike.Client
 			this.Sampler = other.Sampler?.Copy() ?? new MetricsSampler();
 			this.Listener = other.Listener;
 			this.ReportDir = other.ReportDir;
+			this.reportDirSet = other.reportDirSet;
 			this.ReportSizeLimit = other.ReportSizeLimit;
 			this.Interval = other.Interval;
 			this.ExportInterval = other.ExportInterval;
@@ -401,6 +417,7 @@ namespace Aerospike.Client
 		public void SetReportDir(String reportDir)
 		{
 			this.ReportDir = reportDir;
+			this.reportDirSet = true;
 		}
 
 		public void SetReportSizeLimit(long reportSizeLimit)
