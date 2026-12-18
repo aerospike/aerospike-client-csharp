@@ -362,8 +362,8 @@ namespace Aerospike.Client
 					Histograms sourceHistograms = source.Histograms;
 					bool histogramsMatch = sourceHistograms != null &&
 						Histograms?.Matches(sourceHistograms.GetShape()) == true;
-					long[] connection = histogramsMatch
-						? new long[sourceHistograms.GetShape().Columns]
+					LatencyBuckets connection = histogramsMatch
+						? sourceHistograms.GetShape().CreateBuckets()
 						: null;
 
 					foreach (string ns in source.GetNamespaceNames())
@@ -396,28 +396,23 @@ namespace Aerospike.Client
 
 							for (int i = 0; i < buckets.Length; i++)
 							{
-								long[] copy = buckets[i].CopyBuckets();
-
 								if (i == (int)LatencyType.CONN)
 								{
-									for (int bucket = 0; bucket < copy.Length; bucket++)
-									{
-										connection[bucket] += copy[bucket];
-									}
+									connection.AddFrom(buckets[i]);
 								}
-								else if (copy.Any(value => value != 0))
+								else if (buckets[i].HasSamples)
 								{
-									Histograms.GetOrCreateBuckets(ns)[i].AddBuckets(copy);
+									Histograms.GetOrCreateBuckets(ns)[i].AddFrom(buckets[i]);
 								}
 							}
 						}
 					}
 
 					// The connection latency of every namespace moves to the empty-name row.
-					if (connection != null && connection.Any(value => value != 0))
+					if (connection?.HasSamples == true)
 					{
 						Histograms.GetOrCreateBuckets(string.Empty)[(int)LatencyType.CONN]
-							.AddBuckets(connection);
+							.AddFrom(connection);
 					}
 				}
 			}
@@ -593,8 +588,7 @@ namespace Aerospike.Client
 					return true;
 				}
 				return !Histograms.GetNamespaces().Any(ns =>
-					Histograms.GetBuckets(ns).Any(buckets =>
-						buckets.CopyBuckets().Any(value => value != 0)));
+					Histograms.GetBuckets(ns).Any(buckets => buckets.HasSamples));
 			}
 		}
 
@@ -619,14 +613,17 @@ namespace Aerospike.Client
 			lock (operationalLock)
 			{
 				List<NamespaceMetricsSnapshot> namespaces = new();
-				long[] connection = null;
+				LatencyBuckets connection = null;
 
 				if (operational)
 				{
 					Histograms histograms = Histograms;
 					bool matches = histograms?.Matches(expected) != false;
 					int ownColumns = histograms?.GetShape().Columns ?? 0;
-					connection = new long[matches ? ownColumns : expected.Columns];
+					connection = new LatencyBuckets(
+						matches ? ownColumns : expected.Columns,
+						expected.Shift,
+						expected.Unit);
 					HashSet<string> bytesNames = new(StringComparer.Ordinal);
 
 					if (BytesInCounter != null)
@@ -647,29 +644,24 @@ namespace Aerospike.Client
 							histograms?.histoMap.ContainsKey(ns) == true
 								? histograms.GetBuckets(ns)
 								: null;
-						long[][] latency = new long[Latency.GetMax()][];
+						LatencyHistogramSnapshot[] latency = new LatencyHistogramSnapshot[Latency.GetMax()];
 						bool hasLatency = false;
 
 						for (int i = 0; i < latency.Length; i++)
 						{
-							long[] copy = buckets == null
-								? new long[ownColumns]
-								: buckets[i].CopyBuckets();
-
 							if (i == (int)LatencyType.CONN)
 							{
-								for (int bucket = 0;
-									matches && bucket < Math.Min(connection.Length, copy.Length);
-									bucket++)
+								if (matches && buckets != null)
 								{
-									connection[bucket] += copy[bucket];
+									connection.AddFrom(buckets[i]);
 								}
+								continue;
 							}
-							else
-							{
-								hasLatency |= copy.Any(value => value != 0);
-								latency[i] = matches ? copy : new long[expected.Columns];
-							}
+							LatencyHistogramSnapshot read = buckets?[i].Read();
+							hasLatency |= read?.Count > 0;
+							latency[i] = matches
+								? read ?? new LatencyHistogramSnapshot(new long[ownColumns])
+								: new LatencyHistogramSnapshot(new long[expected.Columns]);
 						}
 						failures.TryGetValue(ns, out NamespaceFailures counts);
 						long bytesIn = BytesInCounter?.GetCountByNS(ns) ?? 0;
@@ -716,7 +708,7 @@ namespace Aerospike.Client
 						operational ? openFailures : 0,
 						operational ? tlsHandshakeFailures : 0,
 						operational ? authFailures : 0),
-					operational ? new NodeLatencyMetricsSnapshot(connection) : null,
+					operational ? new NodeLatencyMetricsSnapshot(connection.Read()) : null,
 					namespaces,
 					runtime.FileSyncConnections,
 					runtime.FileAsyncConnections,

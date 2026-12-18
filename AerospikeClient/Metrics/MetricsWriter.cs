@@ -401,7 +401,7 @@ namespace Aerospike.Client
 				.ToList();
 
 			// The node connection latency sits on the empty-name row.
-			if (node.Latency.Connection.Any(count => count != 0) &&
+			if (node.Latency.Connection.Buckets.Any(count => count != 0) &&
 				!rows.Any(ns => ns.Name.Length == 0))
 			{
 				node.FileNamespaces.TryGetValue(
@@ -443,10 +443,10 @@ namespace Aerospike.Client
 
 		private static bool HasLatency(NamespaceLatencyMetricsSnapshot latency)
 		{
-			return latency.Read.Any(count => count != 0) ||
-				latency.Write.Any(count => count != 0) ||
-				latency.Batch.Any(count => count != 0) ||
-				latency.Query.Any(count => count != 0);
+			return latency.Read.Buckets.Any(count => count != 0) ||
+				latency.Write.Buckets.Any(count => count != 0) ||
+				latency.Batch.Buckets.Any(count => count != 0) ||
+				latency.Query.Buckets.Any(count => count != 0);
 		}
 
 		private void WriteNamespace(NodeMetricsSnapshot node, NamespaceMetricsSnapshot ns)
@@ -480,12 +480,12 @@ namespace Aerospike.Client
 				WriteBuckets(type switch
 				{
 					LatencyType.CONN => ns.Name.Length == 0
-						? node.Latency.Connection
+						? node.Latency.Connection.Buckets
 						: null,
-					LatencyType.READ => ns.Latency.Read,
-					LatencyType.WRITE => ns.Latency.Write,
-					LatencyType.BATCH => ns.Latency.Batch,
-					_ => ns.Latency.Query
+					LatencyType.READ => ns.Latency.Read.Buckets,
+					LatencyType.WRITE => ns.Latency.Write.Buckets,
+					LatencyType.BATCH => ns.Latency.Batch.Buckets,
+					_ => ns.Latency.Query.Buckets
 				});
 				sb.Append(']');
 			}

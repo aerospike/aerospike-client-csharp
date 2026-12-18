@@ -26,6 +26,10 @@ namespace Aerospike.Client
 		private volatile long[] buckets;
 		private readonly int latencyShift;
 		private readonly MetricsLatencyUnit latencyUnit;
+		private readonly long nanosecondsPerUnit;
+		private long sum;
+		private long min = long.MaxValue;
+		private long max;
 
 		/// <summary>
 		/// Initialize latency buckets.
@@ -48,6 +52,9 @@ namespace Aerospike.Client
 		{
 			this.latencyShift = latencyShift;
 			this.latencyUnit = latencyUnit;
+			nanosecondsPerUnit = latencyUnit == MetricsLatencyUnit.Microseconds
+				? 1_000
+				: 1_000_000;
 			buckets = new long[latencyColumns];
 		}
 
@@ -69,23 +76,63 @@ namespace Aerospike.Client
 
 		/// <summary>
 		/// Increment count of bucket corresponding to the elapsed time in milliseconds.
+		/// The time is converted to the unit of the buckets and truncated to a whole unit.
 		/// </summary>
 		public void Add(double elapsed)
 		{
 			double value = latencyUnit == MetricsLatencyUnit.Microseconds
 				? elapsed * 1_000
 				: elapsed;
-			int index = GetIndex(value);
-			Interlocked.Increment(ref buckets[index]);
+			Record(value >= long.MaxValue ? long.MaxValue : value > 0 ? (long)value : 0);
 		}
 
 		internal void AddNanoseconds(long elapsedNanoseconds)
 		{
-			double divisor = latencyUnit == MetricsLatencyUnit.Microseconds
-				? 1_000.0
-				: 1_000_000.0;
-			int index = GetIndex(elapsedNanoseconds / divisor);
-			Interlocked.Increment(ref buckets[index]);
+			Record(elapsedNanoseconds / nanosecondsPerUnit);
+		}
+
+		/// <summary>
+		/// Add one sample, in the unit of the buckets. The sum, minimum and maximum come first,
+		/// so a reader that sees the bucket count also sees them.
+		/// </summary>
+		private void Record(long value)
+		{
+			Interlocked.Add(ref sum, value);
+			LowerMin(value);
+			RaiseMax(value);
+			Interlocked.Increment(ref buckets[GetIndex(value)]);
+		}
+
+		private void LowerMin(long value)
+		{
+			long current = Volatile.Read(ref min);
+
+			while (value < current)
+			{
+				long seen = Interlocked.CompareExchange(ref min, value, current);
+
+				if (seen == current)
+				{
+					return;
+				}
+				current = seen;
+			}
+		}
+
+		private void RaiseMax(long value)
+		{
+			long current = Volatile.Read(ref max);
+
+			while (value > current)
+			{
+				long seen = Interlocked.CompareExchange(ref max, value, current);
+
+				if (seen == current)
+				{
+					return;
+				}
+				current = seen;
+			}
 		}
 
 		internal bool Matches(MetricsHistogramShape shape)
@@ -107,6 +154,54 @@ namespace Aerospike.Client
 			return copy;
 		}
 
+		/// <summary>
+		/// Copy the buckets and the summary. The buckets are read first, so the sum, minimum and
+		/// maximum include every sample in the buckets.
+		/// </summary>
+		internal LatencyHistogramSnapshot Read()
+		{
+			long[] copy = CopyBuckets();
+			return new LatencyHistogramSnapshot(
+				copy,
+				Volatile.Read(ref sum),
+				Volatile.Read(ref min),
+				Volatile.Read(ref max));
+		}
+
+		internal bool HasSamples
+		{
+			get
+			{
+				long[] current = buckets;
+
+				for (int i = 0; i < current.Length; i++)
+				{
+					if (Volatile.Read(ref current[i]) != 0)
+					{
+						return true;
+					}
+				}
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// Add the samples of another histogram of the same shape: the buckets and the sum, and
+		/// the smaller minimum and the larger maximum.
+		/// </summary>
+		internal void AddFrom(LatencyBuckets source)
+		{
+			long[] copy = source.CopyBuckets();
+			long sourceSum = Volatile.Read(ref source.sum);
+			long sourceMin = Volatile.Read(ref source.min);
+			long sourceMax = Volatile.Read(ref source.max);
+
+			Interlocked.Add(ref sum, sourceSum);
+			LowerMin(sourceMin);
+			RaiseMax(sourceMax);
+			AddBuckets(copy);
+		}
+
 		internal void AddBuckets(IReadOnlyList<long> source)
 		{
 			int count = Math.Min(buckets.Length, source.Count);
@@ -117,17 +212,14 @@ namespace Aerospike.Client
 			}
 		}
 
-		private int GetIndex(double elapsed)
+		private int GetIndex(long elapsed)
 		{
-			// Round up elapsed to nearest millisecond.
-			long elapsedRounded = (long)Math.Ceiling(elapsed);
-
 			int lastBucket = buckets.Length - 1;
 			long limit = 1;
 
 			for (int i = 0; i < lastBucket; i++)
 			{
-				if (elapsedRounded <= limit)
+				if (elapsed <= limit)
 				{
 					return i;
 				}

@@ -275,7 +275,7 @@ namespace Aerospike.Test
 				}
 				Assert.AreEqual(
 					0L,
-					SuiteHelpers.asyncClient.GetMetricsSnapshot().Cluster.Latency.Write.Sum(),
+					SuiteHelpers.asyncClient.GetMetricsSnapshot().Cluster.Latency.Write.Buckets.Sum(),
 					"The internal command completed the call as a success.");
 
 				// Control: the user's own command completes the call.
@@ -289,7 +289,7 @@ namespace Aerospike.Test
 				}
 				Assert.AreEqual(
 					1L,
-					SuiteHelpers.asyncClient.GetMetricsSnapshot().Cluster.Latency.Write.Sum());
+					SuiteHelpers.asyncClient.GetMetricsSnapshot().Cluster.Latency.Write.Buckets.Sum());
 			}
 			finally
 			{
@@ -564,7 +564,7 @@ namespace Aerospike.Test
 				}
 
 				return new AttemptTotals(
-					ns?.Latency.Read.Sum() ?? 0,
+					ns?.Latency.Read.Buckets.Sum() ?? 0,
 					ns?.Timeouts ?? 0,
 					ns?.ClientTimeouts ?? 0,
 					ns?.Errors ?? 0,

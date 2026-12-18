@@ -87,17 +87,23 @@ namespace Aerospike.Test
 				(nameof(NamespaceMetricsSnapshot.BytesOut), typeof(long)),
 				(nameof(NamespaceMetricsSnapshot.Latency), typeof(NamespaceLatencyMetricsSnapshot)));
 			AssertPublicShape<ClusterLatencyMetricsSnapshot>(
-				(nameof(ClusterLatencyMetricsSnapshot.Read), typeof(IReadOnlyList<long>)),
-				(nameof(ClusterLatencyMetricsSnapshot.Write), typeof(IReadOnlyList<long>)),
-				(nameof(ClusterLatencyMetricsSnapshot.Batch), typeof(IReadOnlyList<long>)),
-				(nameof(ClusterLatencyMetricsSnapshot.Query), typeof(IReadOnlyList<long>)));
+				(nameof(ClusterLatencyMetricsSnapshot.Read), typeof(LatencyHistogramSnapshot)),
+				(nameof(ClusterLatencyMetricsSnapshot.Write), typeof(LatencyHistogramSnapshot)),
+				(nameof(ClusterLatencyMetricsSnapshot.Batch), typeof(LatencyHistogramSnapshot)),
+				(nameof(ClusterLatencyMetricsSnapshot.Query), typeof(LatencyHistogramSnapshot)));
 			AssertPublicShape<NodeLatencyMetricsSnapshot>(
-				(nameof(NodeLatencyMetricsSnapshot.Connection), typeof(IReadOnlyList<long>)));
+				(nameof(NodeLatencyMetricsSnapshot.Connection), typeof(LatencyHistogramSnapshot)));
 			AssertPublicShape<NamespaceLatencyMetricsSnapshot>(
-				(nameof(NamespaceLatencyMetricsSnapshot.Read), typeof(IReadOnlyList<long>)),
-				(nameof(NamespaceLatencyMetricsSnapshot.Write), typeof(IReadOnlyList<long>)),
-				(nameof(NamespaceLatencyMetricsSnapshot.Batch), typeof(IReadOnlyList<long>)),
-				(nameof(NamespaceLatencyMetricsSnapshot.Query), typeof(IReadOnlyList<long>)));
+				(nameof(NamespaceLatencyMetricsSnapshot.Read), typeof(LatencyHistogramSnapshot)),
+				(nameof(NamespaceLatencyMetricsSnapshot.Write), typeof(LatencyHistogramSnapshot)),
+				(nameof(NamespaceLatencyMetricsSnapshot.Batch), typeof(LatencyHistogramSnapshot)),
+				(nameof(NamespaceLatencyMetricsSnapshot.Query), typeof(LatencyHistogramSnapshot)));
+			AssertPublicShape<LatencyHistogramSnapshot>(
+				(nameof(LatencyHistogramSnapshot.Buckets), typeof(IReadOnlyList<long>)),
+				(nameof(LatencyHistogramSnapshot.Sum), typeof(long)),
+				(nameof(LatencyHistogramSnapshot.Count), typeof(long)),
+				(nameof(LatencyHistogramSnapshot.Min), typeof(long)),
+				(nameof(LatencyHistogramSnapshot.Max), typeof(long)));
 		}
 
 		[TestMethod]
@@ -185,8 +191,8 @@ namespace Aerospike.Test
 				Assert.IsTrue(current.Cluster.CommandCount > retainedCommands);
 				Assert.IsTrue(current.Usage.ApiBlocking > retainedBlocking);
 				Assert.IsTrue(
-					current.Cluster.Latency.Write.Sum() >
-					retained.Cluster.Latency.Write.Sum());
+					current.Cluster.Latency.Write.Buckets.Sum() >
+					retained.Cluster.Latency.Write.Buckets.Sum());
 				CollectionAssert.AreEqual(
 					current.Nodes.Select(node => node.Name)
 						.OrderBy(name => name, StringComparer.Ordinal)
@@ -1069,7 +1075,7 @@ namespace Aerospike.Test
 					ExportFileLines(snapshot)[0],
 					node.Name);
 
-				Assert.AreEqual(1L, canonical.Latency.Connection.Sum());
+				Assert.AreEqual(1L, canonical.Latency.Connection.Buckets.Sum());
 				Assert.IsFalse(canonical.Namespaces.Any(
 					item => item.Name == "must-not-be-a-namespace"));
 				Assert.AreEqual(
@@ -1088,7 +1094,7 @@ namespace Aerospike.Test
 						item => item.Name == node.Name);
 				Assert.AreEqual(
 					2L,
-					canonicalAfterConnection.Latency.Connection.Sum(),
+					canonicalAfterConnection.Latency.Connection.Buckets.Sum(),
 					"A successful connection must add exactly one sample.");
 			}
 			finally
@@ -1120,7 +1126,7 @@ namespace Aerospike.Test
 				MetricsSnapshot bytesOnly = client.GetMetricsSnapshot();
 				long connectionBefore = bytesOnly.Nodes
 					.Single(item => item.Name == node.Name)
-					.Latency.Connection.Sum();
+					.Latency.Connection.Buckets.Sum();
 				Assert.AreEqual(
 					connectionBefore > 0,
 					ParseNodeRows(ExportFileLines(bytesOnly)[0], node.Name)
@@ -1197,10 +1203,10 @@ namespace Aerospike.Test
 						canonicalNs?.BytesIn ?? 0,
 						fileNs?.BytesIn ?? 0);
 					Assert.AreEqual(
-						canonicalNs?.Latency.Read.Sum() ?? 0,
+						canonicalNs?.Latency.Read.Buckets.Sum() ?? 0,
 						fileNs?.Read.Sum() ?? 0);
 					Assert.AreEqual(
-						canonical.Latency.Connection.Sum(),
+						canonical.Latency.Connection.Buckets.Sum(),
 						rows.Where(item => item.Name == string.Empty)
 							.SelectMany(item => item.Conn)
 							.Sum());
@@ -1216,7 +1222,7 @@ namespace Aerospike.Test
 				long copiedBytes = copiedNode.Namespaces.Single(
 					item => item.Name == ns).BytesIn;
 				long copiedConnections =
-					copiedNode.Latency.Connection.Sum();
+					copiedNode.Latency.Connection.Buckets.Sum();
 				long copiedFileBytes =
 					copiedRows.Single(item => item.Name == ns).BytesIn;
 				long copiedFileConnections =
@@ -1232,7 +1238,7 @@ namespace Aerospike.Test
 						item => item.Name == ns).BytesIn);
 				Assert.AreEqual(
 					copiedConnections,
-					copiedNode.Latency.Connection.Sum());
+					copiedNode.Latency.Connection.Buckets.Sum());
 				Assert.AreEqual(500L, copiedBytes);
 				Assert.AreEqual(500L, copiedConnections);
 				Assert.AreEqual(500L, copiedFileBytes);
@@ -1436,7 +1442,7 @@ namespace Aerospike.Test
 					Assert.AreEqual(2L, after.Cluster.CommandCount);
 					CollectionAssert.AreEqual(
 						new long[5],
-						after.Cluster.Latency.Read.ToArray());
+						after.Cluster.Latency.Read.Buckets.ToArray());
 					Assert.AreEqual(
 						bytesIn,
 						after.Nodes.Single(item => item.Name == node.Name)
@@ -1574,7 +1580,7 @@ namespace Aerospike.Test
 						1L,
 						MetricsTestState.FindNamespace(
 							MetricsTestState.ReadNodes(store)[node.Name],
-							"metrics-prepare-failure").Latency.Read.Sum());
+							"metrics-prepare-failure").Latency.Read.Buckets.Sum());
 				}
 
 				AssertThrows<InvalidOperationException>(() =>
@@ -1654,7 +1660,7 @@ namespace Aerospike.Test
 				Assert.IsNotNull(reporter);
 				long[] before = MetricsTestState.FindNamespace(
 					MetricsTestState.ReadNodes(store)[node.Name],
-					"metrics-commit-failure").Latency.Read.ToArray();
+					"metrics-commit-failure").Latency.Read.Buckets.ToArray();
 				MetricsPolicy candidate = new(previousPolicy)
 				{
 					LatencyColumns = 5
@@ -1694,7 +1700,7 @@ namespace Aerospike.Test
 					before,
 					MetricsTestState.FindNamespace(
 						MetricsTestState.ReadNodes(store)[node.Name],
-						"metrics-commit-failure").Latency.Read.ToArray());
+						"metrics-commit-failure").Latency.Read.Buckets.ToArray());
 				Assert.AreEqual(3, client.GetMetricsSnapshot().LatencyColumns);
 			}
 			finally
@@ -1790,7 +1796,7 @@ namespace Aerospike.Test
 					current => current.Name == latencyNamespace);
 				Assert.AreEqual(31L, bytes.BytesIn);
 				Assert.AreEqual(37L, bytes.BytesOut);
-				Assert.AreEqual(1L, latency.Latency.Read.Sum());
+				Assert.AreEqual(1L, latency.Latency.Read.Buckets.Sum());
 
 				Assert.AreEqual(1L, node.GetErrorCountByNS(counterNamespace));
 
@@ -2750,7 +2756,12 @@ namespace Aerospike.Test
 				canonical.Latency.Batch,
 				canonical.Latency.Query,
 				node.Latency.Connection
-			}.All(buckets => buckets.Count == 5 && buckets.All(value => value == 0)));
+			}.All(latency => latency.Buckets.Count == 5 &&
+				latency.Buckets.All(value => value == 0) &&
+				latency.Sum == 0 &&
+				latency.Count == 0 &&
+				latency.Min == 0 &&
+				latency.Max == 0));
 		}
 
 		[TestMethod]
@@ -3105,10 +3116,10 @@ namespace Aerospike.Test
 					12,
 					13,
 					new NamespaceLatencyMetricsSnapshot(
-						read: [7L, 8L, 9L],
-						write: [4L, 5L, 6L],
-						batch: [10L, 11L, 12L],
-						query: [13L, 14L, 15L]),
+						read: new LatencyHistogramSnapshot([7L, 8L, 9L]),
+						write: new LatencyHistogramSnapshot([4L, 5L, 6L]),
+						batch: new LatencyHistogramSnapshot([10L, 11L, 12L]),
+						query: new LatencyHistogramSnapshot([13L, 14L, 15L])),
 					9,
 					10,
 					11);
@@ -3118,7 +3129,7 @@ namespace Aerospike.Test
 					3000,
 					0,
 					ConnectionMetricsSnapshot.Empty,
-					new NodeLatencyMetricsSnapshot([1L, 2L, 3L]),
+					new NodeLatencyMetricsSnapshot(new LatencyHistogramSnapshot([1L, 2L, 3L])),
 					[ns],
 					new ConnectionStats(1, 2, 3, 4),
 					new ConnectionStats(5, 6, 7, 8));

@@ -428,14 +428,14 @@ namespace Aerospike.Test
 			MetricsStore store,
 			Node node,
 			string ns,
-			Func<NamespaceLatencyMetricsSnapshot, IReadOnlyList<long>> series,
+			Func<NamespaceLatencyMetricsSnapshot, LatencyHistogramSnapshot> series,
 			int expectedMilliseconds,
 			int otherMilliseconds)
 		{
 			long[] actual = series(
 				MetricsTestState.FindNamespace(
 					MetricsTestState.ReadNodes(store)[node.Name],
-					ns).Latency).ToArray();
+					ns).Latency).Buckets.ToArray();
 
 			Assert.AreEqual(1L, actual.Sum(), ns);
 			CollectionAssert.AreEqual(Buckets(store, expectedMilliseconds, actual.Length), actual, ns);
@@ -447,7 +447,7 @@ namespace Aerospike.Test
 			MetricsStore store,
 			Node node,
 			string ns,
-			Func<NamespaceLatencyMetricsSnapshot, IReadOnlyList<long>> series)
+			Func<NamespaceLatencyMetricsSnapshot, LatencyHistogramSnapshot> series)
 		{
 			if (!MetricsTestState.ReadNodes(store).TryGetValue(node.Name, out NodeMetricsSnapshot view))
 			{
@@ -455,7 +455,7 @@ namespace Aerospike.Test
 			}
 
 			NamespaceMetricsSnapshot row = view.Namespaces.SingleOrDefault(item => item.Name == ns);
-			Assert.AreEqual(0L, row == null ? 0L : series(row.Latency).Sum(), ns);
+			Assert.AreEqual(0L, row == null ? 0L : series(row.Latency).Buckets.Sum(), ns);
 		}
 
 		private static long[] Buckets(MetricsStore store, int milliseconds, int count)

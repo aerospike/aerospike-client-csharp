@@ -1041,10 +1041,10 @@ namespace Aerospike.Client
 				operational ? Volatile.Read(ref batchPartialFailures) : 0,
 				operational
 					? new ClusterLatencyMetricsSnapshot(
-						CopyBuckets(latency[(int)LatencyType.READ], shape),
-						CopyBuckets(latency[(int)LatencyType.WRITE], shape),
-						CopyBuckets(latency[(int)LatencyType.BATCH], shape),
-						CopyBuckets(latency[(int)LatencyType.QUERY], shape))
+						ReadLatency(latency[(int)LatencyType.READ], shape),
+						ReadLatency(latency[(int)LatencyType.WRITE], shape),
+						ReadLatency(latency[(int)LatencyType.BATCH], shape),
+						ReadLatency(latency[(int)LatencyType.QUERY], shape))
 					: null,
 				operational
 					? new ValidationMetricsSnapshot(
@@ -1061,7 +1061,7 @@ namespace Aerospike.Client
 				operational ? Volatile.Read(ref queryAbandoned) : 0,
 				operational ? cpuPercent : 0,
 				operational ? memoryBytes : 0,
-				operational ? CopyBuckets(tendDuration, shape) : null);
+				operational ? ReadLatency(tendDuration, shape).Buckets : null);
 		}
 
 		internal UsageMetricsSnapshot ReadUsage(MetricsSettings settings)
@@ -1075,17 +1075,17 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
-		/// Copy a histogram without reshaping it. A histogram of another shape than
+		/// Read a histogram without reshaping it. A histogram of another shape than
 		/// <paramref name="expected"/> reads as empty buckets of the expected shape, which is what
 		/// the shape change leaves after it completes.
 		/// </summary>
-		private static long[] CopyBuckets(
+		private static LatencyHistogramSnapshot ReadLatency(
 			LatencyBuckets buckets,
 			MetricsHistogramShape expected)
 		{
 			return buckets.Matches(expected)
-				? buckets.CopyBuckets()
-				: new long[expected.Columns];
+				? buckets.Read()
+				: new LatencyHistogramSnapshot(new long[expected.Columns]);
 		}
 	}
 

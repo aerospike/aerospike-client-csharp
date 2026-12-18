@@ -513,79 +513,118 @@ namespace Aerospike.Client
 	}
 
 	/// <summary>
-	/// Immutable successful whole-call latency histogram buckets.
+	/// Immutable latency histogram: the bucket counts and the summary of the samples.
+	/// <see cref="Sum"/>, <see cref="Min"/> and <see cref="Max"/> are in the unit of
+	/// <see cref="MetricsSnapshot.LatencyUnit"/>. Each sample is converted to the unit with
+	/// integer division before it is bucketed and added.
+	/// </summary>
+	public sealed class LatencyHistogramSnapshot
+	{
+		internal static readonly LatencyHistogramSnapshot Empty = new();
+
+		/// <summary>Non-null cumulative bucket counts in label order.</summary>
+		public IReadOnlyList<long> Buckets { get; }
+		/// <summary>Sum of all recorded samples. Zero when <see cref="Count"/> is zero.</summary>
+		public long Sum { get; }
+		/// <summary>Number of recorded samples, which is the total of <see cref="Buckets"/>.</summary>
+		public long Count { get; }
+		/// <summary>Smallest recorded sample. Zero when <see cref="Count"/> is zero.</summary>
+		public long Min { get; }
+		/// <summary>Largest recorded sample. Zero when <see cref="Count"/> is zero.</summary>
+		public long Max { get; }
+
+		internal LatencyHistogramSnapshot(
+			IEnumerable<long> buckets = null,
+			long sum = 0,
+			long min = 0,
+			long max = 0)
+		{
+			Buckets = MetricsSnapshot.Copy(buckets);
+			Count = Buckets.Sum();
+
+			if (Count != 0)
+			{
+				Sum = sum;
+				Min = min;
+				Max = max;
+			}
+		}
+	}
+
+	/// <summary>
+	/// Immutable successful whole-call latency histograms.
 	/// </summary>
 	public sealed class ClusterLatencyMetricsSnapshot
 	{
 		internal static readonly ClusterLatencyMetricsSnapshot Empty = new();
 
-		/// <summary>Non-null cumulative read-call latency buckets.</summary>
-		public IReadOnlyList<long> Read { get; }
-		/// <summary>Non-null cumulative write-call latency buckets.</summary>
-		public IReadOnlyList<long> Write { get; }
-		/// <summary>Non-null cumulative batch-call latency buckets.</summary>
-		public IReadOnlyList<long> Batch { get; }
-		/// <summary>Non-null cumulative query-call latency buckets.</summary>
-		public IReadOnlyList<long> Query { get; }
+		/// <summary>Non-null cumulative read-call latency histogram.</summary>
+		public LatencyHistogramSnapshot Read { get; }
+		/// <summary>Non-null cumulative write-call latency histogram.</summary>
+		public LatencyHistogramSnapshot Write { get; }
+		/// <summary>Non-null cumulative batch-call latency histogram.</summary>
+		public LatencyHistogramSnapshot Batch { get; }
+		/// <summary>Non-null cumulative query-call latency histogram.</summary>
+		public LatencyHistogramSnapshot Query { get; }
 
 		internal ClusterLatencyMetricsSnapshot(
-			IEnumerable<long> read = null,
-			IEnumerable<long> write = null,
-			IEnumerable<long> batch = null,
-			IEnumerable<long> query = null)
+			LatencyHistogramSnapshot read = null,
+			LatencyHistogramSnapshot write = null,
+			LatencyHistogramSnapshot batch = null,
+			LatencyHistogramSnapshot query = null)
 		{
-			Read = MetricsSnapshot.Copy(read);
-			Write = MetricsSnapshot.Copy(write);
-			Batch = MetricsSnapshot.Copy(batch);
-			Query = MetricsSnapshot.Copy(query);
+			Read = read ?? LatencyHistogramSnapshot.Empty;
+			Write = write ?? LatencyHistogramSnapshot.Empty;
+			Batch = batch ?? LatencyHistogramSnapshot.Empty;
+			Query = query ?? LatencyHistogramSnapshot.Empty;
 		}
 	}
 
 	/// <summary>
-	/// Immutable successful connection-open latency histogram buckets for one node.
+	/// Immutable successful connection-open latency histogram for one node.
 	/// </summary>
 	public sealed class NodeLatencyMetricsSnapshot
 	{
 		internal static readonly NodeLatencyMetricsSnapshot Empty = new();
 
-		/// <summary>Non-null cumulative successful connection-open latency buckets.</summary>
-		public IReadOnlyList<long> Connection { get; }
+		/// <summary>Non-null cumulative successful connection-open latency histogram.</summary>
+		public LatencyHistogramSnapshot Connection { get; }
 
-		internal NodeLatencyMetricsSnapshot(IEnumerable<long> connection = null)
+		internal NodeLatencyMetricsSnapshot(LatencyHistogramSnapshot connection = null)
 		{
-			Connection = MetricsSnapshot.Copy(connection);
+			Connection = connection ?? LatencyHistogramSnapshot.Empty;
 		}
 	}
 
 	/// <summary>
-	/// Immutable successful RPC-attempt latency histogram buckets for one namespace.
+	/// Immutable successful RPC-attempt latency histograms for one namespace.
 	/// </summary>
 	public sealed class NamespaceLatencyMetricsSnapshot
 	{
 		internal static readonly NamespaceLatencyMetricsSnapshot Empty = new();
 
-		/// <summary>Non-null cumulative read RPC latency buckets.</summary>
-		public IReadOnlyList<long> Read { get; }
-		/// <summary>Non-null cumulative write RPC latency buckets.</summary>
-		public IReadOnlyList<long> Write { get; }
+		/// <summary>Non-null cumulative read RPC latency histogram.</summary>
+		public LatencyHistogramSnapshot Read { get; }
+		/// <summary>Non-null cumulative write RPC latency histogram.</summary>
+		public LatencyHistogramSnapshot Write { get; }
 		/// <summary>
-		/// Non-null cumulative batch RPC latency buckets. A heterogeneous RPC adds
+		/// Non-null cumulative batch RPC latency histogram. A heterogeneous RPC adds
 		/// one sample to every participating namespace.
 		/// </summary>
-		public IReadOnlyList<long> Batch { get; }
-		/// <summary>Non-null cumulative query RPC latency buckets.</summary>
-		public IReadOnlyList<long> Query { get; }
+		public LatencyHistogramSnapshot Batch { get; }
+		/// <summary>Non-null cumulative query RPC latency histogram.</summary>
+		public LatencyHistogramSnapshot Query { get; }
 
 		internal NamespaceLatencyMetricsSnapshot(
-			IEnumerable<long> read = null,
-			IEnumerable<long> write = null,
-			IEnumerable<long> batch = null,
-			IEnumerable<long> query = null)
+			LatencyHistogramSnapshot read = null,
+			LatencyHistogramSnapshot write = null,
+			LatencyHistogramSnapshot batch = null,
+			LatencyHistogramSnapshot query = null)
 		{
-			Read = MetricsSnapshot.Copy(read);
-			Write = MetricsSnapshot.Copy(write);
-			Batch = MetricsSnapshot.Copy(batch);
-			Query = MetricsSnapshot.Copy(query);
+			Read = read ?? LatencyHistogramSnapshot.Empty;
+			Write = write ?? LatencyHistogramSnapshot.Empty;
+			Batch = batch ?? LatencyHistogramSnapshot.Empty;
+			Query = query ?? LatencyHistogramSnapshot.Empty;
 		}
 	}
 
