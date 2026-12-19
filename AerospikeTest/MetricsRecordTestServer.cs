@@ -26,9 +26,10 @@ namespace Aerospike.Test
 	/// <summary>
 	/// Loopback server for one scripted node. It answers the info requests of the node
 	/// validator and answers each record or batch request from a script of result codes.
-	/// Every answer is one header-only message with the last-message flag set, so a batch
-	/// command reads it as the end of its response. A request after the end of the script
-	/// gets result code 0. It is not a general Aerospike test server.
+	/// Every answer is one message that ends with a header-only row with the last-message flag
+	/// set, so a batch command reads it as the end of its response. The rows before it are
+	/// empty rows of the batch indexes in <see cref="ResponseRows"/>. A request after the end
+	/// of the script gets result code 0. It is not a general Aerospike test server.
 	/// </summary>
 	internal sealed class MetricsRecordTestServer : IDisposable
 	{
@@ -86,6 +87,13 @@ namespace Aerospike.Test
 		/// Set it before the first request.
 		/// </summary>
 		internal Action<int> OnRecordRequest { get; set; }
+
+		/// <summary>
+		/// The batch indexes of the empty rows that the answer to a record request carries before
+		/// its end message, given the number of the request (1 for the first). A null result
+		/// means no rows. Set it before the first request.
+		/// </summary>
+		internal Func<int, int[]> ResponseRows { get; set; }
 
 		/// <summary>
 		/// A client that has the given servers as its nodes. Replica n of every partition of
@@ -309,13 +317,24 @@ namespace Aerospike.Test
 			int request = Interlocked.Increment(ref recordRequests);
 			OnRecordRequest?.Invoke(request);
 			int resultCode = request <= script.Length ? script[request - 1] : 0;
-			byte[] answer = new byte[8 + MessageHeaderLength];
+			int[] rows = ResponseRows?.Invoke(request) ?? [];
+			byte[] answer = new byte[8 + (rows.Length + 1) * MessageHeaderLength];
 			BinaryPrimitives.WriteUInt64BigEndian(
 				answer,
-				(2UL << 56) | ((ulong)MessageType << 48) | MessageHeaderLength);
-			answer[8] = MessageHeaderLength;
-			answer[8 + 3] = LastMessageFlag;
-			answer[8 + 5] = (byte)resultCode;
+				(2UL << 56) | ((ulong)MessageType << 48) |
+				(uint)((rows.Length + 1) * MessageHeaderLength));
+
+			for (int i = 0; i < rows.Length; i++)
+			{
+				int row = 8 + i * MessageHeaderLength;
+				answer[row] = MessageHeaderLength;
+				BinaryPrimitives.WriteInt32BigEndian(answer.AsSpan(row + 14, 4), rows[i]);
+			}
+
+			int end = 8 + rows.Length * MessageHeaderLength;
+			answer[end] = MessageHeaderLength;
+			answer[end + 3] = LastMessageFlag;
+			answer[end + 5] = (byte)resultCode;
 			stream.Write(answer, 0, answer.Length);
 		}
 

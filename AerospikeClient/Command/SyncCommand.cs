@@ -650,6 +650,8 @@ namespace Aerospike.Client
 			commandMetricsAttempt?.AddBytes(bytesIn, bytesOut);
 		}
 
+		private protected sealed override BatchRowBytes RowBytes => commandMetricsAttempt?.RowBytes;
+
 		private protected void SetMetricsNamespaces(
 			IReadOnlyList<string> namespaces)
 		{

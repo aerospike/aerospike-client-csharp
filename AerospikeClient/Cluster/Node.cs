@@ -1828,7 +1828,8 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesInTotal()
 		{
-			return GetMetrics()?.BytesInTotal ?? 0;
+			Counter counter = GetMetrics()?.BytesInCounter;
+			return counter == null ? 0 : counter.GetTotal();
 		}
 
 		/// <summary>
@@ -1845,7 +1846,8 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesOutTotal()
 		{
-			return GetMetrics()?.BytesOutTotal ?? 0;
+			Counter counter = GetMetrics()?.BytesOutCounter;
+			return counter == null ? 0 : counter.GetTotal();
 		}
 
 		/// <summary>

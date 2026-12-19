@@ -1154,7 +1154,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsFileMultiNamespaceBatchBytesAppearOnEachNamespaceRow()
+		public void MetricsFileMultiNamespaceBatchBytesAreProratedAcrossNamespaceRows()
 		{
 			const string first = "metrics-bytes-file-a";
 			const string second = "metrics-bytes-file-b";
@@ -1179,17 +1179,22 @@ namespace Aerospike.Test
 				null,
 				[first, second],
 				1234,
-				5678);
+				5678,
+				[(first, 100, 30), (second, 300, 10)]);
 
 			MetricsSnapshot snapshot = scripted.GetMetricsSnapshot();
 			List<FileRow> rows = ParseNodeRows(ExportFileLines(snapshot)[0], node.Name);
 
-			foreach (string name in new[] { first, second })
-			{
-				FileRow row = rows.Single(item => item.Name == name);
-				Assert.AreEqual(1234L, row.BytesIn);
-				Assert.AreEqual(5678L, row.BytesOut);
-			}
+			// The shares follow the row bytes and add up to the actual bytes.
+			FileRow firstRow = rows.Single(item => item.Name == first);
+			FileRow secondRow = rows.Single(item => item.Name == second);
+			Assert.AreEqual(925L, firstRow.BytesIn);
+			Assert.AreEqual(1419L, firstRow.BytesOut);
+			Assert.AreEqual(309L, secondRow.BytesIn);
+			Assert.AreEqual(4259L, secondRow.BytesOut);
+			NodeMetricsSnapshot view = snapshot.Nodes.Single(item => item.Name == node.Name);
+			Assert.AreEqual(925L, MetricsTestState.FindNamespace(view, first).BytesIn);
+			Assert.AreEqual(4259L, MetricsTestState.FindNamespace(view, second).BytesOut);
 			Assert.AreEqual(emptyInBefore, EmptyNameBytesIn(snapshot, node));
 			Assert.AreEqual(emptyOutBefore, EmptyNameBytesOut(snapshot, node));
 
@@ -3589,45 +3594,6 @@ namespace Aerospike.Test
 			// The limit can only lower the value.
 			hidden.LimitToVisible(new[] { "N1", "N2", "N3" });
 			Assert.AreEqual(hiddenRevision - 1, hidden.DeliverableThrough);
-		}
-
-		[TestMethod]
-		public void MetricsNodeByteTotalsCarryOverOnRejoin()
-		{
-			Node node = client.Cluster.Nodes[0];
-			MetricsStore store = new(new MetricsPolicy { OperationalEnabled = true });
-
-			MetricsTestState.RecordBatchSuccess(
-				store,
-				node,
-				null,
-				[SuiteHelpers.ns, SuiteHelpers.ns + "-other"],
-				100,
-				200);
-			NodeMetrics first = store.GetOrAddNode(node.Name);
-			Assert.AreEqual(100L, first.BytesInTotal);
-			Assert.AreEqual(200L, first.BytesOutTotal);
-
-			store.RetireNode(MetricsTestState.Runtime(node.Name));
-
-			// A write through the retired object changes nothing.
-			first.AddBytes(SuiteHelpers.ns, 5, 5);
-			Assert.AreEqual(100L, first.BytesInTotal);
-
-			NodeMetrics rejoined = store.GetOrAddNode(node.Name);
-			Assert.AreNotSame(first, rejoined);
-			Assert.AreEqual(100L, rejoined.BytesInTotal);
-			Assert.AreEqual(200L, rejoined.BytesOutTotal);
-
-			MetricsTestState.RecordBatchSuccess(
-				store,
-				node,
-				SuiteHelpers.ns,
-				[SuiteHelpers.ns],
-				40,
-				60);
-			Assert.AreEqual(140L, rejoined.BytesInTotal);
-			Assert.AreEqual(260L, rejoined.BytesOutTotal);
 		}
 
 		[TestMethod]

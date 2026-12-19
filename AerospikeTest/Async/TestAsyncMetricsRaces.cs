@@ -338,7 +338,7 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
-		public void MetricsAsyncClusterStatsBytesEqualNodeTotals()
+		public void MetricsAsyncClusterStatsBytesEqualActualBytesForMixedBatch()
 		{
 			const long batchBytes = 1_000_000;
 			using MetricsRecordTestServer server = new("BB9METRICSREC01");
@@ -356,13 +356,58 @@ namespace Aerospike.Test
 				null,
 				[SuiteHelpers.ns, "metrics-record-ns2"],
 				batchBytes,
-				batchBytes);
+				batchBytes,
+				[
+					(SuiteHelpers.ns, 1, 1),
+					("metrics-record-ns2", 2, 2)
+				]);
 
 			NodeStats after = scripted.GetClusterStats().nodes.Single(item => item.node == node);
 			long received = after.asyncStats.BytesReceived - before.asyncStats.BytesReceived;
 			long sent = after.asyncStats.BytesSent - before.asyncStats.BytesSent;
 			Assert.AreEqual(batchBytes, received);
 			Assert.AreEqual(batchBytes, sent);
+		}
+
+		[TestMethod]
+		public void MetricsAsyncMultiNamespaceBatchProratesBytes()
+		{
+			const string secondNamespace = "metrics-record-ns2";
+			using MetricsRecordTestServer server = new("BB9METRICSREC01");
+			server.ResponseRows = _ => [0, 0, 1];
+			using AsyncClient scripted = MetricsRecordTestServer.CreateAsyncClient(
+				[SuiteHelpers.ns, secondNamespace],
+				server);
+			MetricsTestState.StopTend(scripted.Cluster);
+			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
+			Node node = scripted.Cluster.Nodes[0];
+
+			scripted.Get(
+				new BatchPolicy { socketTimeout = 3_000, totalTimeout = 3_000 },
+				CancellationToken.None,
+				[
+					new Key(SuiteHelpers.ns, SuiteHelpers.set, "async-prorate"),
+					new Key(secondNamespace, SuiteHelpers.set, "async-prorate")
+				]).GetAwaiter().GetResult();
+
+			// The response has 8 + 4 x 22 = 96 bytes. The weights of the namespaces are 44 and 22.
+			Assert.AreEqual(1, server.RecordRequests);
+			NodeMetricsSnapshot view = MetricsTestState.ReadNodes(scripted.Cluster.MetricsStore)[node.Name];
+			Assert.AreEqual(32L, MetricsTestState.FindNamespace(view, secondNamespace).BytesIn);
+			Assert.AreEqual(64L, MetricsTestState.FindNamespace(view, SuiteHelpers.ns).BytesIn);
+			Assert.AreEqual(96L, view.Namespaces.Sum(row => row.BytesIn));
+			Assert.AreEqual(
+				0L,
+				view.Namespaces.Where(row => row.Name == string.Empty).Sum(row => row.BytesIn));
+			Assert.AreEqual(
+				96L,
+				scripted.Cluster.MetricsStore.GetOrAddNode(node.Name).BytesInCounter.GetTotal());
+			Assert.AreEqual(
+				view.Namespaces.Sum(row => row.BytesOut),
+				view.Namespaces.Where(row => row.Name != string.Empty).Sum(row => row.BytesOut));
+			Assert.IsTrue(
+				MetricsTestState.FindNamespace(view, secondNamespace).BytesOut >
+				MetricsTestState.FindNamespace(view, SuiteHelpers.ns).BytesOut);
 		}
 
 		[TestMethod]

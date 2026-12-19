@@ -801,6 +801,8 @@ namespace Aerospike.Client
 			Node node,
 			string ns,
 			IReadOnlyList<string> namespaces,
+			string bytesNamespace,
+			BatchRowBytes rowBytes,
 			LatencyType type,
 			long elapsedNanoseconds,
 			long bytesIn,
@@ -814,6 +816,8 @@ namespace Aerospike.Client
 			ResolveNode(node)?.RecordSuccess(
 				ns,
 				namespaces,
+				bytesNamespace,
+				rowBytes,
 				type,
 				elapsedNanoseconds,
 				bytesIn,

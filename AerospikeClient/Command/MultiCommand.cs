@@ -233,8 +233,11 @@ namespace Aerospike.Client
 
 		private bool ParseGroup(int receiveSize)
 		{
+			BatchRowBytes rows = RowBytes;
+
 			while (dataOffset < receiveSize)
 			{
+				int rowStart = dataOffset;
 				dataOffset += 3;
 				info3 = dataBuffer[dataOffset];
 				dataOffset += 2;
@@ -280,6 +283,8 @@ namespace Aerospike.Client
 				{
 					return false;
 				}
+
+				rows?.EndInRow(dataOffset - rowStart);
 			}
 			return true;
 		}

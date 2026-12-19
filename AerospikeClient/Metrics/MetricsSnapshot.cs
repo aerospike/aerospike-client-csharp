@@ -530,14 +530,16 @@ namespace Aerospike.Client
 		public long DeviceOverload { get; }
 		/// <summary>
 		/// Cumulative bytes received by successful sampled commands. A batch that spans several
-		/// namespaces adds the full sub-batch bytes to each namespace. The sum over namespaces
-		/// can exceed the bytes on the wire.
+		/// namespaces splits its bytes between those namespaces in proportion to the bytes of
+		/// their response rows, so the namespaces add up to the bytes received. If no row carries
+		/// a byte, the bytes stay on the empty-name row.
 		/// </summary>
 		public long BytesIn { get; }
 		/// <summary>
 		/// Cumulative bytes sent by successful sampled commands. A batch that spans several
-		/// namespaces adds the full sub-batch bytes to each namespace. The sum over namespaces
-		/// can exceed the bytes on the wire.
+		/// namespaces splits its bytes between those namespaces in proportion to the bytes of
+		/// their request rows, so the namespaces add up to the bytes sent. If no row carries a
+		/// byte, the bytes stay on the empty-name row.
 		/// </summary>
 		public long BytesOut { get; }
 		/// <summary>

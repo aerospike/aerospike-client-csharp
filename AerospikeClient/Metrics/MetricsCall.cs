@@ -359,6 +359,8 @@ namespace Aerospike.Client
 		private readonly MetricsStore store;
 		private readonly string ns;
 		private readonly IReadOnlyList<string> namespaces;
+		private readonly string bytesNamespace;
+		private readonly BatchRowBytes rowBytes;
 		private readonly LatencyType latencyType;
 		private readonly long startTimestamp;
 		private long bytesIn;
@@ -375,11 +377,20 @@ namespace Aerospike.Client
 			this.store = store;
 			this.ns = ns;
 			this.namespaces = NormalizeNamespaces(namespaces);
+			bytesNamespace = this.namespaces == null
+				? ns
+				: this.namespaces.Count > 1 ? string.Empty : this.namespaces[0];
+			rowBytes = this.namespaces?.Count > 1 ? new BatchRowBytes(this.namespaces) : null;
 			this.latencyType = latencyType;
 			startTimestamp = carriedStart != 0 ? carriedStart : store.Clock.GetTimestamp();
 		}
 
 		internal long StartTimestamp => startTimestamp;
+
+		/// <summary>
+		/// The row bytes of a batch that spans several namespaces. Null for any other attempt.
+		/// </summary>
+		internal BatchRowBytes RowBytes => rowBytes;
 
 		internal void AddBytes(long inCount, long outCount)
 		{
@@ -400,6 +411,8 @@ namespace Aerospike.Client
 					node,
 					ns,
 					namespaces,
+					bytesNamespace,
+					rowBytes,
 					latencyType,
 					store.Clock.GetElapsedNanoseconds(startTimestamp),
 					Volatile.Read(ref bytesIn),
@@ -489,6 +502,135 @@ namespace Aerospike.Client
 				ResultCode.NO_MORE_CONNECTIONS => MetricsFailure.None,
 				_ => MetricsFailure.Error
 			};
+		}
+	}
+
+	/// <summary>
+	/// The request and response row bytes of one attempt of a batch that spans several
+	/// namespaces, by namespace. On success, the bytes of the attempt are split between the
+	/// namespaces in proportion to these row bytes. The row bytes are weights only: the 8-byte
+	/// proto headers, the end message and the compression framing belong to no row. An attempt
+	/// that has one namespace, or is not sampled, has no object of this type.
+	/// </summary>
+	internal sealed class BatchRowBytes
+	{
+		private readonly IReadOnlyList<string> names;
+		private readonly long[] rowOut;
+		private readonly long[] rowIn;
+		private string inNamespace;
+
+		/// <param name="names">The distinct namespaces of the attempt, in the order of the split.</param>
+		internal BatchRowBytes(IReadOnlyList<string> names)
+		{
+			this.names = names;
+			rowOut = new long[names.Count];
+			rowIn = new long[names.Count];
+		}
+
+		/// <summary>
+		/// Add the bytes of one request row to its namespace. A null or unknown namespace adds nothing.
+		/// </summary>
+		internal void AddOut(string ns, long bytes)
+		{
+			int index = IndexOf(ns);
+
+			if (index >= 0)
+			{
+				rowOut[index] += bytes;
+			}
+		}
+
+		/// <summary>
+		/// Set the namespace of the response row that the parser reads now.
+		/// </summary>
+		internal void BeginInRow(string ns)
+		{
+			inNamespace = ns;
+		}
+
+		/// <summary>
+		/// Add the bytes of the response row that <see cref="BeginInRow"/> started. A row with no
+		/// namespace adds nothing.
+		/// </summary>
+		internal void EndInRow(long bytes)
+		{
+			int index = IndexOf(inNamespace);
+
+			if (index >= 0)
+			{
+				rowIn[index] += bytes;
+			}
+			inNamespace = null;
+		}
+
+		/// <summary>
+		/// The share of <paramref name="actual"/> for the cumulative row bytes <paramref name="through"/>
+		/// of the total <paramref name="total"/>, rounded down. The total must be above 0, and
+		/// <paramref name="through"/> must not be above it.
+		/// </summary>
+		internal static long Prorate(long actual, long through, long total)
+		{
+			// The remainder term can pass the range of a long.
+			return (actual / total) * through +
+				(long)((UInt128)(ulong)(actual % total) * (ulong)through / (ulong)total);
+		}
+
+		/// <summary>
+		/// Add the actual bytes of the attempt to the counters, split by row bytes, so that the
+		/// parts add up to the actual bytes. A direction with no row bytes adds its actual bytes to
+		/// <paramref name="ownNamespace"/>. The caller holds the node lock.
+		/// </summary>
+		internal void Record(
+			Counter bytesInCounter,
+			Counter bytesOutCounter,
+			string ownNamespace,
+			long bytesIn,
+			long bytesOut)
+		{
+			Record(bytesInCounter, ownNamespace, bytesIn, rowIn);
+			Record(bytesOutCounter, ownNamespace, bytesOut, rowOut);
+		}
+
+		private void Record(Counter counter, string ownNamespace, long actual, long[] rows)
+		{
+			long sum = 0;
+
+			foreach (long row in rows)
+			{
+				sum += row;
+			}
+
+			if (sum == 0)
+			{
+				counter?.Increment(ownNamespace, actual);
+				return;
+			}
+
+			long cumulative = 0;
+			long recorded = 0;
+
+			for (int i = 0; i < names.Count; i++)
+			{
+				cumulative += rows[i];
+				long through = Prorate(actual, cumulative, sum);
+				counter?.Increment(names[i], through - recorded);
+				recorded = through;
+			}
+		}
+
+		private int IndexOf(string ns)
+		{
+			if (ns != null)
+			{
+				for (int i = 0; i < names.Count; i++)
+				{
+					if (string.Equals(names[i], ns, StringComparison.Ordinal))
+					{
+						return i;
+					}
+				}
+			}
+			return -1;
 		}
 	}
 

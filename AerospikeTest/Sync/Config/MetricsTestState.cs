@@ -108,7 +108,8 @@ namespace Aerospike.Test
 		}
 
 		/// <summary>
-		/// Record one successful batch attempt with the given names and bytes on the node.
+		/// Record one successful batch attempt with the given names and bytes on the node. Each
+		/// row adds its request and response row bytes to its namespace, as the batch commands do.
 		/// </summary>
 		internal static void RecordBatchSuccess(
 			MetricsStore store,
@@ -116,10 +117,21 @@ namespace Aerospike.Test
 			string ns,
 			IReadOnlyList<string> namespaces,
 			long bytesIn,
-			long bytesOut)
+			long bytesOut,
+			IReadOnlyList<(string Ns, long Out, long In)> rows = null)
 		{
 			MetricsAttempt attempt = store.BeginCommandCall(Latency.LatencyType.BATCH)
 				.BeginAttempt(ns, namespaces, Latency.LatencyType.BATCH);
+
+			if (rows != null)
+			{
+				foreach ((string rowNs, long rowOut, long rowIn) in rows)
+				{
+					attempt.RowBytes.AddOut(rowNs, rowOut);
+					attempt.RowBytes.BeginInRow(rowNs);
+					attempt.RowBytes.EndInRow(rowIn);
+				}
+			}
 			attempt.AddBytes(bytesIn, bytesOut);
 			Assert.IsTrue(attempt.TrySucceed(node));
 		}

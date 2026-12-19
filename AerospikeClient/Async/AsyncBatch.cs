@@ -1363,8 +1363,18 @@ namespace Aerospike.Client
 			parent.SetRowError();
 		}
 
+		/// <summary>
+		/// Tell the row bytes of a multi-namespace sub-batch the namespace of the response row.
+		/// </summary>
+		private protected void BeginRow(Key key)
+		{
+			RowBytes?.BeginInRow(key.ns);
+		}
+
 		protected void ParseFieldsRead(Key key)
 		{
+			BeginRow(key);
+
 			if (policy.Txn != null)
 			{
 				long? version = ParseVersion(fieldCount);
@@ -1378,6 +1388,8 @@ namespace Aerospike.Client
 
 		protected void ParseFields(Key key, bool hasWrite)
 		{
+			BeginRow(key);
+
 			if (policy.Txn != null)
 			{
 				long? version = ParseVersion(fieldCount);
