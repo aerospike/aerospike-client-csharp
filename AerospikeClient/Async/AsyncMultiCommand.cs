@@ -28,7 +28,15 @@ namespace Aerospike.Client
 		/// Batch constructor.
 		/// </summary>
 		public AsyncMultiCommand(AsyncCluster cluster, Policy policy, AsyncNode node, bool isOperation)
-			: base(cluster, policy, null)
+			: this(cluster, policy, node, null, isOperation)
+		{
+		}
+
+		/// <summary>
+		/// Batch constructor with the batch namespace.
+		/// </summary>
+		public AsyncMultiCommand(AsyncCluster cluster, Policy policy, AsyncNode node, string ns, bool isOperation)
+			: base(cluster, policy, ns)
 		{
 			this.serverNode = node;
 			this.isOperation = isOperation;
@@ -79,9 +87,12 @@ namespace Aerospike.Client
 
 		private bool ParseGroup()
 		{
+			BatchRowBytes rows = RowBytes;
+
 			// Parse each message response and add it to the result array
 			while (dataOffset < dataLength)
 			{
+				int rowStart = dataOffset;
 				dataOffset += 3;
 				info3 = dataBuffer[dataOffset];
 				dataOffset += 2;
@@ -123,6 +134,7 @@ namespace Aerospike.Client
 				dataOffset += 2;
 
 				ParseRow();
+				rows?.EndInRow(dataOffset - rowStart);
 			}
 			return false;
 		}

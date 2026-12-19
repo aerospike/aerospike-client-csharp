@@ -23,17 +23,31 @@ namespace Aerospike.Client
 		public Key Key { get; private set; }
 		protected readonly Partition partition;
 
-		public AsyncWriteBase
+		public AsyncWriteBase(
+			AsyncCluster cluster,
+			WritePolicy writePolicy,
+			Key key)
+			: this(cluster, writePolicy, key, CommandOrigin.UserCall)
+		{
+		}
+
+		private protected AsyncWriteBase
 		(
 			AsyncCluster cluster,
 			WritePolicy writePolicy,
-			Key key
-		) : base(cluster, writePolicy, key.ns)
+			Key key,
+			CommandOrigin origin
+		) : base(cluster, writePolicy, key.ns, origin)
 		{
+			StartCommandMetrics();
 			this.writePolicy = writePolicy;
 			this.Key = key;
 			this.partition = Partition.Write(cluster, policy, key);
 			cluster.AddCommandCount();
+			if (origin == CommandOrigin.UserCall)
+			{
+				cluster.RecordApiUsage(ApiExecutionMode.Deferred);
+			}
 		}
 
 		public AsyncWriteBase(AsyncWriteBase other)

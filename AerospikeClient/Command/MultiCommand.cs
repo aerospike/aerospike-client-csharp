@@ -34,7 +34,15 @@ namespace Aerospike.Client
 		/// Batch and server execute constructor.
 		/// </summary>
 		protected internal MultiCommand(Cluster cluster, Policy policy, Node node, bool isOperation)
-			: base(cluster, policy, null)
+			: this(cluster, policy, node, null, isOperation)
+		{
+		}
+
+		/// <summary>
+		/// Batch and server execute constructor with the batch namespace.
+		/// </summary>
+		protected internal MultiCommand(Cluster cluster, Policy policy, Node node, string ns, bool isOperation)
+			: base(cluster, policy, ns)
 		{
 			this.node = node;
 			this.isOperation = isOperation;
@@ -113,7 +121,15 @@ namespace Aerospike.Client
 			while (true)
 			{
 				// Read header
-				conn.ReadFully(protoBuf, 8, Command.STATE_READ_HEADER, deadline);
+				try
+				{
+					conn.ReadFully(protoBuf, 8, Command.STATE_READ_HEADER, deadline);
+				}
+				catch (ReadTimeout timeout)
+				{
+					AddCommandMetricsBytes(timeout.offset, 0);
+					throw;
+				}
 				bytesIn += 8;
 
 				long proto = ByteUtil.BytesToLong(protoBuf, 0);
@@ -121,6 +137,7 @@ namespace Aerospike.Client
 
 				if (size <= 0)
 				{
+					AddCommandMetricsBytes(8, 0);
 					continue;
 				}
 
@@ -143,14 +160,13 @@ namespace Aerospike.Client
 					// Read remaining message bytes in group.
 					conn.ReadFully(buf, size, Command.STATE_READ_DETAIL, deadline);
 					bytesIn += size;
-					if (node.AreMetricsEnabled())
-					{
-						node.AddBytesIn(ns, bytesIn);
-					}
+					AddCommandMetricsBytes(size + 8L, 0);
 					conn.UpdateLastUsed();
 				}
 				catch (ReadTimeout rt)
 				{
+					AddCommandMetricsBytes(8L + rt.offset, 0);
+
 					if (rt.offset >= 4)
 					{
 						throw;
@@ -217,8 +233,11 @@ namespace Aerospike.Client
 
 		private bool ParseGroup(int receiveSize)
 		{
+			BatchRowBytes rows = RowBytes;
+
 			while (dataOffset < receiveSize)
 			{
+				int rowStart = dataOffset;
 				dataOffset += 3;
 				info3 = dataBuffer[dataOffset];
 				dataOffset += 2;
@@ -264,6 +283,8 @@ namespace Aerospike.Client
 				{
 					return false;
 				}
+
+				rows?.EndInRow(dataOffset - rowStart);
 			}
 			return true;
 		}

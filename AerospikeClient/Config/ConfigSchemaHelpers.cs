@@ -14,6 +14,8 @@
  * License for the specific language governing permissions and limitations under
  * the License.
  */
+using System.Collections;
+using System.Reflection;
 
 namespace Aerospike.Client.Config
 {
@@ -23,7 +25,85 @@ namespace Aerospike.Client.Config
 		{
 			return configData != null && configData.dynamicConfig != null &&
 				configData.dynamicConfig.metrics != null &&
-				configData.dynamicConfig.metrics.enable != null;
+				(configData.dynamicConfig.metrics.enable.HasValue ||
+				configData.dynamicConfig.metrics.enabled.HasValue);
+		}
+
+		public static bool? GetMetricsEnabled(this IConfigurationData configData)
+		{
+			MetricsConfig metrics = configData?.dynamicConfig?.metrics;
+
+			if (metrics == null)
+			{
+				return null;
+			}
+			return metrics.enabled ?? metrics.enable;
+		}
+
+		public static bool HasLegacyMetricsEnable(this IConfigurationData configData)
+		{
+			return configData?.dynamicConfig?.metrics?.enable.HasValue == true;
+		}
+
+		internal static bool HasMetricsSection(this IConfigurationData configData)
+		{
+			MetricsConfig metrics = configData?.dynamicConfig?.metrics;
+			return metrics != null && AnyKeySet(metrics);
+		}
+
+		internal static bool MetricsOwnedByFile(this IConfigurationData configData)
+		{
+			return configData.HasMetricsSection() &&
+				!configData.HasLegacyMetricsEnable();
+		}
+
+		internal static bool? GetMetricsFileState(this IConfigurationData configData)
+		{
+			return configData.HasMetricsSection()
+				? configData.GetMetricsEnabled() ?? false
+				: null;
+		}
+
+		private static bool AnyKeySet(object target)
+		{
+			foreach (PropertyInfo property in target.GetType()
+				.GetProperties(BindingFlags.Instance | BindingFlags.Public))
+			{
+				object value = property.GetValue(target);
+
+				if (value == null)
+				{
+					continue;
+				}
+
+				if (value is string)
+				{
+					return true;
+				}
+
+				if (value is IDictionary dictionary)
+				{
+					if (dictionary.Count > 0)
+					{
+						return true;
+					}
+					continue;
+				}
+
+				Type valueType = value.GetType();
+
+				if (valueType.IsClass &&
+					valueType.Namespace == typeof(MetricsConfig).Namespace)
+				{
+					if (AnyKeySet(value))
+					{
+						return true;
+					}
+					continue;
+				}
+				return true;
+			}
+			return false;
 		}
 
 		public static bool HasDBWCsendKey(this IConfigurationData configData)

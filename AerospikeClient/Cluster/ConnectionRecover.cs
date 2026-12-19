@@ -33,13 +33,45 @@ namespace Aerospike.Client
 		private readonly bool checkReturnCode;
 		private bool lastGroup;
 		private byte state;
+		private readonly MetricsStore metrics;
+		private bool enqueueCounted;
+		private readonly ConnectionOpen openingMetrics;
+		private readonly ConnectionFailurePhase? openingFailurePhase;
 
-		public ConnectionRecover(Connection conn, Node node, int timeoutDelay, Connection.ReadTimeout crt, bool isSingle)
+		public ConnectionRecover(
+			Connection conn,
+			Node node,
+			int timeoutDelay,
+			Connection.ReadTimeout crt,
+			bool isSingle)
+			: this(
+				conn,
+				node,
+				timeoutDelay,
+				crt,
+				isSingle,
+				null)
+		{
+		}
+
+		internal ConnectionRecover(
+			Connection conn,
+			Node node,
+			int timeoutDelay,
+			Connection.ReadTimeout crt,
+			bool isSingle,
+			ConnectionOpen openingMetrics,
+			ConnectionFailurePhase? openingFailurePhase = null)
 		{
 			this.conn = conn;
 			this.node = node;
 			this.timeoutDelay = timeoutDelay;
 			this.isSingle = isSingle;
+			// The recovery counts in the store that was current while operational metrics were on.
+			MetricsStore store = node.cluster.MetricsStore;
+			this.metrics = store != null && store.OperationalEnabled ? store : null;
+			this.openingMetrics = openingMetrics;
+			this.openingFailurePhase = openingFailurePhase;
 			this.offset = crt.offset;
 			lastGroup = false;
 
@@ -122,7 +154,10 @@ namespace Aerospike.Client
 				{
 					if (state == Command.STATE_READ_HEADER)
 					{
-						DrainHeader(buf);
+						if (!DrainHeader(buf))
+						{
+							return true;
+						}
 					}
 					DrainDetail(buf);
 					Recover();
@@ -134,7 +169,10 @@ namespace Aerospike.Client
 					{
 						if (state == Command.STATE_READ_HEADER)
 						{
-							DrainHeader(buf);
+							if (!DrainHeader(buf))
+							{
+								return true;
+							}
 						}
 						DrainDetail(buf);
 
@@ -178,32 +216,75 @@ namespace Aerospike.Client
 			return state == Command.STATE_COMPLETE;
 		}
 
+		internal void MarkEnqueued()
+		{
+			if (metrics != null)
+			{
+				metrics.AddRecoverEnqueued();
+				enqueueCounted = true;
+			}
+		}
+
 		/// <summary>
 		/// Close connection.
 		/// </summary>
 		public void Abort()
 		{
+			if (state == Command.STATE_COMPLETE)
+			{
+				return;
+			}
+
+			metrics?.AddRecoverAborted();
+
+			if (openingFailurePhase.HasValue)
+			{
+				openingMetrics?.Fail(openingFailurePhase.Value);
+			}
+			else
+			{
+				openingMetrics?.Cancel();
+			}
 			node.CloseConnection(conn);
 			state = Command.STATE_COMPLETE;
 		}
 
 		private void Recover()
 		{
+			if (state == Command.STATE_COMPLETE)
+			{
+				return;
+			}
+
 			//Log.Debug(node.cluster.context, "Sync connection recovered");
 			conn.UpdateLastUsed();
-			node.PutConnection(conn);
+
+			if (node.PutConnectionInternal(conn))
+			{
+				openingMetrics?.Succeed(node);
+
+				if (enqueueCounted)
+				{
+					metrics.AddRecoverCompleted();
+				}
+			}
+			else
+			{
+				openingMetrics?.Cancel();
+				metrics?.AddRecoverAborted();
+			}
 			state = Command.STATE_COMPLETE;
 		}
 
-		private void DrainHeader(byte[] buf)
+		private bool DrainHeader(byte[] buf)
 		{
 			byte[] b = (offset == 0) ? buf : headerBuf;
 
 			while (true)
 			{
-				int count = conn.Read(b, offset, length - offset);
+				int count = conn.Read(b, offset, length);
 
-				if (count < 0)
+				if (count <= 0)
 				{
 					// Connection closed by server.
 					throw new EndOfStreamException();
@@ -231,10 +312,11 @@ namespace Aerospike.Client
 					// Authentication failed.
 					Log.Debug(node.cluster.context, "Invalid user/password");
 					Abort();
-					return;
+					return false;
 				}
 			}
 			ParseProto(b, length);
+			return true;
 		}
 
 		private void DrainDetail(byte[] buf)
@@ -245,7 +327,7 @@ namespace Aerospike.Client
 				int len = (rem <= buf.Length) ? rem : buf.Length;
 				int count = conn.Read(buf, 0, len);
 
-				if (count < 0)
+				if (count <= 0)
 				{
 					// Connection closed by server.
 					throw new EndOfStreamException();

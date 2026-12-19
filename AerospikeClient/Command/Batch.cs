@@ -64,7 +64,7 @@ namespace Aerospike.Client
 			else
 			{
 				record.SetError(resultCode, false);
-				status.SetRowError();
+				SetRowError(record.key);
 			}
 			return true;
 		}
@@ -261,13 +261,13 @@ namespace Aerospike.Client
 					record.record = r;
 					record.resultCode = resultCode;
 					record.inDoubt = Command.BatchInDoubt(record.hasWrite, commandSentCounter);
-					status.SetRowError();
+					SetRowError(record.key);
 					return true;
 				}
 			}
 
 			record.SetError(resultCode, Command.BatchInDoubt(record.hasWrite, commandSentCounter));
-			status.SetRowError();
+			SetRowError(record.key);
 			return true;
 		}
 
@@ -352,7 +352,7 @@ namespace Aerospike.Client
 			else
 			{
 				record.SetError(resultCode, Command.BatchInDoubt(attr.hasWrite, commandSentCounter));
-				status.SetRowError();
+				SetRowError(record.key);
 			}
 			return true;
 		}
@@ -459,13 +459,13 @@ namespace Aerospike.Client
 					record.record = r;
 					record.resultCode = resultCode;
 					record.inDoubt = Command.BatchInDoubt(attr.hasWrite, commandSentCounter);
-					status.SetRowError();
+					SetRowError(record.key);
 					return true;
 				}
 			}
 
 			record.SetError(resultCode, Command.BatchInDoubt(attr.hasWrite, commandSentCounter));
-			status.SetRowError();
+			SetRowError(record.key);
 			return true;
 		}
 
@@ -551,7 +551,7 @@ namespace Aerospike.Client
 			else
 			{
 				record.SetError(resultCode, false);
-				status.SetRowError();
+				SetRowError(record.key);
 			}
 			return true;
 		}
@@ -614,7 +614,7 @@ namespace Aerospike.Client
 			else
 			{
 				record.SetError(resultCode, Command.BatchInDoubt(attr.hasWrite, commandSentCounter));
-				status.SetRowError();
+				SetRowError(record.key);
 			}
 			return true;
 		}
@@ -670,11 +670,12 @@ namespace Aerospike.Client
 			BatchPolicy batchPolicy,
 			BatchStatus status,
 			bool isOperation
-		) : base(cluster, batchPolicy, batch.node, isOperation)
+		) : base(cluster, batchPolicy, batch.node, batch.ns, isOperation)
 		{
 			this.batch = batch;
 			this.batchPolicy = batchPolicy;
 			this.status = status;
+			SetMetricsNamespaces(batch.MetricsNamespaces);
 		}
 
 		public void Run(object obj)
@@ -709,8 +710,18 @@ namespace Aerospike.Client
 			}
 		}
 
+		/// <summary>
+		/// Tell the row bytes of a multi-namespace sub-batch the namespace of the response row.
+		/// </summary>
+		private protected void BeginRow(Key key)
+		{
+			RowBytes?.BeginInRow(key.ns);
+		}
+
 		protected void ParseFieldsRead(Key key)
 		{
+			BeginRow(key);
+
 			if (policy.Txn != null)
 			{
 				long? version = ParseVersion(fieldCount);
@@ -724,6 +735,8 @@ namespace Aerospike.Client
 
 		protected void ParseFields(BatchRecord br)
 		{
+			BeginRow(br.key);
+
 			if (policy.Txn != null)
 			{
 				long? version = ParseVersion(fieldCount);
@@ -748,6 +761,12 @@ namespace Aerospike.Client
 		protected override Latency.LatencyType GetLatencyType()
 		{
 			return Latency.LatencyType.BATCH;
+		}
+
+		internal void SetRowError(Key key)
+		{
+			RecordBatchRecordFailure(batch.node, key.ns, resultCode);
+			status.SetRowError();
 		}
 
 		protected internal override bool PrepareRetry(bool timeout)
@@ -788,6 +807,7 @@ namespace Aerospike.Client
 			}
 
 			splitRetry = true;
+			DelegateCommandMetrics();
 
 			// Run batch requests sequentially in same thread.
 			foreach (BatchNode batchNode in batchNodes)
@@ -801,10 +821,12 @@ namespace Aerospike.Client
 				command.iteration = iteration;
 				command.commandSentCounter = commandSentCounter;
 				command.deadline = deadline;
+				command.ShareCommandMetrics(this);
 
 				try
 				{
 					cluster.AddRetry();
+					command.AddCommandMetricsRetry();
 					command.ExecuteCommand();
 				}
 				catch (AerospikeException ae)

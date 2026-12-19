@@ -27,17 +27,39 @@ namespace Aerospike.Client
 		internal int commandSentCounter;
 		internal DateTime deadline;
 		internal string ns;
+		private MetricsCall metricsCall;
+		private LatencyType metricsLatencyType = LatencyType.NONE;
+		private MetricsAttempt commandMetricsAttempt;
+		private bool commandMetricsStarted;
+		private bool commandMetricsClientTimeout;
+		private Node subBatchNode;
+		private long subBatchStart;
+		private bool queryServerMetrics;
+		private MetricsCall queryMetrics;
+		private readonly CommandOrigin origin;
+		private IReadOnlyList<string> metricsNamespaces;
 
 		/// <summary>
 		/// Default constructor.
 		/// </summary>
 		public SyncCommand(Cluster cluster, Policy policy, string ns)
+			: this(cluster, policy, ns, CommandOrigin.UserCall)
+		{
+		}
+
+		private protected SyncCommand(
+			Cluster cluster,
+			Policy policy,
+			string ns,
+			CommandOrigin origin)
 			: base(policy.socketTimeout, policy.totalTimeout, policy.maxRetries)
 		{
 			this.cluster = cluster;
 			this.policy = policy;
 			this.deadline = DateTime.MinValue;
 			this.ns = ns;
+			this.origin = origin;
+			metricsCall = cluster.CaptureMetricsCall();
 			this.vectorSupported = cluster.hasVector;
 		}
 
@@ -51,7 +73,14 @@ namespace Aerospike.Client
 			this.policy = policy;
 			this.deadline = DateTime.MinValue;
 			this.ns = ns;
+			this.origin = CommandOrigin.UserCall;
+			metricsCall = cluster.CaptureMetricsCall();
 			this.vectorSupported = cluster.hasVector;
+		}
+
+		internal void SetMetricsCall(MetricsCall call)
+		{
+			metricsCall = call;
 		}
 
 		public virtual void Execute()
@@ -65,20 +94,60 @@ namespace Aerospike.Client
 
 		public void ExecuteCommand()
 		{
+			StartCommandMetrics();
+
+			try
+			{
+				ExecuteCommandCore();
+				metricsCall?.MarkSuccessfulWork();
+			}
+			catch (AerospikeException)
+			{
+				metricsCall?.CompleteFailure();
+				throw;
+			}
+			catch (Exception)
+			{
+				metricsCall?.CompleteFailure();
+				throw;
+			}
+			finally
+			{
+				CompleteQueryServerMetrics();
+			}
+		}
+
+		private void ExecuteCommandCore()
+		{
 			Node node;
 			AerospikeException exception = null;
-			ValueStopwatch metricsWatch = new();
-			bool metricsEnabled = cluster.MetricsEnabled;
+			bool metricsEnabled = cluster.MetricsOperationalEnabled;
 			LatencyType latencyType = metricsEnabled ? GetLatencyType() : LatencyType.NONE;
 			bool isClientTimeout;
 			bool staleRetry = false;
+			long attemptBytesOut;
+			long staleBytesOut = 0;
 
 			// Execute command until successful, timed out or maximum iterations have been reached.
 			while (true)
 			{
+				commandMetricsClientTimeout = false;
+				commandMetricsAttempt = null;
+				attemptBytesOut = 0;
+
 				try
 				{
 					node = GetNode();
+					commandMetricsAttempt = metricsLatencyType == LatencyType.NONE
+						? null
+						: BeginCommandAttempt(node);
+
+					if (staleBytesOut > 0)
+					{
+						// A stale-connection retry is not a new attempt. Keep the bytes of the dropped send.
+						commandMetricsAttempt?.AddBytes(0, staleBytesOut);
+						staleBytesOut = 0;
+					}
 				}
 				catch (AerospikeException ae)
 				{
@@ -91,10 +160,6 @@ namespace Aerospike.Client
 				try
 				{
 					node.ValidateErrorCount();
-					if (latencyType != LatencyType.NONE)
-					{
-						metricsWatch = ValueStopwatch.StartNew();
-					}
 					Connection conn = staleRetry ?
 						node.GetNewConnection(socketTimeout, policy.TimeoutDelay) :
 						node.GetConnection(socketTimeout, policy.TimeoutDelay);
@@ -109,21 +174,17 @@ namespace Aerospike.Client
 						conn.Write(dataBuffer, dataOffset);
 						commandSentCounter++;
 
-						if (metricsEnabled)
-						{
-							node.AddBytesOut(ns, dataOffset);
-						}
+						commandMetricsAttempt?.AddBytes(0, dataOffset);
+						attemptBytesOut = dataOffset;
 
 						// Parse results.
 						ParseResult(node, conn);
+						RecordResultMetrics(node);
 
 						// Put connection back in pool.
 						node.PutConnection(conn);
 
-						if (latencyType != LatencyType.NONE)
-						{
-							node.AddLatency(ns, latencyType, metricsWatch.Elapsed.TotalMilliseconds);
-						}
+						commandMetricsAttempt?.TrySucceed(node);
 
 						// Command has completed successfully.  Exit method.
 						return;
@@ -146,6 +207,7 @@ namespace Aerospike.Client
 							// Retry on server timeout.
 							exception = new AerospikeException.Timeout(policy, false);
 							isClientTimeout = false;
+							commandMetricsClientTimeout = false;
 							node.IncrErrorRate();
 							node.AddTimeout(ns);
 						}
@@ -154,6 +216,7 @@ namespace Aerospike.Client
 							// Add to circuit breaker error count and retry.
 							exception = ae;
 							isClientTimeout = false;
+							commandMetricsClientTimeout = false;
 							node.IncrErrorRate();
 							node.AddError(ns);
 						}
@@ -161,12 +224,14 @@ namespace Aerospike.Client
 						{
 							exception = ae;
 							isClientTimeout = false;
+							commandMetricsClientTimeout = false;
 							node.IncrErrorRate();
 							node.AddKeyBusy(ns);
 						}
 						else
 						{
-							node.AddError(ns);
+							// The outer catch adds the node error count. Count it once.
+							commandMetricsAttempt?.TryFail(node, ae, false);
 							throw;
 						}
 					}
@@ -179,11 +244,13 @@ namespace Aerospike.Client
 						}
 						else
 						{
+							cluster.MetricsStore?.AddImmediateTimeout();
 							// Match Java closeConnection: count toward maxErrorRate (CloseConnection alone does not).
 							node.CloseConnectionOnError(conn);
 						}
 						exception = new AerospikeException.Timeout(policy, true);
 						isClientTimeout = true;
+						commandMetricsClientTimeout = true;
 						node.AddTimeout(ns);
 					}
 					catch (SocketException se)
@@ -193,6 +260,7 @@ namespace Aerospike.Client
 						{
 							// Pooled socket was already closed by the peer. Same attempt on a new connection.
 							staleRetry = true;
+							staleBytesOut += attemptBytesOut;
 							continue;
 						}
 
@@ -210,13 +278,16 @@ namespace Aerospike.Client
 
 						if (se.SocketErrorCode == SocketError.TimedOut)
 						{
+							exception = new AerospikeException.Timeout(policy, true);
 							isClientTimeout = true;
+							commandMetricsClientTimeout = true;
 							node.AddTimeout(ns);
 						}
 						else
 						{
 							exception = new AerospikeException.Connection(se);
 							isClientTimeout = false;
+							commandMetricsClientTimeout = false;
 							node.AddError(ns);
 						}
 					}
@@ -226,6 +297,7 @@ namespace Aerospike.Client
 							node.CloseStaleConnection(conn))
 						{
 							staleRetry = true;
+							staleBytesOut += attemptBytesOut;
 							continue;
 						}
 
@@ -240,15 +312,19 @@ namespace Aerospike.Client
 						if (Connection.IsSocketTimeout(ioe))
 						{
 							node.CloseConnectionOnError(conn);
+							exception = new AerospikeException.Timeout(policy, true);
 							isClientTimeout = true;
+							commandMetricsClientTimeout = true;
 							node.AddTimeout(ns);
 						}
 						else
 						{
 							// IO errors are considered temporary anomalies.  Retry.
+							// Log.info("IOException: " + tranId + ',' + node + ',' + sequence + ',' + iteration);
 							node.CloseConnection(conn);
 							exception = new AerospikeException.Connection(ioe);
 							isClientTimeout = false;
+							commandMetricsClientTimeout = false;
 							node.AddError(ns);
 						}
 					}
@@ -257,7 +333,11 @@ namespace Aerospike.Client
 						// All other exceptions are considered fatal.  Do not retry.
 						// Close socket to flush out possible garbage.  Do not put back in pool.
 						node.CloseConnectionOnError(conn);
-						node.AddError(ns);
+						// The outer catch adds the node error count. Count it once.
+						commandMetricsAttempt?.TryFail(
+							node,
+							new AerospikeException("Command failed"),
+							false);
 						throw;
 					}
 				}
@@ -267,13 +347,16 @@ namespace Aerospike.Client
 					// user login failed with a socket error.  Retry.
 					if (se.SocketErrorCode == SocketError.TimedOut)
 					{
+						exception = new AerospikeException.Timeout(policy, true);
 						isClientTimeout = true;
+						commandMetricsClientTimeout = true;
 						node.AddTimeout(ns);
 					}
 					else
 					{
 						exception = new AerospikeException.Connection(se);
 						isClientTimeout = false;
+						commandMetricsClientTimeout = false;
 						node.AddError(ns);
 					}
 				}
@@ -282,14 +365,18 @@ namespace Aerospike.Client
 					// Same Linux receive-timeout shape as the inner IOException handler.
 					if (Connection.IsSocketTimeout(ioe))
 					{
+						exception = new AerospikeException.Timeout(policy, true);
 						isClientTimeout = true;
+						commandMetricsClientTimeout = true;
 						node.AddTimeout(ns);
 					}
 					else
 					{
 						// IO errors are considered temporary anomalies.  Retry.
+						// Log.info("IOException: " + tranId + ',' + node + ',' + sequence + ',' + iteration);
 						exception = new AerospikeException.Connection(ioe);
 						isClientTimeout = false;
+						commandMetricsClientTimeout = false;
 						node.AddError(ns);
 					}
 				}
@@ -298,6 +385,7 @@ namespace Aerospike.Client
 					// Connection already handled.
 					exception = new AerospikeException.Timeout(policy, true);
 					isClientTimeout = true;
+					commandMetricsClientTimeout = true;
 					node.AddTimeout(ns);
 				}
 				catch (AerospikeException.Connection ce)
@@ -305,6 +393,7 @@ namespace Aerospike.Client
 					// Socket connection error has occurred. Retry.
 					exception = ce;
 					isClientTimeout = false;
+					commandMetricsClientTimeout = false;
 					node.AddError(ns);
 				}
 				catch (AerospikeException.Backoff be)
@@ -312,6 +401,7 @@ namespace Aerospike.Client
 					// Node is in backoff State. Retry, hopefully on another node.
 					exception = be;
 					isClientTimeout = false;
+					commandMetricsClientTimeout = false;
 					node.AddError(ns);
 				}
 				catch (AerospikeException ae)
@@ -321,13 +411,23 @@ namespace Aerospike.Client
 					ae.Iteration = iteration;
 					ae.SetInDoubt(IsWrite(), commandSentCounter);
 					node.AddError(ns);
+					commandMetricsAttempt?.TryFail(node, ae, false);
 					throw;
 				}
-				catch (Exception)
+				catch (Exception e)
 				{
 					node.AddError(ns);
+					commandMetricsAttempt?.TryFail(
+						node,
+						new AerospikeException(e),
+						false);
 					throw;
 				}
+
+				commandMetricsAttempt?.TryFail(
+					node,
+					exception,
+					commandMetricsClientTimeout);
 
 				// Check maxRetries.
 				if (iteration > maxRetries)
@@ -376,6 +476,7 @@ namespace Aerospike.Client
 				}
 
 				cluster.AddRetry();
+				AddCommandMetricsRetry();
 			}
 
 			// Retries have been exhausted.  Throw last exception.
@@ -388,6 +489,63 @@ namespace Aerospike.Client
 			exception.Iteration = iteration;
 			exception.SetInDoubt(IsWrite(), commandSentCounter);
 			throw exception;
+		}
+
+		/// <summary>
+		/// A batch retry on the same node continues the timer of its sub-batch, so one latency
+		/// sample covers the retries. A retry on another node starts a new timer. An unsampled
+		/// call has no attempt, so the carried start stays 0 and no clock is read.
+		/// </summary>
+		private MetricsAttempt BeginCommandAttempt(Node node)
+		{
+			if (metricsLatencyType != LatencyType.BATCH)
+			{
+				return metricsCall.BeginAttempt(ns, metricsNamespaces, metricsLatencyType);
+			}
+
+			MetricsAttempt attempt = metricsCall.BeginAttempt(
+				ns,
+				metricsNamespaces,
+				metricsLatencyType,
+				node == subBatchNode ? subBatchStart : 0);
+			subBatchNode = node;
+			subBatchStart = attempt?.StartTimestamp ?? 0;
+			return attempt;
+		}
+
+		private protected void StartCommandMetrics()
+		{
+			if (commandMetricsStarted)
+			{
+				return;
+			}
+			commandMetricsStarted = true;
+
+			if (origin == CommandOrigin.Internal && metricsCall?.CountOnly != true)
+			{
+				return;
+			}
+
+			LatencyType type = GetLatencyType();
+
+			if (type == LatencyType.NONE)
+			{
+				return;
+			}
+
+			metricsLatencyType = type;
+			metricsCall ??= cluster.BeginStandaloneMetricsCall(type);
+
+			if (type == LatencyType.QUERY)
+			{
+				queryMetrics = cluster.BeginQueryMetrics(metricsCall);
+
+				if (queryMetrics != null)
+				{
+					queryMetrics.AddQueryServers(1);
+					queryServerMetrics = true;
+				}
+			}
 		}
 
 		protected internal sealed override int SizeBuffer()
@@ -422,7 +580,15 @@ namespace Aerospike.Client
 			int bytesIn = 0;
 
 			// Read header.
-			conn.ReadFully(dataBuffer, 8, Command.STATE_READ_HEADER, deadline);
+			try
+			{
+				conn.ReadFully(dataBuffer, 8, Command.STATE_READ_HEADER, deadline);
+			}
+			catch (Connection.ReadTimeout timeout)
+			{
+				AddCommandMetricsBytes(timeout.offset, 0);
+				throw;
+			}
 			bytesIn += 8;
 
 			long sz = ByteUtil.BytesToLong(dataBuffer, 0);
@@ -434,12 +600,17 @@ namespace Aerospike.Client
 			}
 
 			SizeBuffer(receiveSize);
-			conn.ReadFully(dataBuffer, receiveSize, Command.STATE_READ_DETAIL, deadline);
-			bytesIn += receiveSize;
-			if (node.AreMetricsEnabled())
+			try
 			{
-				node.AddBytesIn(ns, bytesIn);
+				conn.ReadFully(dataBuffer, receiveSize, Command.STATE_READ_DETAIL, deadline);
 			}
+			catch (Connection.ReadTimeout timeout)
+			{
+				AddCommandMetricsBytes(bytesIn + timeout.offset, 0);
+				throw;
+			}
+			bytesIn += receiveSize;
+			AddCommandMetricsBytes(bytesIn, 0);
 			conn.UpdateLastUsed();
 
 			ulong type = (ulong)(sz >> 48) & 0xff;
@@ -472,6 +643,67 @@ namespace Aerospike.Client
 			dataOffset += 2;
 			this.opCount = ByteUtil.BytesToShort(dataBuffer, dataOffset);
 			dataOffset += 2;
+		}
+
+		private protected void AddCommandMetricsBytes(long bytesIn, long bytesOut)
+		{
+			commandMetricsAttempt?.AddBytes(bytesIn, bytesOut);
+		}
+
+		private protected sealed override BatchRowBytes RowBytes => commandMetricsAttempt?.RowBytes;
+
+		private protected void SetMetricsNamespaces(
+			IReadOnlyList<string> namespaces)
+		{
+			metricsNamespaces = namespaces;
+		}
+
+		private protected void RecordBatchRecordFailure(
+			Node node,
+			string recordNamespace,
+			int recordResultCode)
+		{
+			commandMetricsAttempt?.RecordBatchRecordFailure(
+				node,
+				recordNamespace,
+				recordResultCode);
+		}
+
+		private protected virtual void RecordResultMetrics(Node node)
+		{
+		}
+
+		/// <summary>
+		/// Make this command a batch node command that shares the call and the type of its
+		/// parent. The namespace of the node comes from the command itself.
+		/// </summary>
+		private protected void ShareCommandMetrics(SyncCommand parent)
+		{
+			metricsCall = parent.metricsCall;
+			metricsLatencyType = parent.metricsLatencyType;
+			commandMetricsStarted = true;
+		}
+
+		private protected void DelegateCommandMetrics()
+		{
+			CompleteQueryServerMetrics();
+		}
+
+		private protected void AddCommandMetricsRetry()
+		{
+			if (metricsLatencyType != LatencyType.NONE)
+			{
+				metricsCall.AddRetry();
+			}
+		}
+
+		private void CompleteQueryServerMetrics()
+		{
+			if (queryServerMetrics)
+			{
+				queryServerMetrics = false;
+				queryMetrics.AddQueryServers(-1);
+			}
 		}
 
 		protected internal sealed override void SetLength(int length)

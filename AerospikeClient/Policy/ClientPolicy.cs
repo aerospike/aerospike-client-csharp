@@ -722,6 +722,16 @@ namespace Aerospike.Client
 			}
 		}
 
+		/// <summary>
+		/// Keep the seed provider and address translator that <paramref name="built"/> created from
+		/// the YAML config, so a later config merge from this policy reuses them.
+		/// </summary>
+		internal void AdoptRegisteredPlugins(ClientPolicy built)
+		{
+			registeredSeedCandidateProvider = built.registeredSeedCandidateProvider;
+			registeredAddressTranslator = built.registeredAddressTranslator;
+		}
+
 		private static Dictionary<string, Func<IDictionary<string, object>, T>> Register<T>(
 			string type,
 			string name,

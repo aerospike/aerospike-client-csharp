@@ -98,6 +98,24 @@ namespace Aerospike.Client
 			return asyncClient;
 		}
 
+		// A config reload must keep the async-only fields of the policy (asyncMaxCommands and
+		// others), and it must start from the clean construction policy, so a key that the new
+		// file drops returns to the user value. The async client has its own clientPolicy field,
+		// which hides the base field, so a reload that only sets the base field leaves
+		// GetClientPolicy() stale.
+		private protected override ClientPolicy MergeClientPolicy(IConfigProvider provider)
+		{
+			AsyncClientPolicy basePolicy =
+				(AsyncClientPolicy)(asyncClient.clientPolicyBase ?? asyncClient.GetClientPolicy());
+			return new AsyncClientPolicy(basePolicy, provider);
+		}
+
+		private protected override void PublishClientPolicy(ClientPolicy policy)
+		{
+			asyncClient.clientPolicy = (AsyncClientPolicy)policy;
+			base.PublishClientPolicy(policy);
+		}
+
 		protected override void UpdateClientPolicy()
 		{
 			var client = GetAerospikeClient();

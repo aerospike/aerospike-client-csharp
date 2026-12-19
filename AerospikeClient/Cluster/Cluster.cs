@@ -115,6 +115,8 @@ namespace Aerospike.Client
 
 		// Thread-safe queue of sync connections to be closed.
 		private Pool<ConnectionRecover> recoverQueue;
+		private readonly object recoverLock = new();
+		private bool recoverAccepting = true;
 
 		// Minimum sync connections per node.
 		internal readonly int minConnsPerNode;
@@ -189,8 +191,20 @@ namespace Aerospike.Client
 
 		public bool MetricsEnabled;
 		public MetricsPolicy MetricsPolicy;
-		private volatile IMetricsListener metricsListener;
-		internal readonly object metricsLock = new();
+		internal bool MetricsOperationalEnabled =>
+			MetricsEnabled && MetricsPolicy?.OperationalEnabled == true;
+		private MetricsPolicy metricsPolicyBase = new();
+		internal volatile IMetricsListener metricsListener;
+		private readonly MetricsManager metricsManager;
+		internal MetricsStore MetricsStore => metricsManager.Store;
+		private MetricsStore metricsStore => metricsManager.Store;
+		internal volatile bool metricsStopping;
+		[ThreadStatic]
+		private static MetricsScope apiMetricsScope;
+		private object metricsLifecycleLock => metricsManager.LifecycleLock;
+		// Serializes the calls of the metrics listener (tend thread and lifecycle). Lock order:
+		// the manager LifecycleLock, then this lock.
+		internal readonly object listenerLock = new();
 		private volatile int retryCount;
 		private volatile int commandCount;
 		private volatile int delayQueueTimeoutCount;
@@ -207,6 +221,7 @@ namespace Aerospike.Client
 			}
 			*/
 
+			metricsManager = new MetricsManager(this);
 			this.client = client;
 			this.configPath = configPath;
 			this.clusterName = (policy.clusterName != null) ? policy.clusterName : "";
@@ -325,6 +340,17 @@ namespace Aerospike.Client
 			}
 		}
 
+		/// <summary>
+		/// The private metrics of a node that is created now. None when metrics are off.
+		/// </summary>
+		internal NodeMetrics CreatePrivateMetrics()
+		{
+			MetricsStore store = metricsStore;
+			return store != null && !store.Frozen
+				? store.CreateDetached()
+				: null;
+		}
+
 		public void StartTendThread(ClientPolicy policy)
 		{
 			if (policy.forceSingleNode)
@@ -431,13 +457,14 @@ namespace Aerospike.Client
 				AddSeeds(seedsToAdd.ToArray());
 			}
 
-			if (configData != null && configData.dynamicConfig.metrics.enable.HasValue &&
-				configData.dynamicConfig.metrics.enable.Value)
+			// Always bind and validate the metrics section, even when metrics resolves
+			// disabled, so contradictory startup aliases are never silently accepted.
+			MetricsPolicy = MergeMetricsPolicyWithConfig(metricsPolicyBase);
+			MetricsPolicy.Validate();
+
+			if (configData.GetMetricsEnabled() == true)
 			{
-				lock (metricsLock)
-				{
-					EnableMetricsInternal(MetricsPolicy);
-				}
+				metricsManager.EnableConfigured(MetricsPolicy);
 			}
 
 			// Run cluster tend thread.
@@ -742,10 +769,16 @@ namespace Aerospike.Client
 		/// </summary>
 		private void Tend(bool isInit)
 		{
+			MetricsStore tendMetricsStore = metricsStore;
+			long tendMetricsStart =
+				tendMetricsStore?.StartTend() ?? long.MinValue;
+
 			// All node additions/deletions are performed in tend thread.
 			// Initialize tend iteration node statistics.
 			Node[] nodesBefore = nodes;
 			Peers peers = new Peers(nodes.Length + 16);
+			try
+			{
 
 			// Clear node reference counts.
 			foreach (Node node in nodes)
@@ -801,7 +834,7 @@ namespace Aerospike.Client
 
 				if (peers.nodesToRemove.Count > 0)
 				{
-					RemoveNodes(peers);
+					RemoveAndAddNodes(peers);
 				}
 				else if (added)
 				{
@@ -863,9 +896,12 @@ namespace Aerospike.Client
 			}
 
 			// Perform metrics snapshot
-			lock (metricsLock)
+			lock (listenerLock)
 			{
-				if (MetricsEnabled && (tendCount % MetricsPolicy.Interval) == 0)
+				if (MetricsEnabled &&
+					!metricsStopping &&
+					metricsListener != null &&
+					(tendCount % MetricsPolicy.Interval) == 0)
 				{
 					metricsListener.OnSnapshot(this);
 				}
@@ -873,7 +909,7 @@ namespace Aerospike.Client
 
 			// Convert config interval from a millisecond duration to the number of cluster tend
 			// iterations.
-			int interval = configInterval / tendInterval;
+			int interval = Math.Max(1, configInterval / tendInterval);
 
 			// Check configuration file for updates.
 			if (configPath != null && tendCount % interval == 0)
@@ -891,7 +927,17 @@ namespace Aerospike.Client
 				}
 			}
 
-			ProcessRecoverQueue();
+				ProcessRecoverQueue();
+			}
+			finally
+			{
+				if (tendMetricsStart != long.MinValue)
+				{
+					tendMetricsStore?.CompleteTend(
+						tendMetricsStart,
+						peers.InvalidCount);
+				}
+			}
 		}
 
 		private bool SeedNode(Peers peers)
@@ -1039,7 +1085,7 @@ namespace Aerospike.Client
 
 				if (peers.nodesToRemove.Count > 0)
 				{
-					RemoveNodes(peers);
+					RemoveAndAddNodes(peers);
 				}
 				else if (added)
 				{
@@ -1057,11 +1103,19 @@ namespace Aerospike.Client
 		{
 			Node node = new Node(this, nv);
 
-			if (createMinConn)
+			try
 			{
-				node.CreateMinConnections();
+				if (createMinConn)
+				{
+					node.CreateMinConnections();
+				}
+				return node;
 			}
-			return node;
+			catch
+			{
+				node.Close();
+				throw;
+			}
 		}
 
 		private void FindNodesToRemove(Peers peers)
@@ -1149,8 +1203,7 @@ namespace Aerospike.Client
 			hasQueryOrderBy = Cluster.SupportsQueryOrderBy(nodeArray);
 			hasVector = Cluster.SupportsVector(nodeArray);
 
-			// Replace nodes with copy.
-			nodes = nodeArray;
+			PublishAddedNodes(nodeArray, nodeArray);
 		}
 
 		/// <summary>
@@ -1179,8 +1232,7 @@ namespace Aerospike.Client
 			hasQueryOrderBy = Cluster.SupportsQueryOrderBy(nodeArray);
 			hasVector = Cluster.SupportsVector(nodeArray);
 
-			// Replace nodes with copy.
-			nodes = nodeArray;
+			PublishAddedNodes(nodeArray, nodesToAdd.Values);
 		}
 
 		private void AddNode(Node node)
@@ -1194,13 +1246,74 @@ namespace Aerospike.Client
 		}
 
 		/// <summary>
+		/// Publish the node array, close and retire the removed nodes, and attach the added
+		/// nodes. No step after the node map changed can fail: the steps only move objects
+		/// between dictionaries.
+		/// </summary>
+		private void PublishAddedNodes(
+			Node[] nodeArray,
+			IEnumerable<Node> addedNodes,
+			HashSet<Node> removedNodes = null)
+		{
+			lock (metricsLifecycleLock)
+			{
+				if (removedNodes != null)
+				{
+					foreach (Node node in removedNodes)
+					{
+						CloseRemovedNode(node);
+					}
+				}
+				nodes = nodeArray;
+				metricsManager.OnNodesAdded(addedNodes);
+			}
+		}
+
+		/// <summary>
+		/// Close a removed node, then retire its metrics so the close counters are in the
+		/// final copy. A node that another node of the same name replaces is retired too.
+		/// The replacement is admitted after this and continues from the final copy, so a late
+		/// write of the old node is not counted.
+		/// </summary>
+		private void CloseRemovedNode(Node node)
+		{
+			try
+			{
+				node.Close();
+			}
+			catch (Exception e)
+			{
+				Log.Warn("Close node failed on " + node + ": " + Util.GetErrorMessage(e));
+			}
+
+			metricsManager.OnNodeRemoved(node);
+		}
+
+		private void RemoveNodes(HashSet<Node> nodesToRemove)
+		{
+			lock (metricsLifecycleLock)
+			{
+				RemoveNodesInternal(nodesToRemove, new Dictionary<string, Node>(), null);
+			}
+		}
+
+		/// <summary>
 		/// Remove nodes and add the peer nodes that replace them in the same copy, so the nodes
 		/// array never holds a node and its replacement (FR-50).
 		/// </summary>
-		private void RemoveNodes(Peers peers)
+		private void RemoveAndAddNodes(Peers peers)
 		{
-			HashSet<Node> nodesToRemove = peers.nodesToRemove;
+			lock (metricsLifecycleLock)
+			{
+				RemoveNodesInternal(peers.nodesToRemove, peers.nodes, peers);
+			}
+		}
 
+		private void RemoveNodesInternal(
+			HashSet<Node> nodesToRemove,
+			Dictionary<string, Node> nodesToAdd,
+			Peers peers)
+		{
 			// There is no need to delete nodes from partitionWriteMap because the nodes 
 			// have already been set to inactive. Further connection requests will result 
 			// in an exception and a different node will be tried.
@@ -1214,9 +1327,11 @@ namespace Aerospike.Client
 					nodesMap.Remove(node.Name);
 				}
 
-				lock (metricsLock)
+				lock (listenerLock)
 				{
-					if (MetricsEnabled)
+					if (MetricsEnabled &&
+						!metricsStopping &&
+						metricsListener != null)
 					{
 						// Flush node metrics before removal.
 						try
@@ -1230,11 +1345,7 @@ namespace Aerospike.Client
 					}
 				}
 
-				if (tendValid)
-				{
-					node.Close();
-				}
-				else
+				if (!tendValid && peers != null)
 				{
 					peers.removeNodes.Clear();
 					nodesToRemove.Clear();
@@ -1243,15 +1354,21 @@ namespace Aerospike.Client
 			}
 
 			// Remove and add in one copy-on-write so nodes never holds both.
-			RemoveNodesCopy(nodesToRemove, peers.nodes);
-			peers.removeNodes.Clear();
-			nodesToRemove.Clear();
+			// The removed nodes are closed and retired when the array is published.
+			Node[] nodeArray = CreateNodesAfterRemoval(nodesToRemove, nodesToAdd);
+			PublishAddedNodes(nodeArray, nodesToAdd.Values, nodesToRemove);
+
+			if (peers != null)
+			{
+				peers.removeNodes.Clear();
+				nodesToRemove.Clear();
+			}
 		}
 
 		/// <summary>
 		/// Remove nodes and add nodes using copy on write semantics.
 		/// </summary>
-		private void RemoveNodesCopy(HashSet<Node> nodesToRemove, Dictionary<string, Node> nodesToAdd)
+		private Node[] CreateNodesAfterRemoval(HashSet<Node> nodesToRemove, Dictionary<string, Node> nodesToAdd)
 		{
 			// Create temporary nodes array.
 			// Since nodes are only marked for deletion using node references in the nodes array,
@@ -1301,9 +1418,7 @@ namespace Aerospike.Client
 			hasPartitionQuery = Cluster.SupportsPartitionQuery(nodeArray);
 			hasQueryOrderBy = Cluster.SupportsQueryOrderBy(nodeArray);
 			hasVector = Cluster.SupportsVector(nodeArray);
-
-			// Replace nodes with copy.
-			nodes = nodeArray;
+			return nodeArray;
 		}
 
 		internal bool IsConnCurrentTran(DateTime lastUsed)
@@ -1334,55 +1449,93 @@ namespace Aerospike.Client
 				return;
 			}
 
-			// Do not let queue get out of control.
-			if (Interlocked.Increment(ref recoverCount) < 10000)
+			bool admitted = false;
+
+			lock (recoverLock)
 			{
-				recoverQueue.EnqueueLast(cs);
+				if (recoverAccepting &&
+					recoverCount < recoverQueue.Capacity &&
+					recoverQueue.EnqueueLast(cs))
+				{
+					recoverCount++;
+					cs.MarkEnqueued();
+					admitted = true;
+				}
 			}
-			else
+
+			if (!admitted)
 			{
-				Interlocked.Decrement(ref recoverCount);
 				cs.Abort();
 			}
 		}
 
 		private void ProcessRecoverQueue()
 		{
-			ConnectionRecover last = recoverQueue.PeekLast();
+			List<ConnectionRecover> recoveries;
 
-			if (last == default)
+			lock (recoverLock)
 			{
-				return;
+				if (recoverCount == 0)
+				{
+					return;
+				}
+
+				recoveries = new List<ConnectionRecover>(recoverCount);
+
+				while (recoverQueue.TryDequeueLast(out ConnectionRecover cs))
+				{
+					recoverCount--;
+					recoveries.Add(cs);
+				}
 			}
 
 			// Thread local can be used here because this method
 			// is only called from the cluster tend thread.
 			byte[] buf = ThreadLocalData.GetBuffer();
-			ConnectionRecover cs;
 
-			while (recoverQueue.TryDequeueLast(out cs) && cs != default)
+			foreach (ConnectionRecover cs in recoveries)
 			{
-				if (cs.Drain(buf))
+				if (!cs.Drain(buf))
 				{
-					Interlocked.Decrement(ref recoverCount);
-				}
-				else
-				{
-					recoverQueue.EnqueueLast(cs);
-				}
+					bool requeued = false;
 
-				if (cs == last)
-				{
-					break;
+					lock (recoverLock)
+					{
+						if (recoverAccepting &&
+							recoverQueue.Enqueue(cs))
+						{
+							recoverCount++;
+							requeued = true;
+						}
+					}
+
+					if (!requeued)
+					{
+						cs.Abort();
+					}
 				}
 			}
 		}
 
 		private void LoadConfiguration()
 		{
+			lock (metricsLifecycleLock)
+			{
+				LoadConfigurationInternal();
+			}
+		}
+
+		private void LoadConfigurationInternal()
+		{
+			YamlConfigProvider yamlProvider = client.configProvider as YamlConfigProvider;
+			YamlConfigProvider.StagedConfig stagedConfig = null;
+			IConfigProvider candidateProvider;
+			bool publishProvider = false;
+
 			if (client.configProvider == null)
 			{
-				var provider = YamlConfigProvider.CreateConfigProvider(configPath, client);
+				YamlConfigProvider provider =
+					YamlConfigProvider.CreateConfigProvider(configPath, client);
 
 				if (provider == null)
 				{
@@ -1390,7 +1543,29 @@ namespace Aerospike.Client
 					return;
 				}
 
-				client.configProvider = provider;
+				yamlProvider = provider;
+				candidateProvider = provider;
+				publishProvider = true;
+			}
+			else if (yamlProvider != null)
+			{
+				try
+				{
+					if (!yamlProvider.TryStage(out stagedConfig))
+					{
+						return;
+					}
+					candidateProvider =
+						new YamlConfigProvider.CandidateProvider(stagedConfig);
+				}
+				catch (Exception e)
+				{
+					if (Log.WarnEnabled())
+					{
+						Log.Warn(e.Message);
+					}
+					return;
+				}
 			}
 			else
 			{
@@ -1409,133 +1584,150 @@ namespace Aerospike.Client
 					}
 					return;
 				}
+				candidateProvider = client.configProvider;
 			}
 
-			configData = client.configProvider.ConfigurationData;
-			client.MergeDefaultPoliciesWithConfig();
+			IConfigurationData candidateConfig = candidateProvider.ConfigurationData;
+			// Check the metrics section before any state changes. ApplyConfiguration builds the
+			// policy that it applies, with the registered exporters.
+			new MetricsPolicy(metricsPolicyBase, candidateConfig).Validate();
+			ClientPolicy candidateClientPolicy = MergeClientPolicy(candidateProvider);
+			ValidateClusterConfig(candidateClientPolicy, true);
+			AerospikeClient.MergedPolicyBundle candidatePolicies =
+				client.CreateMergedPolicies(candidateProvider);
 
-			lock (metricsLock)
+			// The apply lock. A file change on the watcher thread bumps the revision at any time,
+			// so the staged revision is checked again here, and a newer revision stays pending.
+			lock (metricsLifecycleLock)
 			{
-				UpdateClusterConfig(false);
-				this.MetricsPolicy = MergeMetricsPolicyWithConfig(MetricsPolicy);
-
-				if (MetricsEnabled && MetricsPolicy.restartRequired)
+				if (stagedConfig != null && !yamlProvider.IsCurrent(stagedConfig))
 				{
-					DisableMetricsInternal();
-					EnableMetricsInternal(MetricsPolicy);
 					return;
 				}
 
-				if (configData != null && configData.HasMetrics())
+				metricsManager.ApplyConfiguration(
+					candidateConfig,
+					configData,
+					candidateClientPolicy.AppId);
+
+				if (stagedConfig != null)
 				{
-					if (!MetricsEnabled && configData.dynamicConfig.metrics.enable.Value)
-					{
-						EnableMetricsInternal(MetricsPolicy);
-					}
-					else if (MetricsEnabled && !configData.dynamicConfig.metrics.enable.Value)
-					{
-						DisableMetricsInternal();
-					}
+					yamlProvider.CommitApplied(stagedConfig);
 				}
+				if (publishProvider)
+				{
+					client.configProvider = candidateProvider;
+				}
+
+				PublishClientPolicy(candidateClientPolicy);
+				// Registered plugins are built once. Keep any built during this merge (a provider
+				// published after start) so later reloads reuse them.
+				client.clientPolicyBase?.AdoptRegisteredPlugins(candidateClientPolicy);
+				client.PublishMergedPolicies(candidatePolicies);
+				configData = candidateConfig;
+				ApplyClusterConfig(candidateClientPolicy, false);
+			}
+
+			if (stagedConfig != null)
+			{
+				yamlProvider.LogApplied(stagedConfig);
+			}
+			else if (publishProvider)
+			{
+				yamlProvider.LogInitialApplied();
 			}
 		}
 
-		private MetricsPolicy MergeMetricsPolicyWithConfig(MetricsPolicy metricsPolicy)
+		internal MetricsPolicy MergeMetricsPolicyWithConfig(MetricsPolicy metricsPolicy) =>
+			BuildMetricsPolicy(metricsPolicy, configData);
+
+		internal MetricsPolicy MetricsPolicyBase => metricsPolicyBase;
+
+		/// <summary>
+		/// The policy of the source, the registered exporters and the file. The registry is
+		/// merged first, because the file overlay picks the default exporter mode from the
+		/// exporter list.
+		/// </summary>
+		internal MetricsPolicy BuildMetricsPolicy(MetricsPolicy source, IConfigurationData config) =>
+			new MetricsPolicy(metricsManager.WithRegistry(source ?? new MetricsPolicy()), config);
+
+		internal MetricsPolicy BuildMetricsCandidate() =>
+			BuildMetricsPolicy(metricsPolicyBase, configData);
+
+		internal void AddMetricsExporter(IMetricsExporter exporter)
 		{
-			metricsPolicy ??= new MetricsPolicy();
-			return new MetricsPolicy(metricsPolicy, configData);
+			metricsManager.AddExporter(exporter);
+		}
+
+		internal void SetMetricsPolicyBase(MetricsPolicy policy)
+		{
+			metricsPolicyBase = new MetricsPolicy(
+				policy ?? new MetricsPolicy());
 		}
 
 		/// <summary>
 		/// Enable metrics collection for the cluster.
+		/// When the client uses a config file that has a metrics section, the file owns the metrics
+		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
+		/// section with the legacy enable key keeps its earlier rule: this call is refused when
+		/// enable is false. Use <see cref="AerospikeClient.AddMetricsExporter"/> to register
+		/// exporters in code when the file owns the state.
 		/// </summary>
 		/// <param name="policy"></param>
 		public void EnableMetrics(MetricsPolicy policy)
 		{
-			if (configData != null)
+			metricsManager.Enable(policy);
+		}
+
+		internal bool AllowExplicitMetricsEnable()
+		{
+			if (configData.MetricsOwnedByFile())
 			{
-				if (configData.dynamicConfig.metrics.enable.HasValue)
-				{
-					if (!configData.dynamicConfig.metrics.enable.Value)
-					{
-						Log.Error("When a config exists, metrics can not be enabled via EnableMetrics unless they" +
-							" are enabled in the config provider.");
-						return;
-					}
-				}
+				Log.Warn("The config file has a metrics section, so the file owns the metrics state. " +
+					"EnableMetrics is ignored.");
+				return false;
 			}
 
-			lock (metricsLock)
+			bool? enabled = configData?.GetMetricsEnabled();
+
+			if (enabled.HasValue && !enabled.Value)
 			{
-				EnableMetricsInternal(policy);
+				Log.Error("When a config exists, metrics can not be enabled via EnableMetrics unless they" +
+					" are enabled in the config provider.");
+				return false;
 			}
+			return true;
 		}
 
 		/// <summary>
-		/// Enable metrics for internal use. The metrics lock needs to be obtained before calling this method.
+		/// Disable metrics collection for the cluster.
+		/// When the client uses a config file that has a metrics section, the file owns the metrics
+		/// state. metrics.enabled defaults to false, and this call is ignored with a warning. A
+		/// section with the legacy enable key keeps its earlier rule: this call is refused when
+		/// enable is true.
 		/// </summary>
-		private void EnableMetricsInternal(MetricsPolicy policy)
-		{
-			MetricsPolicy mergedMp = MergeMetricsPolicyWithConfig(policy);
-			IMetricsListener listener = mergedMp.Listener;
-
-			listener ??= new MetricsWriter(mergedMp.ReportDir);
-
-			// In case metrics was enabled before this call, disable the previous metrics listener
-			if (MetricsEnabled)
-			{
-				this.metricsListener.OnDisable(this);
-			}
-
-			this.metricsListener = listener;
-			this.MetricsPolicy = mergedMp;
-
-			Node[] nodeArray = nodes;
-
-			foreach (Node node in nodeArray)
-			{
-				node.EnableMetrics(MetricsPolicy);
-			}
-
-			metricsListener.OnEnable(this, MetricsPolicy);
-			MetricsEnabled = true;
-			MetricsPolicy.restartRequired = false;
-		}
-
 		public void DisableMetrics()
 		{
-			if (configData != null)
-			{
-				if (configData.dynamicConfig.metrics.enable.HasValue)
-				{
-					if (configData.dynamicConfig.metrics.enable.Value)
-					{
-						Log.Error("Metrics can not be disabled via DisableMetrics() when they are enabled via config.");
-						return;
-					}
-				}
-			}
-
-			lock (metricsLock)
-			{
-				DisableMetricsInternal();
-			}
+			metricsManager.Disable();
 		}
 
-		/// <summary>
-		/// Disable metrics for internal use. The metrics lock needs to be obtained before calling this method.
-		/// </summary>
-		private void DisableMetricsInternal()
+		internal bool AllowExplicitMetricsDisable()
 		{
-			if (MetricsEnabled)
+			if (configData.MetricsOwnedByFile())
 			{
-				MetricsEnabled = false;
-				metricsListener?.OnDisable(this);
-				foreach (Node node in nodes)
-				{
-					node.DisableMetrics();
-				}
+				Log.Warn("The config file has a metrics section, so the file owns the metrics state. " +
+					"DisableMetrics is ignored.");
+				return false;
 			}
+
+			bool? enabled = configData?.GetMetricsEnabled();
+
+			if (enabled.HasValue && enabled.Value)
+			{
+				Log.Error("Metrics can not be disabled via DisableMetrics() when they are enabled via config.");
+				return false;
+			}
+			return true;
 		}
 
 		protected virtual AerospikeClient GetAerospikeClient()
@@ -1543,14 +1735,35 @@ namespace Aerospike.Client
 			return client;
 		}
 
-		protected virtual void UpdateClientPolicy()
+		/// <summary>
+		/// Merge the construction policy with the configuration of a reload candidate.
+		/// </summary>
+		private protected virtual ClientPolicy MergeClientPolicy(IConfigProvider provider)
 		{
-			var client = GetAerospikeClient();
-			client.clientPolicy = new ClientPolicy(client.GetClientPolicy(), client.configProvider);
+			ClientPolicy basePolicy = client.clientPolicyBase ?? client.GetClientPolicy();
+			return new ClientPolicy(basePolicy, provider);
 		}
 
 		/// <summary>
-		/// Update dynamic configuration values in the cluster. Since appId is used in metrics, 
+		/// Make the merged policy of a committed reload the policy that
+		/// <see cref="AerospikeClient.GetClientPolicy"/> returns.
+		/// </summary>
+		private protected virtual void PublishClientPolicy(ClientPolicy policy)
+		{
+			client.clientPolicy = policy;
+		}
+
+		protected virtual void UpdateClientPolicy()
+		{
+			var client = GetAerospikeClient();
+			ClientPolicy policy = client.clientPolicyBase ?? client.GetClientPolicy();
+			client.clientPolicy = new ClientPolicy(policy, client.configProvider);
+			// Registered plugins are built once and kept across config reloads.
+			policy.AdoptRegisteredPlugins(client.clientPolicy);
+		}
+
+		/// <summary>
+		/// Update dynamic configuration values in the cluster. Since appId is used in metrics,
 		/// the metrics lock must be obtained before calling this method.
 		/// </summary>
 		/// <exception cref="AerospikeException"></exception>
@@ -1561,28 +1774,41 @@ namespace Aerospike.Client
 			{
 				configData = client?.configProvider?.ConfigurationData ?? null; // Needed to turn on metrics at init
 			}
-			var clientPolicy = client.GetClientPolicy();
+			ClientPolicy clientPolicy = client.GetClientPolicy();
+			ValidateClusterConfig(clientPolicy, init);
+			ApplyClusterConfig(clientPolicy, init);
+		}
+
+		private void ValidateClusterConfig(
+			ClientPolicy clientPolicy,
+			bool validateConfigInterval)
+		{
 			if (clientPolicy.tendInterval < TEND_INTERVAL_MIN_MS)
 			{
 				throw new AerospikeException("Invalid tendInterval: " + clientPolicy.tendInterval + ". min: " + TEND_INTERVAL_MIN_MS);
 			}
 
-			if (configInterval < clientPolicy.tendInterval)
+			if (validateConfigInterval &&
+				configInterval < clientPolicy.tendInterval)
 			{
 				throw new AerospikeException("Dynamic config interval " + configInterval +
 					" ms must be greater than or equal to tend interval " + clientPolicy.tendInterval);
 			}
 
+			if (clientPolicy.maxSocketIdle < 0)
+			{
+				throw new AerospikeException("Invalid maxSocketIdle: " + clientPolicy.maxSocketIdle);
+			}
+		}
+
+		private void ApplyClusterConfig(ClientPolicy clientPolicy, bool init)
+		{
 			appId = clientPolicy.AppId;
 			connectionTimeout = clientPolicy.timeout;
 			errorRateWindow = clientPolicy.errorRateWindow;
 			maxErrorRate = clientPolicy.maxErrorRate;
 			failIfNotConnected = clientPolicy.failIfNotConnected;
 			loginTimeout = clientPolicy.loginTimeout;
-			if (clientPolicy.maxSocketIdle < 0)
-			{
-				throw new AerospikeException("Invalid maxSocketIdle: " + clientPolicy.maxSocketIdle);
-			}
 
 			if (clientPolicy.maxSocketIdle == 0)
 			{
@@ -1885,9 +2111,158 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddCommandCount()
 		{
-			if (MetricsEnabled)
+			if (MetricsOperationalEnabled)
 			{
 				Interlocked.Increment(ref commandCount);
+			}
+		}
+
+		/// <summary>
+		/// Start the call of a command that runs outside an API scope.
+		/// </summary>
+		internal MetricsCall BeginStandaloneMetricsCall(Latency.LatencyType latencyType)
+		{
+			return (MetricsOperationalEnabled
+				? metricsStore?.BeginCommandCall(latencyType)
+				: null) ?? MetricsCall.Unsampled;
+		}
+
+		/// <summary>
+		/// Return the query gauges of a query, or null when it has none. The call is the call of
+		/// the API scope, or null when the query runs outside a scope.
+		/// </summary>
+		internal MetricsCall BeginQueryMetrics(MetricsCall call)
+		{
+			if (call != null)
+			{
+				return call.QueryMetricsEnabled ? call : null;
+			}
+			return metricsStore?.BeginQueryCall();
+		}
+
+		internal MetricsCall AddMetricsCommandCount()
+		{
+			MetricsScope scope = apiMetricsScope;
+
+			if (ReferenceEquals(scope.Cluster, this))
+			{
+				return scope.Call;
+			}
+			return metricsStore?.BeginCountOnlyCall();
+		}
+
+		internal void RecordApiUsage(ApiExecutionMode mode)
+		{
+			if (!ReferenceEquals(apiMetricsScope.Cluster, this))
+			{
+				metricsStore?.AddUsage(mode);
+			}
+		}
+
+		/// <summary>
+		/// Return the call of the API scope of this thread, or null when the thread has no scope
+		/// for this cluster.
+		/// </summary>
+		internal MetricsCall CaptureMetricsCall()
+		{
+			MetricsScope scope = apiMetricsScope;
+			return ReferenceEquals(scope.Cluster, this) ? scope.Call : null;
+		}
+
+		internal ApiMetricsCall BeginApiMetrics(
+			MetricsOperation operation,
+			ApiExecutionMode mode)
+		{
+			MetricsScope previous = apiMetricsScope;
+
+			if (previous.Delegation && ReferenceEquals(previous.Cluster, this))
+			{
+				return default;
+			}
+
+			MetricsCall owned = metricsManager.BeginCall(operation, mode);
+			apiMetricsScope = owned == null
+				? default
+				: new MetricsScope(this, owned, false);
+			return new ApiMetricsCall(this, previous, owned);
+		}
+
+		internal ApiMetricsCall BeginApiMetricsDelegation()
+		{
+			MetricsScope previous = apiMetricsScope;
+			apiMetricsScope = new MetricsScope(previous.Cluster, previous.Call, true);
+			return new ApiMetricsCall(this, previous, null);
+		}
+
+		internal void EndApiMetricsCall(MetricsScope previous, MetricsCall owned)
+		{
+			owned?.EndScope();
+			apiMetricsScope = previous;
+		}
+
+		/// <summary>
+		/// Return an immutable metrics snapshot. This method is available before metrics are
+		/// enabled, while collection is active, and after collection is disabled. It also works
+		/// after the cluster is closed. The snapshot then shows the final values of the last
+		/// metrics session. A call that completes after the close does not change it.
+		/// </summary>
+		public MetricsSnapshot GetMetricsSnapshot()
+		{
+			return metricsManager.BuildSnapshot();
+		}
+
+
+		/// <summary>
+		/// Start a connection open. The result is null when metrics are off. A node of null
+		/// means a validation connection. A start timestamp of zero means that the open starts now.
+		/// </summary>
+		internal ConnectionOpen StartConnectionMetrics(
+			Node node = null,
+			long startTimestamp = 0)
+		{
+			MetricsStore store = metricsStore;
+
+			if (store != null &&
+				store.TryStartConnection(
+					out long now,
+					out MetricsSettings runtimeConfig))
+			{
+				return new ConnectionOpen(
+					store,
+					runtimeConfig,
+					startTimestamp != 0 && now != 0 ? startTimestamp : now,
+					node);
+			}
+			return null;
+		}
+
+		/// <summary>
+		/// The clock of the metrics store. It is the system clock when metrics were never on.
+		/// </summary>
+		internal IMetricsClock MetricsClock => metricsStore?.Clock ?? SystemMetricsClock.Instance;
+
+		internal void RecordConnectionFailure(
+			Node node,
+			ConnectionFailurePhase phase,
+			bool opening)
+		{
+			MetricsStore store = metricsStore;
+
+			if (store is not { Frozen: false })
+			{
+				return;
+			}
+
+			if (node == null)
+			{
+				store.AddConnectionFailureAdmitted(phase, opening);
+			}
+			else
+			{
+				store.AddNodeConnectionFailureAdmitted(
+					node,
+					phase,
+					opening);
 			}
 		}
 
@@ -1929,6 +2304,7 @@ namespace Aerospike.Client
 		public void AddDelayQueueTimeout()
 		{
 			Interlocked.Increment(ref delayQueueTimeoutCount);
+			metricsStore?.AddDelayQueueTimeout();
 		}
 
 		/// <summary>
@@ -1950,7 +2326,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public int GetRecoverQueueSize()
 		{
-			return recoverCount;
+			return Volatile.Read(ref recoverCount);
 		}
 
 		/// <summary>
@@ -1969,6 +2345,8 @@ namespace Aerospike.Client
 
 		public void Close()
 		{
+			metricsManager.RejectLifecycleFromExporter();
+
 			if (Log.DebugEnabled())
 			{
 				Log.Debug(context, "Close cluster " + clusterName);
@@ -1994,20 +2372,37 @@ namespace Aerospike.Client
 
 			validAddresses.Clear();
 
-			lock (metricsLock)
+			// Stop admission and take ownership of every queued recovery before
+			// aborting outside the gate.
+			List<ConnectionRecover> recoveries = new();
+
+			lock (recoverLock)
 			{
-				try
+				recoverAccepting = false;
+
+				while (recoverQueue.TryDequeueLast(out ConnectionRecover recover) &&
+					recover != null)
 				{
-					if (MetricsEnabled)
-					{
-						DisableMetricsInternal();
-					}
+					recoveries.Add(recover);
 				}
-				catch (Exception e)
-				{
-					Log.Warn("DisableMetrics failed: " + Util.GetErrorMessage(e));
-				}
+				recoverCount = 0;
 			}
+
+			foreach (ConnectionRecover recover in recoveries)
+			{
+				recover.Abort();
+			}
+
+			if (tendThread != null &&
+				tendThread != Thread.CurrentThread &&
+				tendThread.IsAlive)
+			{
+				tendThread.Join();
+			}
+
+			metricsManager.Close();
+			metricsPolicyBase = new MetricsPolicy();
+			MetricsPolicy = new MetricsPolicy();
 
 			// Must copy array reference for copy on write semantics to work.
 			Node[] nodeArray = nodes;

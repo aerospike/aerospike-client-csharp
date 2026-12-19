@@ -80,19 +80,65 @@ namespace Aerospike.Client
 		private readonly string filePath;
 
 		private volatile bool modified = false;
+		private long revision;
+		// Static config bound and validated by the initial load. Reloads reuse it, so they never
+		// re-bind static or build registered discovery plugins again.
+		private StaticConfig committedStatic;
+		private readonly object revisionLock = new();
+		private StagedConfig pendingInitialLog;
 
 		private static readonly Version DefaultVersion = new(1, 0, 0);
 
 		private static readonly Dictionary<Type, SchemaProperty[]> schemaPropertyCache = new();
 
-		private readonly Dictionary<Version, IConfigurationData> supportedVersions = new()
+		private readonly Dictionary<Version, Func<IConfigurationData>> supportedVersions = new()
 		{
-			{ new Version(1, 0, 0), new ConfigurationDatav1_0_0() },
-			{ new Version(1, 1, 0), new ConfigurationDatav1_1_0() },
-			{ new Version(1, 2, 0), new ConfigurationDatav1_2_0() }
+			{ new Version(1, 0, 0), () => new ConfigurationDatav1_0_0() },
+			{ new Version(1, 1, 0), () => new ConfigurationDatav1_1_0() },
+			{ new Version(1, 2, 0), () => new ConfigurationDatav1_2_0() }
 		};
 
 		private Version schemaVersion = DefaultVersion;
+
+		internal sealed class StagedConfig
+		{
+			internal readonly IConfigurationData Data;
+			internal readonly Version Version;
+			internal readonly int Interval;
+			internal readonly long Revision;
+			internal readonly bool Initial;
+
+			internal StagedConfig(
+				IConfigurationData data,
+				Version version,
+				int interval,
+				long revision,
+				bool initial)
+			{
+				Data = data;
+				Version = version;
+				Interval = interval;
+				Revision = revision;
+				Initial = initial;
+			}
+		}
+
+		internal sealed class CandidateProvider : IConfigProvider
+		{
+			public IConfigurationData ConfigurationData { get; }
+			public int Interval { get; }
+
+			internal CandidateProvider(StagedConfig candidate)
+			{
+				ConfigurationData = candidate.Data;
+				Interval = candidate.Interval;
+			}
+
+			public bool LoadConfig()
+			{
+				return false;
+			}
+		}
 
 		public static string GetConfigPath()
 		{
@@ -137,7 +183,7 @@ namespace Aerospike.Client
 				if (envUri.IsFile)
 				{
 					filePath = envUri.AbsolutePath;
-					LoadConfig();
+					LoadConfig(false);
 				}
 				else
 				{
@@ -154,7 +200,11 @@ namespace Aerospike.Client
 		{
 			_ = this.configRoot.GetReloadToken().RegisterChangeCallback(_ =>
 			{
-				modified = true;
+				lock (revisionLock)
+				{
+					modified = true;
+					revision++;
+				}
 				Watch();
 			}, null);
 		}
@@ -165,6 +215,11 @@ namespace Aerospike.Client
 		/// <returns>true if a YAML config could be loaded and parsed.</returns>
 		public bool LoadConfig()
 		{
+			return LoadConfig(true);
+		}
+
+		private bool LoadConfig(bool logApplied)
+		{
 			if (configRoot == null)
 			{
 				try
@@ -173,12 +228,8 @@ namespace Aerospike.Client
 					   .AddYamlFile(filePath, optional: false, reloadOnChange: true)
 					   .Build();
 
-					ConfigurationData = ResolveConfigurationData();
-					ValidateSchemaVersion(configRoot, schemaVersion);
-					ProcessStaticConfig();
-					// Keep static when dynamic is absent (conformance aws-tags/dns are static-only).
-					ProcessDynamicConfig(retainStaticWithoutDynamic: true);
-					LogConfigChanges(true);
+					StagedConfig candidate = StageConfig(true);
+					Commit(candidate, logApplied);
 
 					Watch();
 					return true;
@@ -191,30 +242,228 @@ namespace Aerospike.Client
 
 			if (modified) // Modified is set in the callback from the watch if file changes
 			{
-				ConfigurationData = ResolveConfigurationData();
-				ValidateSchemaVersion(configRoot, schemaVersion);
-				// Reload does not re-bind static; removing dynamic disables YAML-driven config.
-				ProcessDynamicConfig(retainStaticWithoutDynamic: false);
-				LogConfigChanges(false);
-				modified = false;
+				Commit(StageConfig(false), logApplied);
 				return true;
 			}
 			return false;
 		}
 
-		private IConfigurationData ResolveConfigurationData()
+		internal bool TryStage(out StagedConfig candidate)
+		{
+			if (!modified)
+			{
+				candidate = null;
+				return false;
+			}
+
+			candidate = StageConfig(false);
+			return true;
+		}
+
+		/// <summary>
+		/// Build a candidate configuration without publishing it. The caller applies the
+		/// candidate to the cluster and then commits it, so a failed apply leaves the previous
+		/// revision in place.
+		/// </summary>
+		// Why stage and commit instead of "bind and apply":
+		// 1. Fresh data. supportedVersions holds factories, so each stage binds into a new
+		//    ConfigurationData. Binding into one shared instance keeps the keys of an older
+		//    file after a reload (a key that the new file drops would stay set).
+		// 2. All or nothing. The provider publishes the new data only in Commit, after the
+		//    cluster applied it. If the apply throws (for example a metrics reporter that
+		//    cannot start), ConfigurationData still holds the previous revision.
+		// Tests: MetricsYamlStageDoesNotReuseStaleKeys (1) and
+		// MetricsYamlReporterFailureKeepsPreviousRevision (2).
+		internal StagedConfig StageConfig(bool initial)
+		{
+			long candidateRevision = Volatile.Read(ref revision);
+			IConfigurationData data = ResolveConfigurationData(out Version version);
+			ValidateSchemaVersion(configRoot, version);
+			StaticConfig reusedStatic = initial ? null : Volatile.Read(ref committedStatic);
+
+			if (reusedStatic != null)
+			{
+				// Reload does not re-bind static: an invalid static edit must not block dynamic changes.
+				data.staticConfig = reusedStatic;
+			}
+			else
+			{
+				configRoot.GetSection("static").Bind(data.staticConfig);
+				BindStaticDiscovery(data.staticConfig.client);
+			}
+			int interval = initial &&
+				data.staticConfig.client.config_interval.HasValue
+				? data.staticConfig.client.config_interval.Value
+				: Interval;
+			IConfigurationSection dynamicSection = configRoot.GetSection("dynamic");
+
+			if (dynamicSection.Exists())
+			{
+				dynamicSection.Bind(data.dynamicConfig);
+				data.dynamicConfig.client.rack_ids =
+					dynamicSection.GetSection("client:rack_ids").Get<int[]>();
+				new MetricsPolicy(new MetricsPolicy(), data).Validate();
+			}
+			else if (initial)
+			{
+				// Keep static when dynamic is absent (conformance aws-tags/dns are static-only).
+				Log.Info("Dynamic configuration section absent; applying static config only.");
+			}
+			else
+			{
+				// Reload does not keep static; removing dynamic disables YAML-driven config.
+				data = null;
+			}
+
+			return new StagedConfig(
+				data,
+				version,
+				interval,
+				candidateRevision,
+				initial);
+		}
+
+		private void BindStaticDiscovery(StaticClientConfig client)
+		{
+			IConfigurationSection clientSection = configRoot.GetSection("static:client");
+
+			if (client.discovery?.dns != null)
+			{
+				IConfigurationSection dnsSection = clientSection.GetSection("discovery:dns");
+
+				if (dnsSection.GetSection("names").Exists())
+				{
+					client.discovery.dns.names = dnsSection.GetSection("names").Get<string[]>();
+				}
+
+				if (dnsSection.GetSection("servers").Exists())
+				{
+					client.discovery.dns.servers = dnsSection.GetSection("servers").Get<string[]>();
+				}
+			}
+
+			if (client.discovery?.aws != null)
+			{
+				IConfigurationSection filtersSection = clientSection.GetSection("discovery:aws:filters");
+
+				if (filtersSection.Exists())
+				{
+					client.discovery.aws.filters = filtersSection.Get<AwsDiscoveryFilterConfig[]>();
+				}
+			}
+
+			DiscoveryYaml.FinalizeAndValidate(client, clientSection, filePath);
+		}
+
+		internal void Commit(StagedConfig candidate, bool logApplied)
+		{
+			lock (revisionLock)
+			{
+				if (candidate == null ||
+					candidate.Revision != revision)
+				{
+					throw new AerospikeException(
+						"YAML configuration changed while it was being applied.");
+				}
+
+				Publish(candidate);
+				modified = false;
+			}
+
+			if (logApplied)
+			{
+				LogApplied(candidate);
+			}
+			else
+			{
+				pendingInitialLog = candidate;
+			}
+		}
+
+		/// <summary>
+		/// Make a candidate the current configuration. The caller holds <c>revisionLock</c>.
+		/// </summary>
+		private void Publish(StagedConfig candidate)
+		{
+			ConfigurationData = candidate.Data;
+			schemaVersion = candidate.Version;
+			Interval = candidate.Interval;
+
+			if (candidate.Initial && candidate.Data != null)
+			{
+				committedStatic = candidate.Data.staticConfig;
+			}
+		}
+
+		internal void CommitApplied(StagedConfig candidate)
+		{
+			if (candidate == null)
+			{
+				throw new ArgumentNullException(nameof(candidate));
+			}
+
+			lock (revisionLock)
+			{
+				Publish(candidate);
+
+				// A newer file revision may arrive while listener callbacks are running.
+				// Keep that revision pending instead of throwing after the candidate has
+				// already been applied to the live client.
+				modified = candidate.Revision != revision;
+			}
+		}
+
+		internal void LogApplied(StagedConfig candidate)
+		{
+			try
+			{
+				if (candidate.Data == null)
+				{
+					Log.Info("Dynamic configuration has been disabled.");
+				}
+				else
+				{
+					Log.Info("YAML config successfully loaded.");
+				}
+				LogConfigChanges(candidate.Initial);
+			}
+			catch
+			{
+				// Logging callbacks must not make an applied configuration appear
+				// unsuccessful or leave the live client partially published.
+			}
+		}
+
+		internal void LogInitialApplied()
+		{
+			StagedConfig candidate =
+				Interlocked.Exchange(ref pendingInitialLog, null);
+
+			if (candidate != null)
+			{
+				LogApplied(candidate);
+			}
+		}
+
+		internal bool IsCurrent(StagedConfig candidate)
+		{
+			return candidate != null &&
+				candidate.Revision == Volatile.Read(ref revision);
+		}
+
+		private IConfigurationData ResolveConfigurationData(out Version resolvedVersion)
 		{
 			Version version = new(configRoot.GetSection("version").Value);
 
-			if (!supportedVersions.TryGetValue(version, out IConfigurationData value))
+			if (!supportedVersions.TryGetValue(version, out Func<IConfigurationData> factory))
 			{
 				Log.Warn("YAML config must contain a valid version field.");
-				schemaVersion = DefaultVersion;
-				return supportedVersions[DefaultVersion]; // Default to the first supported version
+				resolvedVersion = DefaultVersion;
+				return supportedVersions[DefaultVersion](); // Default to the first supported version
 			}
 
-			schemaVersion = version;
-			return value;
+			resolvedVersion = version;
+			return factory();
 		}
 
 		private static void ValidateSchemaVersion(IConfiguration config, Version declaredVersion)
@@ -652,22 +901,19 @@ namespace Aerospike.Client
 
 			if (client.cluster != null)
 			{
-				lock (client.cluster.metricsLock)
+				if (client.cluster.MetricsPolicy != null)
 				{
-					if (client.cluster.MetricsPolicy != null)
-					{
-						metricsPolicy = client.cluster.MetricsPolicy;
-					}
-
-					IConfigProvider.LogBoolChange(dynamicMetrics.enable, client.cluster.MetricsEnabled,
-						dynamicMetricsName, "enabled");
-					IConfigProvider.LogIntChange(dynamicMetrics.latency_shift, metricsPolicy.LatencyShift,
-						dynamicMetricsName, "latency_shift");
-					IConfigProvider.LogIntChange(dynamicMetrics.latency_columns, metricsPolicy.LatencyColumns,
-						dynamicMetricsName, "latency_columns");
-					IConfigProvider.LogStringDictionaryChange(dynamicMetrics.labels, metricsPolicy.labels,
-						dynamicMetricsName, "labels");
+					metricsPolicy = client.cluster.MetricsPolicy;
 				}
+
+				IConfigProvider.LogBoolChange(dynamicMetrics.enable, client.cluster.MetricsEnabled,
+					dynamicMetricsName, "enabled");
+				IConfigProvider.LogIntChange(dynamicMetrics.latency_shift, metricsPolicy.LatencyShift,
+					dynamicMetricsName, "latency_shift");
+				IConfigProvider.LogIntChange(dynamicMetrics.latency_columns, metricsPolicy.LatencyColumns,
+					dynamicMetricsName, "latency_columns");
+				IConfigProvider.LogStringDictionaryChange(dynamicMetrics.labels, metricsPolicy.labels,
+					dynamicMetricsName, "labels");
 			}
 			else
 			{
