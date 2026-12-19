@@ -1,5 +1,5 @@
 /* 
- * Copyright 2012-2025 Aerospike, Inc.
+ * Copyright 2012-2026 Aerospike, Inc.
  *
  * Portions may be licensed to Aerospike, Inc. under one or more contributor
  * license agreements.
@@ -582,7 +582,7 @@ namespace Aerospike.Client
 			// Read header.
 			try
 			{
-				conn.ReadFully(dataBuffer, 8, Command.STATE_READ_HEADER);
+				conn.ReadFully(dataBuffer, 8, Command.STATE_READ_HEADER, deadline);
 			}
 			catch (Connection.ReadTimeout timeout)
 			{
@@ -602,7 +602,7 @@ namespace Aerospike.Client
 			SizeBuffer(receiveSize);
 			try
 			{
-				conn.ReadFully(dataBuffer, receiveSize, Command.STATE_READ_DETAIL);
+				conn.ReadFully(dataBuffer, receiveSize, Command.STATE_READ_DETAIL, deadline);
 			}
 			catch (Connection.ReadTimeout timeout)
 			{
