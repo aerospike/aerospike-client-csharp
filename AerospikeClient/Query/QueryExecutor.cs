@@ -18,7 +18,7 @@ using System.Runtime.ExceptionServices;
 
 namespace Aerospike.Client
 {
-	public abstract class QueryExecutor : IQueryExecutor
+	public abstract class QueryExecutor : IQueryExecutor, IQueryMetrics
 	{
 		protected internal readonly Cluster cluster;
 		protected internal readonly QueryPolicy policy;
@@ -28,6 +28,8 @@ namespace Aerospike.Client
 		private readonly QueryThread[] threads;
 		protected internal readonly CancellationTokenSource cancel;
 		protected volatile Exception exception;
+		private readonly MetricsCall queryMetrics;
+		private readonly MetricsCall metricsCall;
 		private readonly int maxConcurrentNodes;
 		private int completedCount;
 		private int done;
@@ -41,10 +43,15 @@ namespace Aerospike.Client
 			this.nodes = nodes;
 			this.threads = new QueryThread[nodes.Length];
 			this.cancel = new CancellationTokenSource();
+			this.metricsCall = cluster.CaptureMetricsCall();
+			this.metricsCall?.DeferCompletionToIterator();
+			this.queryMetrics = cluster.BeginQueryMetrics(metricsCall);
 
 			// Initialize maximum number of nodes to query in parallel.
 			this.maxConcurrentNodes = (policy.maxConcurrentNodes == 0 || policy.maxConcurrentNodes >= threads.Length) ? threads.Length : policy.maxConcurrentNodes;
 			cluster.AddCommandCount();
+			cluster.AddMetricsCommandCount();
+			cluster.RecordApiUsage(ApiExecutionMode.Blocking);
 		}
 
 		protected internal void InitializeThreads()
@@ -57,6 +64,7 @@ namespace Aerospike.Client
 			for (int i = 0; i < nodes.Length; i++)
 			{
 				MultiCommand command = CreateCommand(nodes[i], clusterKey, first);
+				command.SetMetricsCall(metricsCall);
 				threads[i] = new QueryThread(this, command);
 				first = false;
 			}
@@ -103,6 +111,10 @@ namespace Aerospike.Client
 			if (Interlocked.Exchange(ref done, 1) == 0)
 			{
 				exception = cause;
+				if (cause is not AerospikeException.QueryTerminated)
+				{
+					metricsCall?.CompleteFailure();
+				}
 
 				foreach (QueryThread thread in threads)
 				{
@@ -130,6 +142,26 @@ namespace Aerospike.Client
 				// Preserve the existing public behavior for unexpected client errors.
 				throw new AerospikeException("Query Failed: " + exception.Message, exception);
 			}
+		}
+
+		void IQueryMetrics.RecordQueued(int delta)
+		{
+			queryMetrics?.AddQueryRecordsQueued(delta);
+		}
+
+		void IQueryMetrics.RecordAbandoned()
+		{
+			metricsCall?.CompleteAbandoned();
+		}
+
+		void IQueryMetrics.CompleteSuccess()
+		{
+			metricsCall?.CompleteSuccess();
+		}
+
+		void IQueryMetrics.CompleteFailure()
+		{
+			metricsCall?.CompleteFailure();
 		}
 
 		private sealed class QueryThread

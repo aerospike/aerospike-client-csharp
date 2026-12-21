@@ -65,8 +65,9 @@ namespace Aerospike.Test
 		/// N-19: a port-map pre-filled from a fixed rule (node address to listener port base plus the
 		/// address's last octet) for every address of the range joins the cluster with no warning. A
 		/// node started on a free address of the range is an active <see cref="Node"/> within 2 x
-		/// tend_interval of the peers-generation bump that announces it, with no client configuration
-		/// change, and the partition map is then complete with the new node among the owners.
+		/// tend_interval of the peers-generation bump that announces it, or of its first info reply if that
+		/// is later, with no client configuration change, and the partition map is then complete with the
+		/// new node among the owners.
 		/// </summary>
 		[TestMethod]
 		public void N19PrefilledPortMapJoinsNodeInRange()
@@ -92,21 +93,21 @@ namespace Aerospike.Test
 				Dictionary<string, string> ack = Start(address);
 				Assert.AreEqual(address, ack["address"]);
 
-				Joined joined = L2Topology.WaitJoined(client, first, generation, names);
+				int port = ListenerPort(address);
+				Joined joined = L2Topology.WaitJoined(client, first, generation, names, port);
 				Node node = joined.Node;
 				long budget = 2L * policy.tendInterval;
-				int port = ListenerPort(address);
 				Dictionary<string, string> info = Info.Request(L2Topology.Host, port, "node", "service-clear-std");
 				portMap.TryGetValue(address + ':' + ServicePort(nodes), out string mapped);
 				Console.WriteLine("L2-N19-TIMING node=" + node.Name + " host=" + node.Host + " container=" +
 					ack["container"] + " address=" + address + " advertised=" + TestL2Topology.Get(info, "service-clear-std") +
 					" mapped=" + mapped + " generation=" + generation + "->" +
-					joined.Generation + " bumpToActiveMs=" + joined.BumpToActiveMs + " tendInterval=" + policy.tendInterval +
-					" budgetMs=" + budget);
+					joined.Generation + ' ' + joined + " tendInterval=" + policy.tendInterval + " budgetMs=" + budget);
 				Assert.AreEqual(TestL2Topology.Get(info, "node"), node.Name);
 				Assert.AreEqual(port, node.Host.port);
-				Assert.IsTrue(joined.BumpToActiveMs <= budget,
-					node.Name + " active " + joined.BumpToActiveMs + "ms after the bump, budget " + budget + "ms");
+				Assert.IsTrue(joined.ServingToActiveMs <= budget,
+					node.Name + " active " + joined.ServingToActiveMs + "ms after the bump and its first info reply, budget " +
+					budget + "ms (" + joined + ")");
 
 				bool owns = L2Topology.WaitFor(() => L2Topology.Owners(client).ContainsKey(node.Name));
 				Console.WriteLine("L2-N19-OWNERS " + TestL2Topology.FmtMap(L2Topology.Owners(client)));

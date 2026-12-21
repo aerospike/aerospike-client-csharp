@@ -692,6 +692,107 @@ namespace Aerospike.Test
 			Assert.AreEqual(1, translators[0].closeCount, "address translator Close calls");
 		}
 
+		[TestMethod]
+		public void ReloadReusesRegisteredPlugins()
+		{
+			AssertReloadReusesRegisteredPlugins(register =>
+			{
+				ClientPolicy policy = OfflinePolicy();
+				register(policy);
+				return new AerospikeClient(policy, new Host("127.0.0.1", 1));
+			});
+		}
+
+		[TestMethod]
+		public void ReloadReusesRegisteredPluginsAsync()
+		{
+			AssertReloadReusesRegisteredPlugins(register =>
+			{
+				AsyncClientPolicy policy = new AsyncClientPolicy
+				{
+					failIfNotConnected = false,
+					timeout = 100
+				};
+				register(policy);
+				return new AsyncClient(policy, new Host("127.0.0.1", 1));
+			});
+		}
+
+		/// <summary>
+		/// A reload must not run a registered factory again and must not re-validate the static
+		/// discovery block: an invalid static edit must not block a dynamic change.
+		/// </summary>
+		private static void AssertReloadReusesRegisteredPlugins(Func<Action<ClientPolicy>, AerospikeClient> create)
+		{
+			List<ClosingSeedProvider> providers = new List<ClosingSeedProvider>();
+			List<ClosingTranslator> translators = new List<ClosingTranslator>();
+
+			static string Yaml(string discoveryProvider, int maxRetries) => $"""
+				version: 1.2.0
+				static:
+				  client:
+				    discovery:
+				      provider: {discoveryProvider}
+				    translation:
+				      provider: counted-translator
+				dynamic:
+				  read:
+				    max_retries: {maxRetries}
+				""";
+
+			string path = Path.Combine(Path.GetTempPath(), $"as-discovery-{Guid.NewGuid():N}.yaml");
+			File.WriteAllText(path, Yaml("counted-provider", 7));
+			Environment.SetEnvironmentVariable("AEROSPIKE_CLIENT_CONFIG_URL", new Uri(path).AbsoluteUri);
+
+			AerospikeClient client = create(policy =>
+			{
+				policy.RegisterSeedCandidateProvider("counted-provider", _ =>
+				{
+					ClosingSeedProvider provider = new ClosingSeedProvider();
+					providers.Add(provider);
+					return provider;
+				});
+				policy.RegisterAddressTranslator("counted-translator", _ =>
+				{
+					ClosingTranslator translator = new ClosingTranslator();
+					translators.Add(translator);
+					return translator;
+				});
+			});
+
+			try
+			{
+				Assert.AreEqual(7, ConfigTestHelpers.GetMergedReadPolicy(client).maxRetries);
+				ISeedCandidateProvider clusterProvider = client.cluster.seedCandidateProvider;
+				IAddressTranslator clusterTranslator = client.cluster.addressTranslator;
+
+				// Dynamic edit only.
+				File.WriteAllText(path, Yaml("counted-provider", 8));
+				ConfigTestHelpers.TriggerConfigReload(client);
+				Assert.AreEqual(8, ConfigTestHelpers.GetMergedReadPolicy(client).maxRetries);
+				Assert.AreEqual(1, providers.Count, "seed candidate provider factory calls after reload");
+				Assert.AreEqual(1, translators.Count, "address translator factory calls after reload");
+				Assert.AreSame(clusterProvider, client.cluster.seedCandidateProvider);
+				Assert.AreSame(clusterTranslator, client.cluster.addressTranslator);
+
+				// Invalid static discovery edit plus a dynamic change: the dynamic change applies.
+				File.WriteAllText(path, Yaml("dns", 9));
+				ConfigTestHelpers.TriggerConfigReload(client);
+				Assert.AreEqual(9, ConfigTestHelpers.GetMergedReadPolicy(client).maxRetries);
+				Assert.AreEqual(1, providers.Count, "seed candidate provider factory calls after invalid static edit");
+				Assert.AreSame(clusterProvider, client.cluster.seedCandidateProvider);
+				Assert.AreEqual(0, providers[0].closeCount, "seed candidate provider closed by reload");
+				Assert.AreEqual(0, translators[0].closeCount, "address translator closed by reload");
+			}
+			finally
+			{
+				Close(client, path);
+			}
+
+			Assert.AreEqual(1, providers[0].closeCount, "seed candidate provider Close calls");
+			Assert.AreEqual(1, translators[0].closeCount, "address translator Close calls");
+		}
+
 		private sealed class ClosingSeedProvider : ISeedCandidateProvider
 		{
 			public int closeCount;

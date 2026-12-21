@@ -119,6 +119,12 @@ namespace Aerospike.Client
 		// the row has none. Only Top-K rows ranked by the server carry it. Reset by ParseKey.
 		protected long lastUpdateTime;
 
+		/// <summary>
+		/// The row bytes of the current attempt, if it is sampled and its batch spans several
+		/// namespaces. Null otherwise.
+		/// </summary>
+		private protected virtual BatchRowBytes RowBytes => null;
+
 		public Command(int socketTimeout, int totalTimeout, int maxRetries)
 		{
 			this.maxRetries = maxRetries;
@@ -936,8 +942,11 @@ namespace Aerospike.Client
 			dataBuffer[dataOffset++] = (policy.allowInline) ? (byte)1 : (byte)0;
 			prev = null;
 
+			BatchRowBytes rows = RowBytes;
+
 			for (int i = 0; i < max; i++)
 			{
+				int rowStart = dataOffset;
 				int index = offsets[i];
 				ByteUtil.IntToBytes((uint)index, dataBuffer, dataOffset);
 				dataOffset += 4;
@@ -989,6 +998,8 @@ namespace Aerospike.Client
 					}
 					prev = record;
 				}
+
+				rows?.AddOut(key.ns, dataOffset - rowStart);
 			}
 
 			// Write real field size.
@@ -1078,8 +1089,11 @@ namespace Aerospike.Client
 			dataBuffer[dataOffset++] = (policy.allowInline) ? (byte)1 : (byte)0;
 			prev = null;
 
+			BatchRowBytes rows = RowBytes;
+
 			for (int i = 0; i < max; i++)
 			{
+				int rowStart = dataOffset;
 				int index = offsets[i];
 				ByteUtil.IntToBytes((uint)index, dataBuffer, dataOffset);
 				dataOffset += 4;
@@ -1123,6 +1137,8 @@ namespace Aerospike.Client
 					}
 					prev = key;
 				}
+
+				rows?.AddOut(key.ns, dataOffset - rowStart);
 			}
 
 			// Write real field size.
@@ -1223,8 +1239,11 @@ namespace Aerospike.Client
 			prev = null;
 			verPrev = null;
 
+			BatchRowBytes rows = RowBytes;
+
 			for (int i = 0; i < max; i++)
 			{
+				int rowStart = dataOffset;
 				int offset = batch.offsets[i];
 				BatchRecord record = (BatchRecord)records[offset];
 				long? ver = versions?[i];
@@ -1344,6 +1363,8 @@ namespace Aerospike.Client
 					prev = record;
 					verPrev = ver;
 				}
+
+				rows?.AddOut(key.ns, dataOffset - rowStart);
 			}
 
 			// Write real field size.
@@ -1468,8 +1489,11 @@ namespace Aerospike.Client
 			keyPrev = null;
 			verPrev = null;
 
+			BatchRowBytes rows = RowBytes;
+
 			for (int i = 0; i < max; i++)
 			{
+				int rowStart = dataOffset;
 				int offset = batch.offsets[i];
 				Key key = keys[offset];
 				long? ver = versions?[i];
@@ -1508,6 +1532,8 @@ namespace Aerospike.Client
 					keyPrev = key;
 					verPrev = ver;
 				}
+
+				rows?.AddOut(key.ns, dataOffset - rowStart);
 			}
 
 			// Write real field size.
@@ -1606,8 +1632,11 @@ namespace Aerospike.Client
 			keyPrev = null;
 			verPrev = null;
 
+			BatchRowBytes rows = RowBytes;
+
 			for (int i = 0; i < max; i++)
 			{
+				int rowStart = dataOffset;
 				int offset = batch.offsets[i];
 				Key key = keys[offset];
 				long? ver = versions?[i];
@@ -1634,6 +1663,8 @@ namespace Aerospike.Client
 					keyPrev = key;
 					verPrev = ver;
 				}
+
+				rows?.AddOut(key.ns, dataOffset - rowStart);
 			}
 
 			// Write real field size.

@@ -39,7 +39,7 @@ namespace Aerospike.Client
 		/// Create TLS socket.
 		/// </summary>
 		public TlsConnection(Cluster cluster, string tlsName, IPEndPoint address, int timeoutMillis, Pool<Connection> pool)
-			: this(cluster, tlsName, address, timeoutMillis, null, pool)
+			: this(cluster, tlsName, address, timeoutMillis, null, pool, null, false)
 		{
 		}
 
@@ -47,25 +47,78 @@ namespace Aerospike.Client
 		/// Create TLS socket.
 		/// </summary>
 		public TlsConnection(Cluster cluster, string tlsName, IPEndPoint address, int timeoutMillis, Node node, Pool<Connection> pool)
+			: this(cluster, tlsName, address, timeoutMillis, node, pool, null, false)
+		{
+		}
+
+		internal TlsConnection(
+			Cluster cluster,
+			string tlsName,
+			IPEndPoint address,
+			int timeoutMillis,
+			Node node,
+			Pool<Connection> pool,
+			ConnectionOpen metrics)
+			: this(cluster, tlsName, address, timeoutMillis, node, pool, metrics, true)
+		{
+		}
+
+		private TlsConnection(
+			Cluster cluster,
+			string tlsName,
+			IPEndPoint address,
+			int timeoutMillis,
+			Node node,
+			Pool<Connection> pool,
+			ConnectionOpen metrics,
+			bool capturedMetrics)
 			: base(address, timeoutMillis, pool)
 		{
 			this.cluster = cluster;
 			this.tlsName = tlsName;
-			sslStream = Authenticate(cluster, tlsName, node);
+			sslStream = Authenticate(cluster, tlsName, node, metrics, capturedMetrics);
 		}
 
 		/// <summary>
 		/// Wrap an already-connected socket and complete the TLS handshake on it (FR-49).
 		/// </summary>
 		internal TlsConnection(Cluster cluster, string tlsName, Socket connected, int timeoutMillis, Pool<Connection> pool)
+			: this(cluster, tlsName, connected, timeoutMillis, pool, null, false)
+		{
+		}
+
+		internal TlsConnection(
+			Cluster cluster,
+			string tlsName,
+			Socket connected,
+			int timeoutMillis,
+			Pool<Connection> pool,
+			ConnectionOpen metrics)
+			: this(cluster, tlsName, connected, timeoutMillis, pool, metrics, true)
+		{
+		}
+
+		private TlsConnection(
+			Cluster cluster,
+			string tlsName,
+			Socket connected,
+			int timeoutMillis,
+			Pool<Connection> pool,
+			ConnectionOpen metrics,
+			bool capturedMetrics)
 			: base(connected, timeoutMillis, pool)
 		{
 			this.cluster = cluster;
 			this.tlsName = tlsName;
-			sslStream = Authenticate(cluster, tlsName, null);
+			sslStream = Authenticate(cluster, tlsName, null, metrics, capturedMetrics);
 		}
 
-		private SslStream Authenticate(Cluster cluster, string tlsName, Node node)
+		private SslStream Authenticate(
+			Cluster cluster,
+			string tlsName,
+			Node node,
+			ConnectionOpen metrics,
+			bool capturedMetrics)
 		{
 			try
 			{
@@ -75,6 +128,17 @@ namespace Aerospike.Client
 			}
 			catch (Exception)
 			{
+				if (capturedMetrics)
+				{
+					metrics?.FailPhase(ConnectionFailurePhase.Tls);
+				}
+				else
+				{
+					cluster.RecordConnectionFailure(
+						node,
+						ConnectionFailurePhase.Tls,
+						false);
+				}
 				Close();
 
 				if (node != null)

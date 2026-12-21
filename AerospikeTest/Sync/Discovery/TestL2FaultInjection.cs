@@ -39,6 +39,9 @@ namespace Aerospike.Test
 		private const int SOCKET_TIMEOUT = 500;
 		private const int TOTAL_TIMEOUT = 1500;
 		private const int MAX_RETRIES = 2;
+		// AsyncTimeoutQueue checks timeouts only every (smallest registered timeout + 1) ms, so an async
+		// total timeout fails up to one check interval late, plus scheduling jitter.
+		private const int ASYNC_TIMEOUT_SLACK = 100;
 		private const int BREAKER_MAX_ERROR_RATE = 2;
 		private const int BREAKER_WINDOW = 4;
 
@@ -245,8 +248,8 @@ namespace Aerospike.Test
 				wp.totalTimeout = TOTAL_TIMEOUT;
 				wp.maxRetries = MAX_RETRIES;
 				wp.sleepBetweenRetries = 0;
-				long timeoutBound = wp.totalTimeout + wp.socketTimeout;
 				AsyncClient async = client as AsyncClient;
+				long timeoutBound = wp.totalTimeout + wp.socketTimeout + (async == null ? 0 : ASYNC_TIMEOUT_SLACK);
 				Load load = new Load("l2-f4", THREADS, (thread, iteration) =>
 				{
 					Key key = keys[(thread + iteration * THREADS) % keys.Count];

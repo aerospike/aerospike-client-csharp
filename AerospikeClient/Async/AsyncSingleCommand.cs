@@ -24,6 +24,15 @@ namespace Aerospike.Client
 		{
 		}
 
+		private protected AsyncSingleCommand(
+			AsyncCluster cluster,
+			Policy policy,
+			string ns,
+			CommandOrigin origin)
+			: base(cluster, policy, ns, origin)
+		{
+		}
+
 		public AsyncSingleCommand(AsyncSingleCommand other)
 			: base(other)
 		{

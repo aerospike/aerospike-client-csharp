@@ -142,6 +142,15 @@ namespace Aerospike.Client
 
 		public AsyncClientPolicy(AsyncClientPolicy other, IConfigProvider configProvider) : base(other, configProvider)
 		{
+			// The base copy does not know the async-only fields. Without this copy, a merge
+			// with a configuration file would reset them to their defaults.
+			this.asyncMaxCommandAction = other.asyncMaxCommandAction;
+			this.asyncMaxCommands = other.asyncMaxCommands;
+			this.asyncMaxCommandsInQueue = other.asyncMaxCommandsInQueue;
+			this.asyncMinConnsPerNode = other.asyncMinConnsPerNode;
+			this.asyncMaxConnsPerNode = other.asyncMaxConnsPerNode;
+			this.asyncBufferSize = other.asyncBufferSize;
+
 			if (configProvider == null)
 			{
 				return;

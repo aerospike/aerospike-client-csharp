@@ -60,7 +60,11 @@ namespace Aerospike.Client
 		private byte[] sessionToken;
 		private DateTime? sessionExpiration;
 		internal volatile Dictionary<string, int> racks;
+		// The metrics of this node name, once the node is admitted. Before that, the node writes
+		// to a private object that admission merges into the metrics of the name.
 		private volatile NodeMetrics metrics;
+		private NodeMetrics privateMetrics;
+		private int metricsRetired;
 		protected bool metricsEnabled;
 		private readonly Pool<Connection>[] connectionPools;
 		protected uint connectionIter;
@@ -68,9 +72,12 @@ namespace Aerospike.Client
 		protected internal int connsClosed;
 		private volatile int errorRateCount;
 		private volatile int nodeMaxErrorRate;
-		private Counter errorCounter;
-		private Counter timeoutCounter;
-		private Counter keyBusyCounter;
+
+		// Always-on counters. They do not depend on the metrics state, the sampler or the command origin.
+		// Close and Dispose leave them readable, because the departure capture reads them after Close().
+		private readonly Counter errorCounter = new();
+		private readonly Counter timeoutCounter = new();
+		private readonly Counter keyBusyCounter = new();
 		protected internal int peersGeneration = -1;
 		protected internal int partitionGeneration = -1;
 		protected internal int rebalanceGeneration = -1;
@@ -111,18 +118,12 @@ namespace Aerospike.Client
 			this.features = nv.features;
 			this.rebalanceChanged = cluster.rackAware;
 			this.racks = cluster.rackAware ? new Dictionary<string, int>() : null;
-			this.errorCounter = new Counter();
 			this.errorRateCount = 0;
 			this.nodeMaxErrorRate = cluster.maxErrorRate;
-			this.timeoutCounter = new Counter();
-			this.keyBusyCounter = new Counter();
 			this.serverVersion = nv.serverVersion;
-
-			this.metricsEnabled = cluster.MetricsEnabled;
-			if (cluster.MetricsEnabled)
-			{
-				this.metrics = new NodeMetrics(cluster.MetricsPolicy);
-			}
+			this.privateMetrics = cluster.CreatePrivateMetrics();
+			this.metricsEnabled = privateMetrics != null;
+			nv.connectionMetrics?.Succeed(this);
 
 			connectionPools = new Pool<Connection>[cluster.connPoolsPerNode];
 			int min = cluster.minConnsPerNode / cluster.connPoolsPerNode;
@@ -172,35 +173,69 @@ namespace Aerospike.Client
 			{
 				if (tendConnection.IsClosed())
 				{
-					tendConnection = CreateConnection(cluster.connectionTimeout, null);
+					ConnectionOpen connectionMetrics =
+						cluster.StartConnectionMetrics(this);
+					bool authenticating = false;
 
-					if (cluster.authEnabled)
+					try
 					{
-						if (ShouldLogin())
-						{
-							Login();
-						}
-						else
-						{
-							byte[] token = sessionToken;
+						tendConnection = CreateConnection(
+							cluster.connectionTimeout,
+							null,
+							connectionMetrics);
 
-							if (token != null)
+						if (cluster.authEnabled)
+						{
+							authenticating = true;
+
+							if (ShouldLogin())
 							{
-								if (!AdminCommand.Authenticate(cluster, tendConnection, token))
+								Login();
+							}
+							else
+							{
+								byte[] token = sessionToken;
+
+								if (token != null)
 								{
-									// Authentication failed. Session token probably expired.
-									// Login again to get new session token.
-									Login();
+									if (!AdminCommand.Authenticate(cluster, tendConnection, token))
+									{
+										// Authentication failed. Session token probably expired.
+										// Login again to get new session token.
+										connectionMetrics?.FailPhase(
+											ConnectionFailurePhase.Auth);
+										Login();
+									}
 								}
 							}
+							authenticating = false;
 						}
+						connectionMetrics?.Succeed(this);
+					}
+					catch
+					{
+						connectionMetrics?.Fail(authenticating
+							? ConnectionFailurePhase.Auth
+							: ConnectionFailurePhase.Open);
+						throw;
 					}
 				}
 				else
 				{
 					if (cluster.authEnabled && ShouldLogin())
 					{
-						Login();
+						try
+						{
+							Login();
+						}
+						catch
+						{
+							cluster.RecordConnectionFailure(
+								this,
+								ConnectionFailurePhase.Auth,
+								false);
+							throw;
+						}
 					}
 				}
 
@@ -339,7 +374,18 @@ namespace Aerospike.Client
 				// Login when user authentication is enabled.
 				if (cluster.authEnabled)
 				{
-					Login();
+					try
+					{
+						Login();
+					}
+					catch
+					{
+						cluster.RecordConnectionFailure(
+							this,
+							ConnectionFailurePhase.Auth,
+							false);
+						throw;
+					}
 				}
 
 				// Balance connections.
@@ -1079,6 +1125,7 @@ namespace Aerospike.Client
 			{
 				IncrErrorRate();
 				Interlocked.Increment(ref connsClosed);
+				cluster.MetricsStore?.AddConnectionClosed(this);
 				tendConnection.Close();
 			}
 
@@ -1122,17 +1169,20 @@ namespace Aerospike.Client
 
 		private Connection CreateConnection(Pool<Connection> pool)
 		{
+			ConnectionOpen connectionMetrics =
+				cluster.StartConnectionMetrics(this);
 			pool.IncrTotal();
 
 			Connection conn;
 
 			try
 			{
-				conn = CreateConnection(cluster.connectionTimeout, pool);
+				conn = CreateConnection(cluster.connectionTimeout, pool, connectionMetrics);
 			}
 			catch (Exception)
 			{
 				pool.DecrTotal();
+				connectionMetrics?.Fail(ConnectionFailurePhase.Open);
 				throw;
 			}
 
@@ -1151,10 +1201,12 @@ namespace Aerospike.Client
 				catch (Exception)
 				{
 					// Socket not authenticated.  Do not put back into pool.
+					connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 					CloseConnectionOnError(conn);
 					throw;
 				}
 			}
+			connectionMetrics?.Succeed(this);
 			return conn;
 		}
 
@@ -1269,6 +1321,7 @@ namespace Aerospike.Client
 					pool = connectionPools[queueIndex];
 				}
 			}
+			cluster.MetricsStore?.AddPoolExhausted(this);
 			throw new AerospikeException.Connection(ResultCode.NO_MORE_CONNECTIONS,
 				"Node " + this + " max connections " + cluster.maxConnsPerNode + " would be exceeded.");
 		}
@@ -1297,13 +1350,29 @@ namespace Aerospike.Client
 				pool.DecrTotal();
 			}
 
+			cluster.MetricsStore?.AddPoolExhausted(this);
 			throw new AerospikeException.Connection(ResultCode.NO_MORE_CONNECTIONS,
 				"Node " + this + " max connections " + cluster.maxConnsPerNode + " would be exceeded.");
 		}
 
-		private Connection CreateAuthenticatedConnection(int timeoutMillis, int timeoutDelay, Pool<Connection> pool)
+		private Connection CreateAuthenticatedConnection(
+			int timeoutMillis,
+			int timeoutDelay,
+			Pool<Connection> pool)
 		{
-			Connection conn = CreateConnection(timeoutMillis, pool);
+			ConnectionOpen connectionMetrics =
+				cluster.StartConnectionMetrics(this);
+			Connection conn;
+
+			try
+			{
+				conn = CreateConnection(timeoutMillis, pool, connectionMetrics);
+			}
+			catch (Exception)
+			{
+				connectionMetrics?.Fail(ConnectionFailurePhase.Open);
+				throw;
+			}
 
 			if (cluster.authEnabled)
 			{
@@ -1323,17 +1392,31 @@ namespace Aerospike.Client
 					{
 						if (timeoutDelay > 0)
 						{
-							cluster.RecoverConnection(new ConnectionRecover(conn, this, timeoutDelay, crt, true));
+							// The connection State is always STATE_READ_AUTH_HEADER here which does not reference
+							// isSingle, so just pass in true for isSingle in ConnectionRecover.
+							ConnectionRecover recover =
+								new(
+									conn,
+									this,
+									timeoutDelay,
+									crt,
+									true,
+									connectionMetrics,
+									ConnectionFailurePhase.Auth);
+							cluster.RecoverConnection(recover);
 							conn = null;
 						}
 						else
 						{
+							connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
+							cluster.MetricsStore?.AddImmediateTimeout();
 							CloseConnection(conn);
 						}
 						throw;
 					}
 					catch (SocketException se)
 					{
+						connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 						CloseConnection(conn);
 						if (se.SocketErrorCode == SocketError.TimedOut)
 						{
@@ -1343,6 +1426,8 @@ namespace Aerospike.Client
 					}
 					catch (Exception)
 					{
+						// Socket not authenticated.  Do not put back into pool.
+						connectionMetrics?.Fail(ConnectionFailurePhase.Auth);
 						CloseConnectionOnError(conn);
 						throw;
 					}
@@ -1351,30 +1436,43 @@ namespace Aerospike.Client
 
 			conn.pooled = false;
 			conn.received = false;
+			connectionMetrics?.Succeed(this);
 			return conn;
 		}
 
-		private Connection CreateConnection(int timeout, Pool<Connection> pool)
+		private Connection CreateConnection(
+			int timeout,
+			Pool<Connection> pool,
+			ConnectionOpen connectionMetrics)
 		{
 			try
 			{
 				Connection conn;
-				NodeMetrics nodeMetrics = metrics;
-
-				if (cluster.MetricsEnabled && nodeMetrics != null)
+				if (cluster.MetricsOperationalEnabled && GetMetrics() != null)
 				{
-					ValueStopwatch metricsWatch = ValueStopwatch.StartNew();
-
 					conn = cluster.UseTls() ?
-					new TlsConnection(cluster, host.tlsName, address, timeout, this, pool) :
+					new TlsConnection(
+						cluster,
+						host.tlsName,
+						address,
+						timeout,
+						this,
+						pool,
+						connectionMetrics) :
 					new Connection(address, timeout, this, pool);
 
-					nodeMetrics.AddLatency(null, LatencyType.CONN, metricsWatch.Elapsed.TotalMilliseconds);
 				}
 				else
 				{
 					conn = cluster.UseTls() ?
-					new TlsConnection(cluster, host.tlsName, address, timeout, pool) :
+					new TlsConnection(
+						cluster,
+						host.tlsName,
+						address,
+						timeout,
+						null,
+						pool,
+						connectionMetrics) :
 					new Connection(address, timeout, pool);
 				}
 
@@ -1394,14 +1492,18 @@ namespace Aerospike.Client
 		/// <param name="conn">socket connection</param>
 		public void PutConnection(Connection conn)
 		{
-			if (active)
+			PutConnectionInternal(conn);
+		}
+
+		internal bool PutConnectionInternal(Connection conn)
+		{
+			if (active && conn.pool.Enqueue(conn))
 			{
-				conn.pool.Enqueue(conn);
+				return true;
 			}
-			else
-			{
-				CloseConnection(conn);
-			}
+
+			CloseConnection(conn);
+			return false;
 		}
 
 		/// <summary>
@@ -1417,6 +1519,7 @@ namespace Aerospike.Client
 
 			conn.pool.DecrTotal();
 			Interlocked.Increment(ref connsClosed);
+			RecordConnectionClosed();
 			conn.Close();
 			return true;
 		}
@@ -1437,7 +1540,14 @@ namespace Aerospike.Client
 		{
 			conn.pool.DecrTotal();
 			Interlocked.Increment(ref connsClosed);
+
+			RecordConnectionClosed();
 			conn.Close();
+		}
+
+		private protected void RecordConnectionClosed()
+		{
+			cluster.MetricsStore?.AddConnectionClosed(this);
 		}
 
 		public virtual void BalanceConnections()
@@ -1503,24 +1613,66 @@ namespace Aerospike.Client
 			return new ConnectionStats(inPool, inUse, connsOpened, connsClosed);
 		}
 
+		/// <summary>
+		/// Attach metrics to this node. The metrics of the node name come from the current
+		/// session, or from a new object when no session exists.
+		/// </summary>
 		public void EnableMetrics(MetricsPolicy policy)
 		{
-			metrics?.Dispose();
-			metrics = new NodeMetrics(policy);
-			this.metricsEnabled = true;
+			MetricsStore store = cluster.MetricsStore;
+			BindMetrics(store != null && !store.Frozen
+				? store.GetOrAddNode(name)
+				: new NodeMetrics(policy));
+		}
+
+		internal void ReshapeMetrics(MetricsPolicy policy)
+		{
+			GetMetrics()?.Reshape(policy);
 		}
 
 		public NodeMetrics GetMetrics()
 		{
-			return metrics;
+			return metrics ?? Volatile.Read(ref privateMetrics);
 		}
 
 		public void DisableMetrics()
 		{
-			this.metricsEnabled = false;
-			metrics?.Dispose();
-			metrics = null;
+			Interlocked.Exchange(ref privateMetrics, null);
+			BindMetrics(null);
 		}
+
+		internal void BindMetrics(NodeMetrics bound)
+		{
+			metrics = bound;
+			metricsEnabled = bound != null || Volatile.Read(ref privateMetrics) != null;
+		}
+
+		/// <summary>
+		/// Move the private metrics out of the node. Admission and <c>Close()</c> both call
+		/// this, and only one of them gets the object.
+		/// </summary>
+		internal NodeMetrics TakePrivateMetrics()
+		{
+			return Interlocked.Exchange(ref privateMetrics, null);
+		}
+
+		/// <summary>
+		/// True the first time it is called. A removed node is not listed as a live node again.
+		/// </summary>
+		internal bool TryMarkMetricsRetired()
+		{
+			return Interlocked.CompareExchange(ref metricsRetired, 1, 0) == 0;
+		}
+
+		/// <summary>
+		/// Admission to a new metrics session clears the mark of an earlier session.
+		/// </summary>
+		internal void ClearMetricsRetired()
+		{
+			Volatile.Write(ref metricsRetired, 0);
+		}
+
+		internal bool MetricsRetired => Volatile.Read(ref metricsRetired) != 0;
 
 		/// <summary>
 		/// Add elapsed time in milliseconds to latency buckets corresponding to latency type.
@@ -1530,7 +1682,7 @@ namespace Aerospike.Client
 		/// <param name="elapsedMs">elapsed time in milliseconds</param>
 		public void AddLatency(string ns, LatencyType type, double elapsedMs)
 		{
-			metrics?.AddLatency(ns, type, elapsedMs);
+			GetMetrics()?.AddLatency(ns, type, elapsedMs);
 		}
 
 		public void IncrErrorRate()
@@ -1562,6 +1714,11 @@ namespace Aerospike.Client
 			return cluster.maxErrorRate <= 0 || errorRateCount <= cluster.maxErrorRate;
 		}
 
+		internal int GetErrorRate()
+		{
+			return errorRateCount;
+		}
+
 		public void ValidateErrorCount()
 		{
 			if (!ErrorRateWithinLimit())
@@ -1577,7 +1734,7 @@ namespace Aerospike.Client
 
 		public void AddError(string ns)
 		{
-			errorCounter?.Increment(ns);
+			errorCounter.Increment(ns);
 		}
 
 		/// <summary>
@@ -1586,7 +1743,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddTimeout(string ns)
 		{
-			timeoutCounter?.Increment(ns);
+			timeoutCounter.Increment(ns);
 		}
 
 		/// <summary>
@@ -1594,7 +1751,27 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddKeyBusy(string ns)
 		{
-			keyBusyCounter?.Increment(ns);
+			keyBusyCounter.Increment(ns);
+		}
+
+		/// <summary>
+		/// Return the always-on error, timeout and key busy counts of every namespace that has one.
+		/// </summary>
+		internal IReadOnlyDictionary<string, MetricsNamespaceFile> GetFileNamespaces()
+		{
+			HashSet<string> names = new(errorCounter.GetNamespaces(), StringComparer.Ordinal);
+			names.UnionWith(timeoutCounter.GetNamespaces());
+			names.UnionWith(keyBusyCounter.GetNamespaces());
+			Dictionary<string, MetricsNamespaceFile> counts = new(StringComparer.Ordinal);
+
+			foreach (string ns in names)
+			{
+				counts[ns] = new MetricsNamespaceFile(
+					errorCounter.GetCountByNS(ns),
+					timeoutCounter.GetCountByNS(ns),
+					keyBusyCounter.GetCountByNS(ns));
+			}
+			return counts;
 		}
 
 		/// <summary>
@@ -1602,7 +1779,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddBytesOut(string ns, long count)
 		{
-			metrics?.BytesOutCounter?.Increment(ns, count);
+			GetMetrics()?.AddBytesOut(ns, count);
 		}
 
 		/// <summary>
@@ -1610,7 +1787,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public void AddBytesIn(string ns, long count)
 		{
-			metrics?.BytesInCounter?.Increment(ns, count);
+			GetMetrics()?.AddBytesIn(ns, count);
 		}
 
 		/// <summary>
@@ -1618,7 +1795,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetErrorCount()
 		{
-			return errorCounter == null ? 0 : errorCounter.GetTotal();
+			return errorCounter.GetTotal();
 		}
 
 		/// <summary>
@@ -1626,7 +1803,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetTimeoutCount()
 		{
-			return timeoutCounter == null ? 0 : timeoutCounter.GetTotal();
+			return timeoutCounter.GetTotal();
 		}
 
 		/// <summary>
@@ -1635,7 +1812,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetTimeoutCountbyNS(string ns)
 		{
-			return timeoutCounter == null ? 0 : timeoutCounter.GetCountByNS(ns);
+			return timeoutCounter.GetCountByNS(ns);
 		}
 
 		/// <summary>
@@ -1643,7 +1820,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetErrorCountByNS(string ns)
 		{
-			return errorCounter == null ? 0 : errorCounter.GetCountByNS(ns);
+			return errorCounter.GetCountByNS(ns);
 		}
 
 		/// <summary>
@@ -1651,7 +1828,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesInTotal()
 		{
-			Counter counter = metrics?.BytesInCounter;
+			Counter counter = GetMetrics()?.BytesInCounter;
 			return counter == null ? 0 : counter.GetTotal();
 		}
 
@@ -1660,7 +1837,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesInByNS(string ns)
 		{
-			Counter counter = metrics?.BytesInCounter;
+			Counter counter = GetMetrics()?.BytesInCounter;
 			return counter == null ? 0 : counter.GetCountByNS(ns);
 		}
 
@@ -1669,7 +1846,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesOutTotal()
 		{
-			Counter counter = metrics?.BytesOutCounter;
+			Counter counter = GetMetrics()?.BytesOutCounter;
 			return counter == null ? 0 : counter.GetTotal();
 		}
 
@@ -1678,7 +1855,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetBytesOutByNS(string ns)
 		{
-			Counter counter = metrics?.BytesOutCounter;
+			Counter counter = GetMetrics()?.BytesOutCounter;
 			return counter == null ? 0 : counter.GetCountByNS(ns);
 		}
 
@@ -1687,7 +1864,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetKeyBusyCount()
 		{
-			return keyBusyCounter == null ? 0 : keyBusyCounter.GetTotal();
+			return keyBusyCounter.GetTotal();
 		}
 
 		/// <summary>
@@ -1695,7 +1872,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public long GetKeyBusyCountByNS(string ns)
 		{
-			return keyBusyCounter == null ? 0 : keyBusyCounter.GetCountByNS(ns);
+			return keyBusyCounter.GetCountByNS(ns);
 		}
 
 		/// <summary>
@@ -1703,7 +1880,7 @@ namespace Aerospike.Client
 		/// </summary>
 		public bool AreMetricsEnabled()
 		{
-			return cluster.MetricsEnabled;
+			return cluster.MetricsOperationalEnabled;
 		}
 
 		/// <summary>
@@ -1840,6 +2017,12 @@ namespace Aerospike.Client
 		{
 			active = false;
 			CloseConnections();
+
+			// A node that closes before admission hands its connection failures to the
+			// validation counters. Admission takes the same object, so only one of them
+			// gets it.
+			NodeMetrics discarded = TakePrivateMetrics();
+			discarded?.Store?.AddDiscardedNodeFailures(discarded);
 			Dispose();
 		}
 
@@ -1847,7 +2030,12 @@ namespace Aerospike.Client
 		{
 			// Close tend connection after making reference copy.
 			Connection conn = tendConnection;
-			conn?.Close();
+			if (conn != null && !conn.IsClosed())
+			{
+				Interlocked.Increment(ref connsClosed);
+				RecordConnectionClosed();
+				conn.Close();
+			}
 
 			// Empty connection pools.
 			foreach (Pool<Connection> pool in connectionPools)
@@ -1855,6 +2043,9 @@ namespace Aerospike.Client
 				//Log.Debug("Close node " + this + " connection pool count " + pool.total);
 				while (pool.TryDequeue(out conn))
 				{
+					pool.DecrTotal();
+					Interlocked.Increment(ref connsClosed);
+					RecordConnectionClosed();
 					conn.Close();
 				}
 			}
@@ -1884,23 +2075,10 @@ namespace Aerospike.Client
 
 		protected virtual void Dispose(bool disposing)
 		{
+			// The metrics and the always-on counters stay readable after Dispose: the departure
+			// copy reads them after Close().
 			if (!disposedValue)
 			{
-				if (disposing)
-				{
-					errorCounter?.Dispose();
-					errorCounter = null;
-					timeoutCounter?.Dispose();
-					timeoutCounter = null;
-					keyBusyCounter?.Dispose();
-					keyBusyCounter = null;
-					if (metricsEnabled)
-					{
-						metrics?.Dispose();
-						metrics = null;
-					}
-				}
-
 				disposedValue = true;
 			}
 		}

@@ -22,7 +22,7 @@ namespace Aerospike.Client
 	/// <summary>
 	/// Asynchronous command handler.
 	/// </summary>
-	public abstract class AsyncCommand : Command, IAsyncCommand, ITimeout
+	public abstract class AsyncCommand : Command, IAsyncCommand, IAsyncByteProgress, ITimeout
 	{
 		private static int ErrorCount = 0;
 		private const int IN_PROGRESS = 0;
@@ -35,6 +35,26 @@ namespace Aerospike.Client
 		private const int FAIL_APPLICATION_ERROR = 7;
 		private const int FAIL_SOCKET_TIMEOUT = 8;
 		private const int FAIL_QUEUE_ERROR = 9;
+
+		/// <summary>
+		/// Values of <see cref="openingConnection"/>. They are separate from the command
+		/// state constants above (for example FAIL_TOTAL_TIMEOUT is also 3).
+		/// The field is an int because the Interlocked and Volatile calls need an int.
+		/// </summary>
+		private static class OpeningState
+		{
+			/// <summary>The command did not open a connection. It reused a pooled one.</summary>
+			internal const int NotOpening = 0;
+
+			/// <summary>The command opens a connection. The open metric is not complete yet.</summary>
+			internal const int Opening = 1;
+
+			/// <summary>The connection opened and the open metric completed.</summary>
+			internal const int Opened = 2;
+
+			/// <summary>The open failed and the open failure metric was recorded.</summary>
+			internal const int OpenFailed = 3;
+		}
 
 		protected internal readonly AsyncCluster cluster;
 		protected internal Policy policy;
@@ -57,22 +77,43 @@ namespace Aerospike.Client
 		private bool compressed;
 		private bool inAuthenticate;
 		private bool inHeader = true;
-		private ValueStopwatch metricsWatch;
 		private readonly bool metricsEnabled;
 		private readonly string ns;
 		private long bytesIn;
 		private long bytesOut;
+		private MetricsCall metricsCall;
+		private LatencyType metricsLatencyType = LatencyType.NONE;
+		private MetricsAttempt commandMetricsAttempt;
+		private bool commandMetricsStarted;
+		private QueryServerMetricsState queryServerMetrics;
+		private readonly CommandOrigin origin;
+		private ConnectionOpen connectionMetrics;
+		private int openingConnection;
+		private IReadOnlyList<string> metricsNamespaces;
+		private Node subBatchNode;
+		private long subBatchStart;
 
 		/// <summary>
 		/// Default Constructor.
 		/// </summary>
 		public AsyncCommand(AsyncCluster cluster, Policy policy, string ns)
+			: this(cluster, policy, ns, CommandOrigin.UserCall)
+		{
+		}
+
+		private protected AsyncCommand(
+			AsyncCluster cluster,
+			Policy policy,
+			string ns,
+			CommandOrigin origin)
 			: base(policy.socketTimeout, policy.totalTimeout, policy.maxRetries)
 		{
 			this.cluster = cluster;
 			this.policy = policy;
-			this.metricsEnabled = cluster.MetricsEnabled;
+			this.metricsEnabled = cluster.MetricsOperationalEnabled;
 			this.ns = ns;
+			this.origin = origin;
+			metricsCall = cluster.CaptureMetricsCall();
 			this.vectorSupported = cluster.hasVector;
 		}
 
@@ -84,8 +125,10 @@ namespace Aerospike.Client
 		{
 			this.cluster = cluster;
 			this.policy = policy;
-			this.metricsEnabled = cluster.MetricsEnabled;
+			this.metricsEnabled = cluster.MetricsOperationalEnabled;
 			this.ns = ns;
+			this.origin = CommandOrigin.UserCall;
+			metricsCall = cluster.CaptureMetricsCall();
 			this.vectorSupported = cluster.hasVector;
 		}
 
@@ -103,17 +146,55 @@ namespace Aerospike.Client
 			this.totalWatch = other.totalWatch;
 			this.iteration = other.iteration;
 			this.commandSentCounter = other.commandSentCounter;
+			this.metricsEnabled = other.metricsEnabled;
+			this.ns = other.ns;
+			this.metricsCall = other.metricsCall;
+			this.metricsLatencyType = other.metricsLatencyType;
+			this.commandMetricsStarted = other.commandMetricsStarted;
+			this.queryServerMetrics = other.queryServerMetrics;
+			this.origin = other.origin;
+			this.metricsNamespaces = other.metricsNamespaces;
+			this.subBatchNode = other.subBatchNode;
+			this.subBatchStart = other.subBatchStart;
 			// Match counter so a pre-send ConnectionFailed on the retry cannot rewind prior sends.
 			this.commandSentCounterBeforeSend = other.commandSentCounter;
-			this.metricsEnabled = cluster.MetricsEnabled;
 			this.vectorSupported = other.vectorSupported;
+		}
+
+		internal void SetMetricsCall(MetricsCall call)
+		{
+			metricsCall = call;
+
+			if (commandMetricsStarted && call?.CountOnly == true)
+			{
+				metricsLatencyType = LatencyType.NONE;
+				commandMetricsStarted = false;
+				StartCommandMetrics();
+			}
 		}
 
 		public void SetBatchRetry(AsyncCommand other)
 		{
+			SetBatchRetry(other, null, null);
+		}
+
+		public void SetBatchRetry(
+			AsyncCommand other,
+			string childNamespace,
+			IReadOnlyList<string> childNamespaces = null)
+		{
 			// This batch retry command will be added to the timeout queue in ExecuteCore().
 			this.iteration = other.iteration;
 			this.totalWatch = other.totalWatch;
+			// The namespace of this command is the namespace of its batch node.
+			this.metricsCall = other.metricsCall;
+			this.metricsLatencyType = other.metricsLatencyType;
+			this.commandMetricsStarted = true;
+
+			if (childNamespaces != null)
+			{
+				this.metricsNamespaces = childNamespaces;
+			}
 		}
 
 		// Simply ask the cluster object to schedule the command for execution.
@@ -122,6 +203,8 @@ namespace Aerospike.Client
 		// Otherwise, the command will start its execution from the thread pool.
 		public void Execute()
 		{
+			StartCommandMetrics();
+
 			if (totalTimeout > 0)
 			{
 				// totalTimeout is a fixed timeout. Stopwatch is started once on first
@@ -129,17 +212,40 @@ namespace Aerospike.Client
 				totalWatch = ValueStopwatch.StartNew();
 				AsyncTimeoutQueue.Instance.Add(this, totalTimeout);
 			}
-			cluster.ScheduleCommandExecution(this);
+			try
+			{
+				// The API scope that created the call returns before this command ends.
+				// It must not complete the call. OnSuccess or OnFailure completes it.
+				metricsCall?.DeferCompletionToAsyncCommand();
+				cluster.ScheduleCommandExecution(this);
+			}
+			catch (AerospikeException.CommandRejected ae)
+			{
+				RejectBeforeScheduling(ae);
+				throw;
+			}
 		}
 
 		public void ExecuteBatchRetry()
 		{
+			StartCommandMetrics();
+
 			if (totalTimeout > 0)
 			{
 				int remain = (int)(totalTimeout - totalWatch.ElapsedMilliseconds);
 				AsyncTimeoutQueue.Instance.Add(this, remain);
 			}
-			cluster.ScheduleCommandExecution(this);
+			try
+			{
+				cluster.AddRetry();
+				AddCommandMetricsRetry();
+				cluster.ScheduleCommandExecution(this);
+			}
+			catch (AerospikeException.CommandRejected ae)
+			{
+				RejectBeforeScheduling(ae);
+				throw;
+			}
 		}
 
 		// Executes the command on the current thread.
@@ -231,18 +337,27 @@ namespace Aerospike.Client
 			try
 			{
 				node = (AsyncNode)GetNode(cluster);
+				commandMetricsAttempt = metricsLatencyType == LatencyType.NONE
+					? null
+					: BeginCommandAttempt(node);
 				node.ValidateErrorCount();
 
-				if (metricsEnabled)
-				{
-					metricsWatch = ValueStopwatch.StartNew();
-				}
 				conn = node.GetAsyncConnection();
 
 				if (conn == null)
 				{
 					node.IncrAsyncConnTotal();
-					conn = node.CreateAsyncConnection(this);
+					connectionMetrics = cluster.StartConnectionMetrics(node);
+					Volatile.Write(ref openingConnection, OpeningState.Opening);
+					try
+					{
+						conn = node.CreateAsyncConnection(this);
+					}
+					catch
+					{
+						node.DecrAsyncConnTotal();
+						throw;
+					}
 					conn.Connect(node.address);
 				}
 				else
@@ -254,6 +369,7 @@ namespace Aerospike.Client
 			}
 			catch (AerospikeException.Connection aec)
 			{
+				RecordOpeningTransportFailure();
 				ErrorCount++;
 				node?.AddError(ns);
 				ConnectionFailed(aec);
@@ -279,12 +395,14 @@ namespace Aerospike.Client
 			catch (IOException ioe)
 			{
 				// IO errors are considered temporary anomalies.  Retry.
+				RecordOpeningTransportFailure();
 				ErrorCount++;
 				node?.AddError(ns);
 				ConnectionFailed(new AerospikeException.Connection(ioe));
 			}
 			catch (Exception e)
 			{
+				RecordOpeningTransportFailure();
 				ErrorCount++;
 				node?.AddError(ns);
 				FailOnApplicationError(new AerospikeException(e));
@@ -293,11 +411,6 @@ namespace Aerospike.Client
 
 		public void OnConnected()
 		{
-			if (metricsEnabled)
-			{
-				node.AddLatency(ns, LatencyType.CONN, metricsWatch.Elapsed.TotalMilliseconds);
-			}
-
 			if (cluster.authEnabled)
 			{
 				byte[] token = node.SessionToken;
@@ -312,7 +425,6 @@ namespace Aerospike.Client
 					AdminCommand command = new AdminCommand(dataBuffer, dataOffset);
 					dataLength = command.SetAuthenticate(cluster, token);
 					conn?.Send(dataBuffer, dataOffset, dataLength - dataOffset);
-					bytesOut += dataLength - dataOffset;
 					return;
 				}
 			}
@@ -321,9 +433,31 @@ namespace Aerospike.Client
 
 		private void ConnectionReady()
 		{
-			WriteBuffer();
-			conn?.Send(dataBuffer, dataOffset, dataLength - dataOffset);
-			bytesOut += dataLength - dataOffset;
+			lock (this)
+			{
+				if (state != IN_PROGRESS)
+				{
+					return;
+				}
+
+				int opening = Volatile.Read(ref openingConnection);
+
+				if (opening != OpeningState.NotOpening)
+				{
+					if (opening != OpeningState.Opening ||
+						Interlocked.CompareExchange(
+						ref openingConnection,
+						OpeningState.Opened,
+						OpeningState.Opening) != OpeningState.Opening)
+					{
+						return;
+					}
+					connectionMetrics?.Succeed(node);
+				}
+
+				WriteBuffer();
+				conn?.Send(dataBuffer, dataOffset, dataLength - dataOffset);
+			}
 		}
 
 		protected internal sealed override int SizeBuffer()
@@ -399,7 +533,6 @@ namespace Aerospike.Client
 			}
 
 			conn?.Receive(dataBuffer, segment.offset, 8);
-			bytesIn += 8;
 		}
 
 		public void ReceiveComplete()
@@ -421,7 +554,6 @@ namespace Aerospike.Client
 					// Some server versions returned zero length groups for batch/scan/query.
 					// Receive again to retrieve next group.
 					conn?.Receive(dataBuffer, dataOffset, 8);
-					bytesIn += 8;
 					return;
 				}
 
@@ -437,13 +569,11 @@ namespace Aerospike.Client
 
 				dataLength = dataOffset + length;
 				conn?.Receive(dataBuffer, dataOffset, length);
-				bytesIn += length;
 			}
 			else
 			{
 				if (inAuthenticate)
 				{
-					inAuthenticate = false;
 					inHeader = true;
 
 					int resultCode = dataBuffer[dataOffset + 1];
@@ -462,6 +592,7 @@ namespace Aerospike.Client
 						// overwhelm server.
 						throw new AerospikeException(resultCode);
 					}
+					inAuthenticate = false;
 					ConnectionReady();
 					return;
 				}
@@ -488,16 +619,51 @@ namespace Aerospike.Client
 		{
 			inHeader = true;
 			conn?.Receive(dataBuffer, segment.offset, 8);
-			bytesIn += 8;
+		}
+
+		void IAsyncByteProgress.OnBytesSent(int count)
+		{
+			if (!inAuthenticate)
+			{
+				bytesOut += count;
+			}
+		}
+
+		void IAsyncByteProgress.OnBytesReceived(int count)
+		{
+			if (!inAuthenticate)
+			{
+				bytesIn += count;
+			}
 		}
 
 		public void OnError(Exception e)
 		{
 			try
 			{
+				bool authenticating = inAuthenticate;
+				bool opening = TryFailOpening(authenticating
+					? ConnectionFailurePhase.Auth
+					: IsTlsHandshake()
+						? ConnectionFailurePhase.Tls
+						: ConnectionFailurePhase.Open);
+
+				if (inAuthenticate)
+				{
+					inAuthenticate = false;
+					if (!opening &&
+						Volatile.Read(ref openingConnection) != OpeningState.OpenFailed)
+					{
+						cluster.RecordConnectionFailure(
+							node,
+							ConnectionFailurePhase.Auth,
+							false);
+					}
+				}
+
 				if (e is AerospikeException.Connection ac)
 				{
-					node.AddError(ns);
+					node?.AddError(ns);
 					ConnectionFailed(ac);
 					return;
 				}
@@ -506,23 +672,23 @@ namespace Aerospike.Client
 				{
 					if (ae.Result == ResultCode.TIMEOUT)
 					{
-						node.AddTimeout(ns);
+						node?.AddTimeout(ns);
 						RetryServerError(new AerospikeException.Timeout(policy, false));
 					}
 					else if (ae.Result == ResultCode.DEVICE_OVERLOAD)
 					{
-						node.AddError(ns);
+						node?.AddError(ns);
 						RetryServerError(ae);
 					}
 					else if (ae.Result == ResultCode.KEY_BUSY)
 					{
-						node.AddError(ns);
-						node.AddKeyBusy(ns);
+						node?.AddError(ns);
+						node?.AddKeyBusy(ns);
 						RetryServerError(ae);
 					}
 					else
 					{
-						node.AddError(ns);
+						node?.AddError(ns);
 						FailOnApplicationError(ae);
 					}
 					return;
@@ -537,7 +703,7 @@ namespace Aerospike.Client
 				if (e is IOException ioe)
 				{
 					// IO errors are considered temporary anomalies.  Retry.
-					node.AddError(ns);
+					node?.AddError(ns);
 					ConnectionFailed(new AerospikeException.Connection(ioe));
 					return;
 				}
@@ -546,13 +712,13 @@ namespace Aerospike.Client
 				{
 					// This exception occurs because socket is being used after timeout thread closes socket.
 					// Retry when this happens.
-					node.AddError(ns);
+					node?.AddError(ns);
 					ConnectionFailed(new AerospikeException(ode));
 					return;
 				}
 
 				// Fail without retry on unknown errors.
-				node.AddError(ns);
+				node?.AddError(ns);
 				FailOnApplicationError(new AerospikeException(e));
 			}
 			catch (Exception e2)
@@ -564,19 +730,62 @@ namespace Aerospike.Client
 
 		public void OnSocketError(SocketError se)
 		{
+			bool authenticating = inAuthenticate;
+			inAuthenticate = false;
+
+			bool opening = TryFailOpening(authenticating
+				? ConnectionFailurePhase.Auth
+				: IsTlsHandshake()
+					? ConnectionFailurePhase.Tls
+					: ConnectionFailurePhase.Open);
+			if (!opening &&
+				authenticating &&
+				Volatile.Read(ref openingConnection) != OpeningState.OpenFailed)
+			{
+				cluster.RecordConnectionFailure(
+					node,
+					ConnectionFailurePhase.Auth,
+					false);
+			}
+
 			AerospikeException ae;
 
 			if (se == SocketError.TimedOut)
 			{
 				ae = new AerospikeException.Timeout(policy, true);
-				node.AddTimeout(ns);
+				node?.AddTimeout(ns);
 			}
 			else
 			{
 				ae = new AerospikeException.Connection("Socket error: " + se);
-				node.AddError(ns);
+				node?.AddError(ns);
 			}
 			ConnectionFailed(ae);
+		}
+
+		private void RecordOpeningTransportFailure()
+		{
+			TryFailOpening(IsTlsHandshake()
+				? ConnectionFailurePhase.Tls
+				: ConnectionFailurePhase.Open);
+		}
+
+		private bool TryFailOpening(ConnectionFailurePhase phase)
+		{
+			if (Interlocked.CompareExchange(
+				ref openingConnection,
+				OpeningState.OpenFailed,
+				OpeningState.Opening) == OpeningState.Opening)
+			{
+				connectionMetrics?.Fail(phase);
+				return true;
+			}
+			return false;
+		}
+
+		private bool IsTlsHandshake()
+		{
+			return conn is AsyncConnectionTls tls && tls.HandshakeStarted;
 		}
 
 		private void ConnectionFailed(AerospikeException ae)
@@ -591,6 +800,10 @@ namespace Aerospike.Client
 
 				if (status == IN_PROGRESS)
 				{
+					commandMetricsAttempt?.TryFail(
+						node,
+						ae,
+						ae is AerospikeException.Timeout timeout && timeout.client);
 					CloseConnection();
 					Retry(ae);
 				}
@@ -605,6 +818,10 @@ namespace Aerospike.Client
 
 				if (status == IN_PROGRESS)
 				{
+					commandMetricsAttempt?.TryFail(
+						node,
+						ae,
+						ae is AerospikeException.Timeout timeout && timeout.client);
 					CloseConnection();
 					FailCommand(ae);
 				}
@@ -631,6 +848,7 @@ namespace Aerospike.Client
 		private void RetryServerError(AerospikeException ae)
 		{
 			node.IncrErrorRate();
+			AddCommandMetricsBytesAndReset();
 
 			if (ShouldRetry())
 			{
@@ -638,6 +856,10 @@ namespace Aerospike.Client
 
 				if (status == IN_PROGRESS)
 				{
+					commandMetricsAttempt?.TryFail(
+						node,
+						ae,
+						ae is AerospikeException.Timeout timeout && timeout.client);
 					node.PutAsyncConnection(conn);
 					Retry(ae);
 				}
@@ -652,6 +874,10 @@ namespace Aerospike.Client
 
 				if (status == IN_PROGRESS)
 				{
+					commandMetricsAttempt?.TryFail(
+						node,
+						ae,
+						ae is AerospikeException.Timeout timeout && timeout.client);
 					node.PutAsyncConnection(conn);
 					FailCommand(ae);
 				}
@@ -671,6 +897,10 @@ namespace Aerospike.Client
 
 				if (status == IN_PROGRESS)
 				{
+					commandMetricsAttempt?.TryFail(
+						node,
+						ae,
+						ae is AerospikeException.Timeout timeout && timeout.client);
 					if (node != null && conn != null)
 					{
 						if (ae.KeepConnection())
@@ -695,6 +925,10 @@ namespace Aerospike.Client
 
 				if (status == IN_PROGRESS)
 				{
+					commandMetricsAttempt?.TryFail(
+						node,
+						ae,
+						ae is AerospikeException.Timeout timeout && timeout.client);
 					if (node != null && conn != null)
 					{
 						if (ae.KeepConnection())
@@ -761,6 +995,7 @@ namespace Aerospike.Client
 					AsyncTimeoutQueue.Instance.Add(command, remain);
 				}
 				cluster.AddRetry();
+				AddCommandMetricsRetry();
 				command.ExecuteCommand();
 			}
 			else
@@ -784,15 +1019,42 @@ namespace Aerospike.Client
 			if (totalWatch.IsActive && totalWatch.ElapsedMilliseconds >= totalTimeout)
 			{
 				// Total timeout has occurred.
-				if (Interlocked.CompareExchange(ref state, FAIL_TOTAL_TIMEOUT, IN_PROGRESS) == IN_PROGRESS)
+				bool timedOut;
+
+				lock (this)
+				{
+					timedOut = Interlocked.CompareExchange(
+						ref state,
+						FAIL_TOTAL_TIMEOUT,
+						IN_PROGRESS) == IN_PROGRESS;
+
+					if (timedOut)
+					{
+						TryFailOpening(inAuthenticate
+							? ConnectionFailurePhase.Auth
+							: IsTlsHandshake()
+								? ConnectionFailurePhase.Tls
+								: ConnectionFailurePhase.Open);
+					}
+				}
+
+				if (timedOut)
 				{
 					// Close connection. This will result in a socket error in the async callback thread.
 					if (node != null && conn != null)
 					{
+						if (policy.TimeoutDelay == 0)
+						{
+							cluster.MetricsStore?.AddImmediateTimeout();
+						}
 						node.CloseAsyncConnOnError(conn);
 					}
 
 					node?.AddTimeout(ns);
+					commandMetricsAttempt?.TryFail(
+						node,
+						new AerospikeException.Timeout(policy, true),
+						true);
 
 					// Notify user immediately in this timeout thread.
 					// Command thread will cleanup eventArgs.
@@ -815,17 +1077,44 @@ namespace Aerospike.Client
 				}
 
 				// Socket timeout has occurred.
-				if (Interlocked.CompareExchange(ref state, FAIL_SOCKET_TIMEOUT, IN_PROGRESS) == IN_PROGRESS)
+				bool timedOut;
+
+				lock (this)
+				{
+					timedOut = Interlocked.CompareExchange(
+						ref state,
+						FAIL_SOCKET_TIMEOUT,
+						IN_PROGRESS) == IN_PROGRESS;
+
+					if (timedOut)
+					{
+						TryFailOpening(inAuthenticate
+							? ConnectionFailurePhase.Auth
+							: IsTlsHandshake()
+								? ConnectionFailurePhase.Tls
+								: ConnectionFailurePhase.Open);
+					}
+				}
+
+				if (timedOut)
 				{
 					// User will be notified in command thread and this timeout thread.
 					// Close connection. This will result in a socket error in the async callback thread
 					// and a possible retry.
 					if (node != null && conn != null)
 					{
+						if (policy.TimeoutDelay == 0)
+						{
+							cluster.MetricsStore?.AddImmediateTimeout();
+						}
 						node.CloseAsyncConnOnError(conn);
 					}
 
 					node?.AddTimeout(ns);
+					commandMetricsAttempt?.TryFail(
+						node,
+						new AerospikeException.Timeout(policy, true),
+						true);
 				}
 				return false;  // Do not put back on timeout queue.
 			}
@@ -844,6 +1133,8 @@ namespace Aerospike.Client
 				AddBytesInOut();
 				node.PutAsyncConnection(conn);
 				ReleaseBuffer();
+				commandMetricsAttempt?.TrySucceed(node);
+				queryServerMetrics?.Complete();
 			}
 			else if (status == FAIL_TOTAL_TIMEOUT)
 			{
@@ -854,10 +1145,10 @@ namespace Aerospike.Client
 			}
 			else if (status == FAIL_SOCKET_TIMEOUT)
 			{
-				// Timeout thread closed connection, but command still completed.
-				// User has not been notified of the timeout. Release buffer and let
-				// OnSuccess() be called.
-				ReleaseBuffer();
+				// The timeout owns this attempt. A late success must not publish
+				// latency or bytes and follows the normal timeout retry path.
+				AlreadyCompleted(status);
+				return;
 			}
 			else
 			{
@@ -868,10 +1159,9 @@ namespace Aerospike.Client
 				}
 			}
 
-			LatencyType latencyType = cluster.MetricsEnabled ? GetLatencyType() : LatencyType.NONE;
-			if (latencyType != LatencyType.NONE)
+			if (OwnsApiCall)
 			{
-				node.AddLatency(ns, latencyType, metricsWatch.Elapsed.TotalMilliseconds);
+				metricsCall?.CompleteSuccess();
 			}
 
 			try
@@ -896,6 +1186,10 @@ namespace Aerospike.Client
 
 				if (status == IN_PROGRESS)
 				{
+					commandMetricsAttempt?.TryFail(
+						node,
+						ae,
+						ae is AerospikeException.Timeout timeout && timeout.client);
 					if (node != null && conn != null)
 					{
 						if (ae.KeepConnection())
@@ -934,6 +1228,36 @@ namespace Aerospike.Client
 			}
 		}
 
+		// This command completes the user call only if it is the user's own command.
+		// An internal command (for example the transaction monitor add-keys command that runs
+		// before a transaction write) never completes the call. The user's command does.
+		private bool OwnsApiCall =>
+			origin == CommandOrigin.UserCall && metricsCall?.CommandOwnsCall == true;
+
+		internal void FailBeforeExecution(AerospikeException ae)
+		{
+			commandMetricsAttempt?.TryFail(null, ae, false);
+			queryServerMetrics?.Complete();
+			if (OwnsApiCall)
+			{
+				metricsCall?.CompleteFailure();
+			}
+			OnFailure(ae);
+		}
+
+		private void RejectBeforeScheduling(AerospikeException.CommandRejected ae)
+		{
+			if (Interlocked.CompareExchange(ref state, FAIL_QUEUE_ERROR, IN_PROGRESS) == IN_PROGRESS)
+			{
+				commandMetricsAttempt?.TryFail(null, ae, false);
+				queryServerMetrics?.Complete();
+				if (OwnsApiCall)
+				{
+					metricsCall?.CompleteFailure();
+				}
+			}
+		}
+
 		private void AlreadyCompleted(int status)
 		{
 			// Only need to release resources from AsyncTimeoutQueue timeout.
@@ -947,6 +1271,7 @@ namespace Aerospike.Client
 			else if (status == FAIL_SOCKET_TIMEOUT)
 			{
 				// Connection should have already been closed on AsyncTimeoutQueue timeout.
+				AddBytesInOut();
 				AerospikeException timeoutException = new AerospikeException.Timeout(policy, true);
 
 				if (iteration <= maxRetries)
@@ -977,6 +1302,14 @@ namespace Aerospike.Client
 		{
 			try
 			{
+				bool clientTimeout = ae is AerospikeException.Timeout timeout && timeout.client;
+				commandMetricsAttempt?.TryFail(node, ae, clientTimeout);
+				queryServerMetrics?.Complete();
+				if (OwnsApiCall)
+				{
+					metricsCall?.CompleteFailure();
+				}
+
 				ae.Node = node;
 				ae.Policy = policy;
 				ae.Iteration = iteration;
@@ -1010,13 +1343,119 @@ namespace Aerospike.Client
 
 		private void AddBytesInOut()
 		{
-			if (node.AreMetricsEnabled())
-			{
-				node.AddBytesIn(ns, bytesIn);
-				node.AddBytesOut(ns, bytesOut);
-			}
+			commandMetricsAttempt?.AddBytes(bytesIn, bytesOut);
 			bytesIn = 0;
 			bytesOut = 0;
+		}
+
+		private void AddCommandMetricsBytesAndReset()
+		{
+			commandMetricsAttempt?.AddBytes(bytesIn, bytesOut);
+			bytesIn = 0;
+			bytesOut = 0;
+		}
+
+		private protected void StartCommandMetrics()
+		{
+			if (commandMetricsStarted)
+			{
+				return;
+			}
+			commandMetricsStarted = true;
+
+			if (origin == CommandOrigin.Internal && metricsCall?.CountOnly != true)
+			{
+				return;
+			}
+
+			LatencyType type = GetLatencyType();
+
+			if (type == LatencyType.NONE)
+			{
+				return;
+			}
+
+			metricsLatencyType = type;
+			metricsCall ??= cluster.BeginStandaloneMetricsCall(type);
+
+			if (type == LatencyType.QUERY)
+			{
+				MetricsCall queryMetrics = cluster.BeginQueryMetrics(metricsCall);
+
+				if (queryMetrics != null)
+				{
+					queryServerMetrics = new QueryServerMetricsState(queryMetrics);
+				}
+			}
+		}
+
+		/// <summary>
+		/// A batch retry on the same node continues the timer of its sub-batch, so one latency
+		/// sample covers the retries. A retry on another node starts a new timer. An unsampled
+		/// call has no attempt, so the carried start stays 0 and no clock is read.
+		/// </summary>
+		private MetricsAttempt BeginCommandAttempt(Node attemptNode)
+		{
+			if (metricsLatencyType != LatencyType.BATCH)
+			{
+				return metricsCall.BeginAttempt(ns, metricsNamespaces, metricsLatencyType);
+			}
+
+			MetricsAttempt attempt = metricsCall.BeginAttempt(
+				ns,
+				metricsNamespaces,
+				metricsLatencyType,
+				attemptNode == subBatchNode ? subBatchStart : 0);
+			subBatchNode = attemptNode;
+			subBatchStart = attempt?.StartTimestamp ?? 0;
+			return attempt;
+		}
+
+		private void AddCommandMetricsRetry()
+		{
+			if (metricsLatencyType != LatencyType.NONE)
+			{
+				metricsCall.AddRetry();
+			}
+		}
+
+		private protected sealed override BatchRowBytes RowBytes => commandMetricsAttempt?.RowBytes;
+
+		private protected void SetMetricsNamespaces(
+			IReadOnlyList<string> namespaces)
+		{
+			metricsNamespaces = namespaces;
+		}
+
+		private protected void RecordBatchRecordFailure(
+			Node node,
+			string recordNamespace,
+			int recordResultCode)
+		{
+			commandMetricsAttempt?.RecordBatchRecordFailure(
+				node,
+				recordNamespace,
+				recordResultCode);
+		}
+
+		private sealed class QueryServerMetricsState
+		{
+			private readonly MetricsCall queryMetrics;
+			private int completed;
+
+			internal QueryServerMetricsState(MetricsCall queryMetrics)
+			{
+				this.queryMetrics = queryMetrics;
+				queryMetrics.AddQueryServers(1);
+			}
+
+			internal void Complete()
+			{
+				if (Interlocked.CompareExchange(ref completed, 1, 0) == 0)
+				{
+					queryMetrics.AddQueryServers(-1);
+				}
+			}
 		}
 
 		internal void ReleaseBuffer()

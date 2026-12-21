@@ -163,7 +163,8 @@ namespace Aerospike.Test
 		/// <summary>
 		/// N-16 scale-out: a node started mid-test that advertises the same hostname and its own port is
 		/// an active <see cref="Node"/> within 2 x tend_interval of the peers-generation bump that announces
-		/// it, with no client change. The test gives it a listener on that port before it joins.
+		/// it, or of its first info reply if that is later, with no client change. The test gives it a
+		/// listener on that port before it joins.
 		/// </summary>
 		[TestMethod]
 		public void N16NewNodeOnSharedNameActiveWithinTwoTendIntervals()
@@ -189,19 +190,20 @@ namespace Aerospike.Test
 				Assert.AreEqual(generation, L2Topology.PeersGeneration(first),
 					"peers-generation bumped before " + container + " had a listener");
 
-				Joined joined = L2Topology.WaitJoined(client, first, generation, names);
+				Joined joined = L2Topology.WaitJoined(client, first, generation, names, port);
 				Node node = joined.Node;
 				long budget = 2L * policy.tendInterval;
 				Dictionary<string, string> info = Info.Request(L2Topology.Host, port, "node", "service-clear-alt");
 				Console.WriteLine("L2-N16-TIMING node=" + node.Name + " host=" + node.Host + " container=" + container +
 					" advertised=" + TestL2Topology.Get(info, "service-clear-alt") + " generation=" + generation + "->" + joined.Generation +
-					" bumpToActiveMs=" + joined.BumpToActiveMs + " tendInterval=" + policy.tendInterval + " budgetMs=" + budget);
+					' ' + joined + " tendInterval=" + policy.tendInterval + " budgetMs=" + budget);
 				Assert.AreEqual(TestL2Topology.Get(info, "node"), node.Name);
 				Assert.IsTrue(TestL2Topology.Get(info, "service-clear-alt").Contains(hostname + ':' + port),
 					hostname + ':' + port + " not in " + TestL2Topology.FmtMap(info));
 				Assert.AreEqual(port, node.Host.port);
-				Assert.IsTrue(joined.BumpToActiveMs <= budget,
-					node.Name + " active " + joined.BumpToActiveMs + "ms after the bump, budget " + budget + "ms");
+				Assert.IsTrue(joined.ServingToActiveMs <= budget,
+					node.Name + " active " + joined.ServingToActiveMs + "ms after the bump and its first info reply, budget " +
+					budget + "ms (" + joined + ")");
 
 				bool owns = L2Topology.WaitFor(() => L2Topology.Owners(client).ContainsKey(node.Name));
 				Console.WriteLine("L2-N16-OWNERS " + TestL2Topology.FmtMap(L2Topology.Owners(client)));

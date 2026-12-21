@@ -97,6 +97,7 @@ namespace Aerospike.Client
 		internal DateTime? sessionExpiration;
 		internal uint features;
 		internal Version serverVersion;
+		internal ConnectionOpen connectionMetrics;
 
 		/// <summary>
 		/// Return first valid node referenced by seed host aliases. In most cases, aliases
@@ -113,6 +114,7 @@ namespace Aerospike.Client
 			sessionToken = null;
 			sessionExpiration = null;
 			features = 0;
+			connectionMetrics = null;
 
 			IPAddress[] addresses = Connection.GetHostAddresses(host.name, cluster.connectionTimeout);
 			List<IPAddress> remaining = new List<IPAddress>(addresses);
@@ -125,11 +127,13 @@ namespace Aerospike.Client
 			while (remaining.Count > 0)
 			{
 				Socket connected = null;
+				long connectStart = 0;
 				IPAddress address;
 
 				if (addresses.Length > 1)
 				{
-					if (!TryConnectFirst(host, remaining, timeout, seedStagger, 0, out address, out connected))
+					if (!TryConnectFirst(cluster, host, remaining, timeout, seedStagger, 0, out address, out connected,
+						out connectStart))
 					{
 						break;
 					}
@@ -141,7 +145,7 @@ namespace Aerospike.Client
 
 				try
 				{
-					ValidateAddress(cluster, address, host.tlsName, host.port, true, 0, connected);
+					ValidateAddress(cluster, address, host.tlsName, host.port, true, 0, connected, connectStart);
 					connected = null;
 					SetHostname(host, address);
 
@@ -295,8 +299,8 @@ namespace Aerospike.Client
 
 			while (true)
 			{
-				if (!TryConnectFirst(host, remaining, timeout, peerStagger, deadline,
-					out IPAddress address, out Socket connected))
+				if (!TryConnectFirst(cluster, host, remaining, timeout, peerStagger, deadline,
+					out IPAddress address, out Socket connected, out long connectStart))
 				{
 					break;
 				}
@@ -304,7 +308,7 @@ namespace Aerospike.Client
 				try
 				{
 					ValidateAddress(cluster, address, host.tlsName, host.port, false,
-						RemainingTimeoutMs(deadline, timeout), connected);
+						RemainingTimeoutMs(deadline, timeout), connected, connectStart);
 					connected = null;
 					SetHostname(host, address);
 					cluster.validAddresses[host.name + ':' + host.port] = address;
@@ -401,7 +405,7 @@ namespace Aerospike.Client
 			// One staggered race: return the first address that connects. Remaining in-flight
 			// connects are closed by TryConnectFirst; the test helper closes the winner.
 			if (!TryConnectFirst(host, remaining, boundMs, staggerMs, deadline,
-				out IPAddress winner, out Socket socket))
+				out IPAddress winner, out Socket socket, out _))
 			{
 				throw new AerospikeException.Connection("No connection to port " + port + " completed for " +
 					addresses.Length + " addresses within " + boundMs + "ms");
@@ -427,13 +431,36 @@ namespace Aerospike.Client
 			int staggerMs,
 			long deadlineTicks,
 			out IPAddress connected,
-			out Socket socket)
+			out Socket socket,
+			out long connectStart)
+		{
+			return TryConnectFirst(null, host, addresses, connectTimeoutMs, staggerMs, deadlineTicks,
+				out connected, out socket, out connectStart);
+		}
+
+		/// <summary>
+		/// Same as above. When <paramref name="cluster"/> is set, each connect that fails, faults or
+		/// exceeds its timeout counts as a connection-open failure in the connection metrics.
+		/// Connects that are disposed because a winner already exists are not counted.
+		/// </summary>
+		internal static bool TryConnectFirst(
+			Cluster cluster,
+			Host host,
+			List<IPAddress> addresses,
+			int connectTimeoutMs,
+			int staggerMs,
+			long deadlineTicks,
+			out IPAddress connected,
+			out Socket socket,
+			out long connectStart)
 		{
 			connected = null;
 			socket = null;
+			connectStart = 0;
+			IMetricsClock clock = cluster?.MetricsClock ?? SystemMetricsClock.Instance;
 			int next = 0;
-			List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending =
-				new List<(IPAddress, Socket, Task, long)>();
+			List<(IPAddress Address, Socket Socket, Task Task, long Expire, long Start)> pending =
+				new List<(IPAddress, Socket, Task, long, long)>();
 			long nextStart = Stopwatch.GetTimestamp();
 			long staggerTicks = (long)(staggerMs * (Stopwatch.Frequency / 1000.0));
 			long connectLimitTicks = (long)(connectTimeoutMs * (Stopwatch.Frequency / 1000.0));
@@ -448,7 +475,7 @@ namespace Aerospike.Client
 					// Drop attempts that exceeded their per-connect timeout.
 					for (int i = pending.Count - 1; i >= 0; i--)
 					{
-						(IPAddress Address, Socket Socket, Task Task, long Expire) item = pending[i];
+						(IPAddress Address, Socket Socket, Task Task, long Expire, long Start) item = pending[i];
 
 						if (item.Task.IsCompleted || now - item.Expire < 0)
 						{
@@ -470,6 +497,7 @@ namespace Aerospike.Client
 						}
 
 						pending.RemoveAt(i);
+						RecordConnectFailure(cluster);
 						int index = addresses.IndexOf(item.Address);
 
 						if (index >= 0)
@@ -495,12 +523,14 @@ namespace Aerospike.Client
 							end = deadlineTicks;
 						}
 
-						int state = StartConnect(pending, address, host.port, end, out Socket immediate);
+						long start = clock.GetTimestamp();
+						int state = StartConnect(pending, address, host.port, end, start, out Socket immediate);
 
 						if (state == 0) // CONNECTED immediately
 						{
 							connected = address;
 							socket = immediate;
+							connectStart = start;
 							break;
 						}
 
@@ -511,6 +541,7 @@ namespace Aerospike.Client
 						}
 						else // FAILED
 						{
+							RecordConnectFailure(cluster);
 							addresses.RemoveAt(next);
 							nextStart = now;
 						}
@@ -549,7 +580,7 @@ namespace Aerospike.Client
 
 					List<Task> running = new List<Task>(pending.Count);
 
-					foreach ((IPAddress Address, Socket Socket, Task Task, long Expire) item in pending)
+					foreach ((IPAddress Address, Socket Socket, Task Task, long Expire, long Start) item in pending)
 					{
 						if (!item.Task.IsCompleted)
 						{
@@ -574,7 +605,7 @@ namespace Aerospike.Client
 
 					for (int i = pending.Count - 1; i >= 0; i--)
 					{
-						(IPAddress Address, Socket Socket, Task Task, long Expire) item = pending[i];
+						(IPAddress Address, Socket Socket, Task Task, long Expire, long Start) item = pending[i];
 
 						if (!item.Task.IsCompleted)
 						{
@@ -589,6 +620,7 @@ namespace Aerospike.Client
 							{
 								connected = item.Address;
 								socket = item.Socket;
+								connectStart = item.Start;
 							}
 							else
 							{
@@ -610,6 +642,8 @@ namespace Aerospike.Client
 							catch
 							{
 							}
+
+							RecordConnectFailure(cluster);
 
 							if (Log.DebugEnabled() && item.Task.IsFaulted)
 							{
@@ -636,7 +670,7 @@ namespace Aerospike.Client
 			}
 			finally
 			{
-				foreach ((IPAddress Address, Socket Socket, Task Task, long Expire) item in pending)
+				foreach ((IPAddress Address, Socket Socket, Task Task, long Expire, long Start) item in pending)
 				{
 					try
 					{
@@ -657,11 +691,16 @@ namespace Aerospike.Client
 			return false;
 		}
 
-		private static long EarliestExpire(List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending)
+		private static void RecordConnectFailure(Cluster cluster)
+		{
+			cluster?.StartConnectionMetrics()?.Fail(ConnectionFailurePhase.Open);
+		}
+
+		private static long EarliestExpire(List<(IPAddress Address, Socket Socket, Task Task, long Expire, long Start)> pending)
 		{
 			long earliest = long.MaxValue;
 
-			foreach ((IPAddress Address, Socket Socket, Task Task, long Expire) item in pending)
+			foreach ((IPAddress Address, Socket Socket, Task Task, long Expire, long Start) item in pending)
 			{
 				if (item.Expire < earliest)
 				{
@@ -676,10 +715,11 @@ namespace Aerospike.Client
 		/// 0 = connected immediately (<paramref name="connectedSocket"/> set), 1 = pending, 2 = failed.
 		/// </summary>
 		private static int StartConnect(
-			List<(IPAddress Address, Socket Socket, Task Task, long Expire)> pending,
+			List<(IPAddress Address, Socket Socket, Task Task, long Expire, long Start)> pending,
 			IPAddress address,
 			int port,
 			long expireTicks,
+			long startTimestamp,
 			out Socket connectedSocket)
 		{
 			connectedSocket = null;
@@ -715,7 +755,7 @@ namespace Aerospike.Client
 					return 2;
 				}
 
-				pending.Add((address, socket, task, expireTicks));
+				pending.Add((address, socket, task, expireTicks, startTimestamp));
 				return 1;
 			}
 			catch (Exception e)
@@ -806,48 +846,63 @@ namespace Aerospike.Client
 			return "user-agent-set:value=" + b64;
 		}
 
-		private void ValidateAddress(
+		internal void ValidateAddress(
 			Cluster cluster,
 			IPAddress address,
 			string tlsName,
 			int port,
 			bool detectLoadBalancer,
 			int timeoutMs,
-			Socket connected)
+			Socket connected,
+			long connectStart = 0)
 		{
 			int timeout = timeoutMs > 0 ? timeoutMs : cluster.connectionTimeout;
 			// FR-44: with on_miss strict, a seed must have a translation for its own address.
 			bool strictSeed = detectLoadBalancer &&
 				cluster.translationOnMiss == TranslationMissMode.STRICT;
 			IPEndPoint socketAddress = new IPEndPoint(address, port);
-			Connection conn;
-
-			// FR-49: reuse the staggered-connect winner when present; otherwise open a new socket.
-			if (connected != null)
-			{
-				conn = (cluster.tlsPolicy != null) ?
-					new TlsConnection(cluster, tlsName, connected, timeout, null) :
-					new Connection(connected, timeout, null);
-			}
-			else
-			{
-				conn = (cluster.tlsPolicy != null) ?
-					new TlsConnection(cluster, tlsName, socketAddress, timeout, null) :
-					new Connection(socketAddress, timeout, null);
-			}
+			ConnectionOpen openingMetrics = cluster.StartConnectionMetrics(null, connectStart);
+			connectionMetrics = null;
+			Connection conn = null;
+			bool authenticating = false;
+			bool semanticValidation = false;
 
 			try
 			{
+				// FR-49: reuse the staggered-connect winner when present; otherwise open a new socket.
+				if (connected != null)
+				{
+					conn = (cluster.tlsPolicy != null) ?
+						new TlsConnection(cluster, tlsName, connected, timeout, null, openingMetrics) :
+						new Connection(connected, timeout, null);
+				}
+				else
+				{
+					conn = (cluster.tlsPolicy != null) ?
+						new TlsConnection(
+							cluster,
+							tlsName,
+							socketAddress,
+							timeout,
+							null,
+							null,
+							openingMetrics) :
+						new Connection(socketAddress, timeout, null);
+				}
+
 				if (cluster.authEnabled)
 				{
 					// Login
+					authenticating = true;
 					AdminCommand admin = new AdminCommand(ThreadLocalData.GetBuffer(), 0);
 					admin.Login(cluster, conn, out sessionToken, out sessionExpiration);
+					authenticating = false;
 
 					if (cluster.tlsPolicy != null && cluster.tlsPolicy.forLoginOnly)
 					{
 						// Switch to using non-TLS socket.
-						SwitchClear sc = new SwitchClear(cluster, conn, tlsName, sessionToken);
+						SwitchClear sc =
+							new SwitchClear(cluster, conn, tlsName, sessionToken, openingMetrics);
 						conn.Close();
 						address = sc.clearAddress;
 						socketAddress = sc.clearSocketAddress;
@@ -899,6 +954,7 @@ namespace Aerospike.Client
 
 				// Issue commands.
 				Dictionary<string, string> map = Info.Request(conn, commands);
+				semanticValidation = true;
 
 				// Node returned results.
 				this.primaryHost = new Host(address.ToString(), tlsName, port);
@@ -912,7 +968,9 @@ namespace Aerospike.Client
 				bool sendUserAgent = serverVersion >= Node.SERVER_VERSION_8_1;
 				if (sendUserAgent)
 				{
+					semanticValidation = false;
 					Info.Request(conn, BuildUserAgentCommand(cluster));
+					semanticValidation = true;
 				}
 
 				SetFeatures(serverVersion);
@@ -939,10 +997,29 @@ namespace Aerospike.Client
 						TranslateHosts(cluster, this.name, tlsName, Host.ParseServiceHosts(result));
 					}
 				}
+
+				if (connectionMetrics == null)
+				{
+					connectionMetrics = openingMetrics;
+				}
 			}
 			catch (Exception)
 			{
-				conn.Close();
+				if (authenticating)
+				{
+					openingMetrics?.Fail(ConnectionFailurePhase.Auth);
+				}
+				else if (semanticValidation)
+				{
+					// The transport/authenticated connection succeeded. Rejecting
+					// topology or server metadata is not an opening failure.
+					openingMetrics?.Cancel();
+				}
+				else
+				{
+					openingMetrics?.Fail(ConnectionFailurePhase.Open);
+				}
+				conn?.Close();
 				throw;
 			}
 		}
@@ -1096,21 +1173,34 @@ namespace Aerospike.Client
 
 					foreach (IPAddress address in addresses)
 					{
+						ConnectionOpen replacementMetrics =
+							cluster.StartConnectionMetrics();
+						bool authenticating = false;
+
 						try
 						{
 							IPEndPoint socketAddress = new IPEndPoint(address, h.port);
 							Connection conn = (cluster.tlsPolicy != null) ?
-								new TlsConnection(cluster, tlsName, socketAddress, cluster.connectionTimeout, null) :
+								new TlsConnection(
+									cluster,
+									tlsName,
+									socketAddress,
+									cluster.connectionTimeout,
+									null,
+									null,
+									replacementMetrics) :
 								new Connection(socketAddress, cluster.connectionTimeout, null);
 
 							try
 							{
 								if (this.sessionToken != null)
 								{
+									authenticating = true;
 									if (!AdminCommand.Authenticate(cluster, conn, this.sessionToken))
 									{
 										throw new AerospikeException("Authentication failed");
 									}
+									authenticating = false;
 								}
 
 								// Authenticated connection.  Set real host.
@@ -1118,15 +1208,20 @@ namespace Aerospike.Client
 								this.primaryAddress = socketAddress;
 								this.primaryConn.Close();
 								this.primaryConn = conn;
+								connectionMetrics = replacementMetrics;
 								return;
 							}
 							catch (Exception)
 							{
+								replacementMetrics?.Fail(authenticating
+									? ConnectionFailurePhase.Auth
+									: ConnectionFailurePhase.Open);
 								conn.Close();
 							}
 						}
 						catch (Exception)
 						{
+							replacementMetrics?.Fail(ConnectionFailurePhase.Open);
 							// Try next address.
 						}
 					}
@@ -1188,7 +1283,12 @@ namespace Aerospike.Client
 		internal Connection clearConn;
 
 		// Switch from TLS connection to non-TLS connection.
-		internal SwitchClear(Cluster cluster, Connection conn, string tlsName, byte[] sessionToken)
+		internal SwitchClear(
+			Cluster cluster,
+			Connection conn,
+			string tlsName,
+			byte[] sessionToken,
+			ConnectionOpen openingMetrics)
 		{
 			// Obtain non-TLS addresses.
 			string command = cluster.useServicesAlternate ? "service-clear-alt" : "service-clear-std";
@@ -1219,6 +1319,7 @@ namespace Aerospike.Client
 					{
 						try
 						{
+							bool authenticating = false;
 							clearAddress = ia;
 							clearSocketAddress = new IPEndPoint(ia, clearHost.port);
 							clearConn = new Connection(clearSocketAddress, cluster.connectionTimeout, null);
@@ -1227,15 +1328,22 @@ namespace Aerospike.Client
 							{
 								if (sessionToken != null)
 								{
+									authenticating = true;
 									if (!AdminCommand.Authenticate(cluster, clearConn, sessionToken))
 									{
 										throw new AerospikeException("Authentication failed");
 									}
+									authenticating = false;
 								}
 								return; // Authenticated clear connection.
 							}
 							catch (Exception)
 							{
+								if (authenticating)
+								{
+									openingMetrics?.FailPhase(
+										ConnectionFailurePhase.Auth);
+								}
 								clearConn.Close();
 							}
 						}
