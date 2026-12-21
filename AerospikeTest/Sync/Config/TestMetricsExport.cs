@@ -3457,6 +3457,62 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsStoreWarnsOnceWhenDepartureTruncationStarts()
+		{
+			MetricsStore store = new(new MetricsPolicy());
+			List<string> warnings = new();
+			int testThreadId = Environment.CurrentManagedThreadId;
+			Log.SetLevel(Log.Level.WARN);
+			Log.SetCallback((level, message) =>
+			{
+				if (level == Log.Level.WARN && Environment.CurrentManagedThreadId == testThreadId)
+				{
+					warnings.Add(message);
+				}
+			});
+
+			try
+			{
+				for (int i = 0; i < 255; i++)
+				{
+					Depart(store, "W" + i);
+				}
+				Assert.AreEqual(0, warnings.Count, "The map is not full yet.");
+
+				// Nothing exports, so every entry stays pending. The drops after the cap
+				// are one truncation.
+				for (int i = 255; i < 258; i++)
+				{
+					Depart(store, "W" + i);
+				}
+				Assert.AreEqual(1, warnings.Count);
+				StringAssert.Contains(warnings[0], "256");
+
+				MetricsDepartureCapture capture = store.CaptureDepartures();
+				Assert.IsTrue(capture.PossiblyTruncated);
+				AcknowledgeAll(store, capture);
+				Assert.IsFalse(store.CaptureDepartures().PossiblyTruncated);
+
+				// The map is full of entries that were exported. New names reuse them and
+				// stay pending, so the next drop starts a second truncation.
+				for (int i = 0; i < 256; i++)
+				{
+					Depart(store, "X" + i);
+				}
+				Assert.AreEqual(1, warnings.Count, "A reused slot is not a drop.");
+
+				Depart(store, "X256");
+				Assert.AreEqual(2, warnings.Count);
+				StringAssert.Contains(warnings[1], "256");
+			}
+			finally
+			{
+				Log.SetCallback(null);
+				Log.SetLevel(Log.Level.INFO);
+			}
+		}
+
+		[TestMethod]
 		public void MetricsStoreAggregatesRepeatedDepartureNames()
 		{
 			MetricsPolicy policy = new();

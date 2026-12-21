@@ -279,13 +279,27 @@ namespace Aerospike.Client
 		/// </summary>
 		internal void RetireNode(NodeMetricsSnapshot runtime)
 		{
+			// The log runs after the locks are released: a user log callback must not run
+			// under them.
+			if (RetireNodeUnderLock(runtime))
+			{
+				Log.Warn(
+					"Metrics: the departed node map is full (" + MaximumDepartureNames +
+					" names). Final metrics of departed nodes are dropped until every exporter" +
+					" has exported the pending entries.");
+			}
+		}
+
+		/// <returns>True when this call started a truncation of the departed map.</returns>
+		private bool RetireNodeUnderLock(NodeMetricsSnapshot runtime)
+		{
 			string name = runtime.Name;
 
 			lock (createLock)
 			{
 				if (!nodes.TryGetValue(name, out NodeMetrics entry))
 				{
-					return;
+					return false;
 				}
 
 				MetricsSettings current = config;
@@ -293,7 +307,7 @@ namespace Aerospike.Client
 
 				if (final == null)
 				{
-					return;
+					return false;
 				}
 				nodes.TryRemove(name, out _);
 
@@ -308,8 +322,9 @@ namespace Aerospike.Client
 
 						if (reusable == null)
 						{
+							bool started = departureTruncationRevision == 0;
 							departureTruncationRevision = ++departureRevision;
-							return;
+							return started;
 						}
 						departed.Remove(reusable.Name);
 					}
@@ -323,6 +338,7 @@ namespace Aerospike.Client
 					};
 				}
 			}
+			return false;
 		}
 
 		internal MetricsDepartureCapture CaptureDepartures()
