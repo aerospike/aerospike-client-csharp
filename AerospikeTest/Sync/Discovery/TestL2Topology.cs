@@ -20,6 +20,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Text;
 using Aerospike.Client;
+using Joined = Aerospike.Test.L2Topology.Joined;
 using L2Node = Aerospike.Test.L2Topology.L2Node;
 using Peer = Aerospike.Test.L2Topology.Peer;
 
@@ -609,8 +610,8 @@ namespace Aerospike.Test
 
 		/// <summary>
 		/// N-11: a node started mid-test is an active <see cref="Node"/> in the client within 2 x
-		/// tend_interval of the peers-generation bump that announces it, and eventually owns
-		/// partitions. The host starts the node through DISCOVERY_CONTROL_DIR and the test gives it a
+		/// tend_interval of the peers-generation bump that announces it, or of its first info reply if that
+		/// is later, and eventually owns partitions. The host starts the node through DISCOVERY_CONTROL_DIR and the test gives it a
 		/// listener and a port-map entry before it joins.
 		/// </summary>
 		[TestMethod]
@@ -647,44 +648,18 @@ namespace Aerospike.Test
 				Assert.AreEqual(generation, mappedGeneration,
 					"peers-generation bumped before " + addedNode + " had a listener and a mapping");
 
-				long[] bump = {0};
-				long[] active = {0};
-				Node[] added = {null};
-
-				Assert.IsTrue(L2Topology.WaitFor(() =>
-				{
-					long now = NanoTime();
-
-					if (bump[0] == 0 && L2Topology.PeersGeneration(first) != generation)
-					{
-						bump[0] = now;
-					}
-
-					if (active[0] == 0)
-					{
-						foreach (Node node in client.Nodes)
-						{
-							if (node.Active && !names.Contains(node.Name))
-							{
-								active[0] = now;
-								added[0] = node;
-							}
-						}
-					}
-					return bump[0] != 0 && active[0] != 0;
-				}, 5), "No peers-generation bump or no active node for " + addedNode);
-
-				long elapsed = (active[0] - bump[0]) / 1000000L;
+				Joined waited = L2Topology.WaitJoined(client, first, generation, names, port);
 				long budget = 2L * policy.tendInterval;
-				Node joined = added[0];
+				Node joined = waited.Node;
 				Dictionary<string, string> info = Info.Request(L2Topology.Host, port, "node", "service-clear-std");
 				Console.WriteLine("L2-N11-TIMING node=" + joined.Name + " host=" + joined.Host + " container=" + addedNode +
-					" generation=" + generation + "->" + L2Topology.PeersGeneration(first) + " bumpToActiveMs=" + elapsed +
+					" generation=" + generation + "->" + waited.Generation + ' ' + waited +
 					" tendInterval=" + policy.tendInterval + " budgetMs=" + budget);
 				Assert.AreEqual(Get(info, "node"), joined.Name);
 				Assert.IsTrue(Get(info, "service-clear-std").Contains(advertised), advertised + " not in " + FmtMap(info));
 				Assert.AreEqual(port, joined.Host.port);
-				Assert.IsTrue(elapsed <= budget, joined.Name + " active " + elapsed + "ms after the bump, budget " + budget + "ms");
+				Assert.IsTrue(waited.ServingToActiveMs <= budget, joined.Name + " active " + waited.ServingToActiveMs +
+					"ms after the bump and its first info reply, budget " + budget + "ms (" + waited + ")");
 
 				bool owns = L2Topology.WaitFor(() => L2Topology.Owners(client).ContainsKey(joined.Name));
 				Console.WriteLine("L2-N11-OWNERS " + FmtMap(L2Topology.Owners(client)));

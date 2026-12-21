@@ -163,13 +163,28 @@ namespace Aerospike.Test
 		{
 			public Node Node { get; }
 			public long BumpToActiveMs { get; }
+			public long BumpToServingMs { get; }
+			/// <summary>
+			/// Time from the later of the peers-generation bump and the node's first info reply to the
+			/// node being active. A starting server joins the cluster, and so bumps peers-generation,
+			/// before its initial SMD sync, but it accepts client connections only after that sync.
+			/// </summary>
+			public long ServingToActiveMs { get; }
 			public long Generation { get; }
 
-			public Joined(Node node, long bumpToActiveMs, long generation)
+			public Joined(Node node, long bumpToActiveMs, long bumpToServingMs, long servingToActiveMs, long generation)
 			{
 				Node = node;
 				BumpToActiveMs = bumpToActiveMs;
+				BumpToServingMs = bumpToServingMs;
+				ServingToActiveMs = servingToActiveMs;
 				Generation = generation;
+			}
+
+			public override string ToString()
+			{
+				return "bumpToActiveMs=" + BumpToActiveMs + " bumpToServingMs=" + BumpToServingMs +
+					" servingToActiveMs=" + ServingToActiveMs;
 			}
 		}
 
@@ -711,36 +726,90 @@ namespace Aerospike.Test
 			return long.Parse(Info.Request(Host, node.Port, "peers-generation"));
 		}
 
-		public static Joined WaitJoined(AerospikeClient client, L2Node observer, long generation, List<string> names)
+		/// <summary>
+		/// Wait for the peers-generation bump on <paramref name="observer"/> and for a new active node,
+		/// while probing <paramref name="port"/>, the new node's listener, for its first info reply.
+		/// </summary>
+		public static Joined WaitJoined(AerospikeClient client, L2Node observer, long generation, List<string> names, int port)
 		{
 			long[] bump = { 0 };
 			long[] active = { 0 };
 			Node[] added = { null };
+			CancellationTokenSource stop = new CancellationTokenSource();
+			Task<(long Served, string Error)> serving = Task.Run(() => WaitServing(port, stop.Token));
 
-			Assert.IsTrue(WaitFor(() =>
+			try
 			{
-				long now = NanoTime();
-
-				if (bump[0] == 0 && PeersGeneration(observer) != generation)
+				Assert.IsTrue(WaitFor(() =>
 				{
-					bump[0] = now;
-				}
+					long now = NanoTime();
 
-				if (active[0] == 0)
-				{
-					foreach (Node node in client.Nodes)
+					if (bump[0] == 0 && PeersGeneration(observer) != generation)
 					{
-						if (node.Active && !names.Contains(node.Name))
+						bump[0] = now;
+					}
+
+					if (active[0] == 0)
+					{
+						foreach (Node node in client.Nodes)
 						{
-							active[0] = now;
-							added[0] = node;
+							if (node.Active && !names.Contains(node.Name))
+							{
+								active[0] = now;
+								added[0] = node;
+							}
 						}
 					}
-				}
-				return bump[0] != 0 && active[0] != 0;
-			}, 5), "No peers-generation bump or no active node after generation " + generation);
+					return bump[0] != 0 && active[0] != 0;
+				}, 5), "No peers-generation bump or no active node after generation " + generation);
 
-			return new Joined(added[0], (active[0] - bump[0]) / 1000000L, PeersGeneration(observer));
+				Assert.IsTrue(serving.Wait(WaitMs), "No info reply from listener " + port);
+				(long served, string error) = serving.Result;
+				Assert.AreNotEqual(0L, served, "No info reply from listener " + port + ": " + error);
+				long start = Math.Max(bump[0], served);
+				return new Joined(added[0], (active[0] - bump[0]) / 1000000L, (served - bump[0]) / 1000000L,
+					Math.Max(0L, active[0] - start) / 1000000L, PeersGeneration(observer));
+			}
+			finally
+			{
+				stop.Cancel();
+			}
+		}
+
+		/// <summary>
+		/// Return the time of the first info reply from <paramref name="port"/>, or 0 and the last error if
+		/// none arrives within <see cref="WaitMs"/>. The request waits for the reply because a starting
+		/// server opens its listener before its initial SMD sync but accepts connections only after it,
+		/// so the connection waits in the kernel backlog until then.
+		/// </summary>
+		private static (long Served, string Error) WaitServing(int port, CancellationToken stop)
+		{
+			long deadline = Environment.TickCount64 + WaitMs;
+			IPEndPoint endpoint = new IPEndPoint(Connection.GetHostAddresses(Host, WaitMs)[0], port);
+			string error = "timed out";
+
+			while (Environment.TickCount64 < deadline && !stop.IsCancellationRequested)
+			{
+				Connection conn = null;
+
+				try
+				{
+					conn = new Connection(endpoint, WaitMs, null);
+					Info.Request(conn, "node");
+					return (NanoTime(), null);
+				}
+				catch (Exception e)
+				{
+					// No server behind the listener yet: Toxiproxy closes the connection.
+					error = e.Message;
+					Thread.Sleep(50);
+				}
+				finally
+				{
+					conn?.Close();
+				}
+			}
+			return (0, error);
 		}
 
 		public static List<string> Alternates(L2Node node)
