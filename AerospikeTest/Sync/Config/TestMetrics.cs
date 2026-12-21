@@ -2244,7 +2244,6 @@ namespace Aerospike.Test
 			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
 				[SuiteHelpers.ns, SecondNamespace],
 				server);
-			MetricsTestState.StopTend(scripted.Cluster);
 			MetricsPolicy policy = MetricsRecordTestServer.CreateMetricsPolicy(1);
 			scripted.EnableMetrics(policy);
 			Node node = scripted.Cluster.Nodes[0];
@@ -2295,7 +2294,6 @@ namespace Aerospike.Test
 			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
 				[SuiteHelpers.ns, SecondNamespace],
 				server);
-			MetricsTestState.StopTend(scripted.Cluster);
 			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
 			Node node = scripted.Cluster.Nodes[0];
 
@@ -2321,6 +2319,43 @@ namespace Aerospike.Test
 		}
 
 		[TestMethod]
+		public void MetricsBatchOperateListMixedNamespaceProratesBytes()
+		{
+			using MetricsRecordTestServer server = new("BB9METRICSREC01");
+			server.ResponseRows = _ => [0, 0, 1];
+			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
+				[SuiteHelpers.ns, SecondNamespace],
+				server);
+			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
+			Node node = scripted.Cluster.Nodes[0];
+			Key[] keys = TwoNamespaceKeys("prorate-operate-list");
+			List<BatchRecord> records = [new BatchDelete(keys[0]), new BatchDelete(keys[1])];
+
+			scripted.Operate(RetryBatchPolicy(), records);
+
+			// The response is the same as in the read test: 96 bytes, shares 64 and 32.
+			Assert.AreEqual(1, server.RecordRequests);
+			MetricsStore store = scripted.Cluster.MetricsStore;
+			NodeMetricsSnapshot view = MetricsTestState.ReadNodes(store)[node.Name];
+			Assert.AreEqual(64L, MetricsTestState.FindNamespace(view, SuiteHelpers.ns).BytesIn);
+			Assert.AreEqual(32L, MetricsTestState.FindNamespace(view, SecondNamespace).BytesIn);
+			Assert.AreEqual(96L, view.Namespaces.Sum(row => row.BytesIn));
+			Assert.AreEqual(
+				0L,
+				view.Namespaces.Where(row => row.Name == string.Empty).Sum(row => row.BytesIn));
+			Assert.AreEqual(96L, store.GetOrAddNode(node.Name).BytesInCounter.GetTotal());
+
+			long firstOut = MetricsTestState.FindNamespace(view, SuiteHelpers.ns).BytesOut;
+			long secondOut = MetricsTestState.FindNamespace(view, SecondNamespace).BytesOut;
+			Assert.IsTrue(firstOut > 0);
+			Assert.IsTrue(secondOut > 0);
+			Assert.AreEqual(view.Namespaces.Sum(row => row.BytesOut), firstOut + secondOut);
+			Assert.AreEqual(
+				0L,
+				view.Namespaces.Where(row => row.Name == string.Empty).Sum(row => row.BytesOut));
+		}
+
+		[TestMethod]
 		public void MetricsBatchRetryDropsResponseRowsOfFailedAttempt()
 		{
 			using MetricsRecordTestServer server =
@@ -2329,7 +2364,6 @@ namespace Aerospike.Test
 			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
 				[SuiteHelpers.ns, SecondNamespace],
 				server);
-			MetricsTestState.StopTend(scripted.Cluster);
 			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
 			Node node = scripted.Cluster.Nodes[0];
 

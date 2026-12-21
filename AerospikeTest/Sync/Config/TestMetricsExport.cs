@@ -1164,7 +1164,6 @@ namespace Aerospike.Test
 			using AerospikeClient scripted = MetricsRecordTestServer.CreateClient(
 				[SuiteHelpers.ns],
 				server);
-			MetricsTestState.StopTend(scripted.Cluster);
 			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
 			Node node = scripted.Cluster.Nodes[0];
 			// The empty-name row can hold info bytes. The test compares it with a reading
@@ -3192,7 +3191,7 @@ namespace Aerospike.Test
 			Assert.AreEqual(
 				3,
 				exporter.Count,
-				"Three suspended eligible cycles should survive a mode change.");
+				"The nine skipped cycles before the retry should survive a mode change.");
 			Assert.IsTrue(exporter.Recovered.Wait(TimeSpan.FromSeconds(5)));
 			Assert.AreEqual(4, exporter.Count);
 		}
@@ -6217,6 +6216,42 @@ namespace Aerospike.Test
 				release.Set();
 				scope.Client.DisableMetrics();
 			}
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterWithListenerAndReportDirKeepsListenerAndFileWriter()
+		{
+			using WriterRecorder recorder = new();
+			using ConfigClientScope scope = ConfigClientScope.Create(FastTendYaml);
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			manager.WriterFactory = recorder.Create;
+			SnapshotCountingListener listener = new();
+			CountingExporter exporter = new();
+			MetricsPolicy policy = new()
+			{
+				Listener = listener,
+				Interval = 1,
+				ExportInterval = TimeSpan.FromMilliseconds(40)
+			};
+			policy.SetReportDir(Path.Combine(Path.GetTempPath(), $"as-metrics-q23-{Guid.NewGuid():N}"));
+
+			scope.Client.EnableMetrics(policy);
+			Assert.IsNull(manager.FileWriter);
+			Assert.AreEqual(0, Targets(manager).Length);
+			int snapshots = listener.SnapshotCount;
+
+			scope.Client.AddMetricsExporter(exporter);
+
+			IMetricsExporter[] targets = Targets(manager);
+			Assert.AreEqual(2, targets.Length);
+			Assert.AreSame(exporter, targets[0]);
+			Assert.IsNotNull(manager.FileWriter);
+			Assert.AreSame(manager.FileWriter, targets[1]);
+			Assert.IsTrue(exporter.WaitForCount(1, TimeSpan.FromSeconds(5)));
+			Assert.IsTrue(SpinWait.SpinUntil(
+				() => listener.SnapshotCount > snapshots,
+				TimeSpan.FromSeconds(10)));
+			Assert.AreEqual(1, listener.EnableCount);
 		}
 
 		private sealed class AddingExporter : IMetricsExporter

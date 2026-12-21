@@ -660,9 +660,10 @@ namespace Aerospike.Client
 		/// </para>
 		/// </remarks>
 		/// <param name="exporter">exporter to register; must not be null</param>
-		/// <exception cref="AerospikeException">if <paramref name="exporter"/> is null, if the call
-		/// comes from an exporter callback, or if the new delivery can not start (the registration is
-		/// undone)</exception>
+		/// <exception cref="AerospikeException">if <paramref name="exporter"/> is null, or if the call
+		/// comes from an exporter callback</exception>
+		/// <exception cref="Exception">if the new delivery can not start, the exception of the failed
+		/// step propagates unchanged and the registration is undone</exception>
 		public void AddMetricsExporter(IMetricsExporter exporter)
 		{
 			cluster.AddMetricsExporter(exporter);

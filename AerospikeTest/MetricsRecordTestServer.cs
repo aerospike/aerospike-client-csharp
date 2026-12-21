@@ -171,6 +171,7 @@ namespace Aerospike.Test
 
 		private static void StopTend(Cluster cluster)
 		{
+			MetricsTestState.StopTend(cluster);
 		}
 
 		/// <summary>

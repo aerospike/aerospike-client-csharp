@@ -345,7 +345,6 @@ namespace Aerospike.Test
 			using AsyncClient scripted = MetricsRecordTestServer.CreateAsyncClient(
 				[SuiteHelpers.ns],
 				server);
-			MetricsTestState.StopTend(scripted.Cluster);
 			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
 			Node node = scripted.Cluster.Nodes[0];
 			NodeStats before = scripted.GetClusterStats().nodes.Single(item => item.node == node);
@@ -378,7 +377,6 @@ namespace Aerospike.Test
 			using AsyncClient scripted = MetricsRecordTestServer.CreateAsyncClient(
 				[SuiteHelpers.ns, secondNamespace],
 				server);
-			MetricsTestState.StopTend(scripted.Cluster);
 			scripted.EnableMetrics(MetricsRecordTestServer.CreateMetricsPolicy(1));
 			Node node = scripted.Cluster.Nodes[0];
 
