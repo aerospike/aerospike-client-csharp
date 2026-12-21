@@ -5357,12 +5357,15 @@ namespace Aerospike.Test
 
 		/// <summary>
 		/// An exporter that records the departed nodes of each snapshot. It fails while
-		/// <see cref="Fail"/> is true.
+		/// <see cref="Fail"/> is true. A test can set <see cref="Entered"/> and
+		/// <see cref="Release"/> to hold each call until the test sets <see cref="Release"/>.
 		/// </summary>
 		private sealed class DepartureRecorder : IMetricsExporter
 		{
 			internal bool Fail;
 			internal int Cycle;
+			internal ManualResetEventSlim Entered;
+			internal ManualResetEventSlim Release;
 			internal List<DepartureCall> Calls { get; } = new();
 
 			public void Export(MetricsSnapshot snapshot)
@@ -5372,6 +5375,12 @@ namespace Aerospike.Test
 					snapshot.NodesDeparted.Select(item => item.Name).ToArray(),
 					snapshot.NodesDepartedPossiblyTruncated,
 					!Fail));
+
+				if (Release != null)
+				{
+					Entered.Set();
+					Release.Wait();
+				}
 
 				if (Fail)
 				{
@@ -6105,6 +6114,51 @@ namespace Aerospike.Test
 			finally
 			{
 				gate.Release.Set();
+				scope.Client.DisableMetrics();
+			}
+		}
+
+		[TestMethod]
+		public void MetricsAddExporterDuringExportCycleCountsForDepartedEntries()
+		{
+			using ConfigClientScope scope = CreateDepartureScope();
+			MetricsManager manager = GetMetricsManager(scope.Client.Cluster);
+			Node node = scope.Client.Cluster.Nodes[0];
+			string name = node.Name;
+			ManualResetEventSlim entered = new(false);
+			ManualResetEventSlim release = new(false);
+			DepartureRecorder slow = new() { Entered = entered, Release = release };
+			DepartureRecorder added = new();
+			scope.Client.EnableMetrics(CustomPolicy(slow));
+			RemoveNode(scope.Client.Cluster, node);
+			CycleDriver driver = new(manager);
+
+			try
+			{
+				MetricsReporter reporter = manager.Reporter;
+				Task cycle = Task.Run(() => driver.Run(1, slow, added));
+				Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(5)));
+
+				Task add = Task.Run(() => scope.Client.AddMetricsExporter(added));
+				Assert.IsTrue(add.Wait(TimeSpan.FromSeconds(2)), "The add waited for the slow exporter.");
+				Assert.AreSame(reporter, manager.Reporter, "The add did not take the fast path.");
+
+				release.Set();
+				Assert.IsTrue(cycle.Wait(TimeSpan.FromSeconds(5)));
+				Assert.AreEqual(0, added.Calls.Count);
+				Assert.AreEqual(1, slow.Lines(name));
+
+				driver.Run(1, slow, added);
+				Assert.AreEqual(1, added.Lines(name), "The new exporter missed the departed entry.");
+				Assert.AreEqual(1, slow.Lines(name));
+
+				driver.Run(1, slow, added);
+				Assert.AreEqual(1, added.Lines(name));
+				Assert.AreEqual(1, slow.Lines(name), "The first exporter got a repeat.");
+			}
+			finally
+			{
+				release.Set();
 				scope.Client.DisableMetrics();
 			}
 		}

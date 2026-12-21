@@ -981,7 +981,32 @@ namespace Aerospike.Client
 			{
 				exportingManager = previous;
 			}
-			capture?.Store?.CompleteDepartures(targets);
+
+			if (capture?.Store == null)
+			{
+				return;
+			}
+
+			// An exporter added during the cycle has no mark yet, so it counts as mark 0 and
+			// keeps the entries pending until it had them.
+			ExporterSlot[] latest = slots;
+
+			if (!ReferenceEquals(latest, current))
+			{
+				List<object> keys = new(targets);
+
+				foreach (ExporterSlot slot in latest)
+				{
+					object key = ProgressKey(slot.Exporter);
+
+					if (!keys.Any(known => ReferenceEquals(known, key)))
+					{
+						keys.Add(key);
+					}
+				}
+				targets = keys.ToArray();
+			}
+			capture.Store.CompleteDepartures(targets);
 		}
 
 		/// <summary>
