@@ -165,8 +165,8 @@ namespace Aerospike.Client
 		/// remove an exporter. After <c>Close</c> the call has no effect and logs a warning. A null
 		/// exporter, or a call from an exporter callback, throws <see cref="AerospikeException"/>.
 		/// If the new delivery can not start, the exception of the failed step propagates
-		/// unchanged and the registration is undone. The default implementation calls the cluster, so an implementer with a null
-		/// <see cref="Cluster"/> must override it.
+		/// unchanged and the registration is undone. The default implementation calls the
+		/// cluster, so an implementer with a null <see cref="Cluster"/> must override it.
 		/// </summary>
 		/// <param name="exporter">exporter to register; must not be null</param>
 		void AddMetricsExporter(IMetricsExporter exporter)

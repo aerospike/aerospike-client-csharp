@@ -23,8 +23,9 @@ namespace Aerospike.Client
 	/// Owns the metrics store, delivery (reporter, writer, exporters), the listener transitions
 	/// and the snapshot builder of one cluster.
 	/// <para>
-	/// Lock order: <c>LifecycleLock</c>, then the cluster <c>listenerLock</c>. A snapshot build
-	/// takes neither lock. The reporter thread never calls enable, disable, reconfigure or close.
+	/// Lock order: <c>LifecycleLock</c>, then the cluster <c>listenerLock</c>, then
+	/// <c>slotsLock</c>, then the store locks. A snapshot build takes none of the first three.
+	/// The reporter thread never calls enable, disable, reconfigure or close.
 	/// </para>
 	/// </summary>
 	internal sealed class MetricsManager
@@ -110,6 +111,9 @@ namespace Aerospike.Client
 		private volatile MetricsStore store;
 		private volatile MetricsSnapshot frozenSnapshot;
 		private volatile ExporterSlot[] slots = Array.Empty<ExporterSlot>();
+		// Orders a fast-path publish of slots against the end of an export cycle, so an exporter
+		// added during the cycle is in the targets of CompleteDepartures. No user code runs under it.
+		private readonly object slotsLock = new();
 		private readonly Dictionary<IMetricsExporter, ExporterSlot> slotsByExporter =
 			new(ReferenceEqualityComparer.Instance);
 		// Exporters of AddMetricsExporter. They last until the client closes. Both fields are
@@ -319,7 +323,10 @@ namespace Aerospike.Client
 
 			lock (cluster.listenerLock)
 			{
-				slots = created;
+				lock (slotsLock)
+				{
+					slots = created;
+				}
 				cluster.MetricsPolicy = candidate;
 			}
 			return true;
@@ -989,24 +996,27 @@ namespace Aerospike.Client
 
 			// An exporter added during the cycle has no mark yet, so it counts as mark 0 and
 			// keeps the entries pending until it had them.
-			ExporterSlot[] latest = slots;
-
-			if (!ReferenceEquals(latest, current))
+			lock (slotsLock)
 			{
-				List<object> keys = new(targets);
+				ExporterSlot[] latest = slots;
 
-				foreach (ExporterSlot slot in latest)
+				if (!ReferenceEquals(latest, current))
 				{
-					object key = ProgressKey(slot.Exporter);
+					List<object> keys = new(targets);
 
-					if (!keys.Any(known => ReferenceEquals(known, key)))
+					foreach (ExporterSlot slot in latest)
 					{
-						keys.Add(key);
+						object key = ProgressKey(slot.Exporter);
+
+						if (!keys.Any(known => ReferenceEquals(known, key)))
+						{
+							keys.Add(key);
+						}
 					}
+					targets = keys.ToArray();
 				}
-				targets = keys.ToArray();
+				capture.Store.CompleteDepartures(targets);
 			}
-			capture.Store.CompleteDepartures(targets);
 		}
 
 		/// <summary>
